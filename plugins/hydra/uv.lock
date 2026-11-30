@@ -437,7 +437,7 @@ requires-dist = [
     { name = "docstring-parser", specifier = ">=0.16" },
     { name = "fastapi", marker = "extra == 'examples-test'" },
     { name = "flyte-controller-base", marker = "extra == 'rust-controller'", directory = "../../rs_controller" },
-    { name = "flyteidl2", specifier = "==2.0.57" },
+    { name = "flyteidl2", specifier = "==2.0.58" },
     { name = "fsspec", specifier = ">=2025.3.0" },
     { name = "grpcio", marker = "extra == 'connector'", specifier = ">=1.71.0" },
     { name = "grpcio-health-checking", marker = "extra == 'connector'" },
@@ -509,7 +509,7 @@ dev = [
 
 [[package]]
 name = "flyteidl2"
-version = "2.0.57"
+version = "2.0.58"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "googleapis-common-protos" },
@@ -518,7 +518,7 @@ dependencies = [
     { name = "protovalidate" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/38/fc9b284574ad710223d9d143faac31761b12c9387f4c8b43113371fdab7d/flyteidl2-2.0.57-py3-none-any.whl", hash = "sha256:b512df8fc6b8262b8d2610133e7f8d91db0c5d7d82b5ac1dcc6584cd5046ed1b", size = 394746, upload-time = "2026-11-24T03:22:03.677Z" },
+    { url = "https://files.pythonhosted.org/packages/d0/5a/6a62a7672e8aea7774de8ffec0cf98ab991149d23a224e746209e2e28162/flyteidl2-2.0.58-py3-none-any.whl", hash = "sha256:f4f0b58343b73e1ffc3dd3f480eba4e8ebc104f260322ef83f76b6c844c502a7", size = 394862, upload-time = "2026-11-30T20:55:19.484Z" },
 ]
 
 [[package]]
