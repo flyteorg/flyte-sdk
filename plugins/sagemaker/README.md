@@ -95,7 +95,8 @@ are passed to `CreateProcessingJob` and `CreateTransformJob` respectively.
 | Hyperparameter tuning | `SageMakerHyperParameterTuningJobTask`, `SageMakerHyperParameterTuningJobConnector` | `sagemaker-hyperparameter-tuning-job` | `test_hyperparameter_tuning_task`, `test_hyperparameter_tuning_connector` |
 | Inference recommender | `SageMakerInferenceRecommenderJobTask`, `SageMakerInferenceRecommenderJobConnector` | `sagemaker-inference-recommender-job` | `test_inference_recommender_task`, `test_inference_recommender_connector` |
 | Endpoint lifecycle | model/config/endpoint/invoke/delete task exports, `SageMakerEndpointConnector` | `boto`, `sagemaker-endpoint` | `test_inference_task`, `test_inference_connector` |
-| Deployment composition | `create_sagemaker_deployment`, `delete_sagemaker_deployment` | composed task calls | `test_inference_workflow` |
+| Deployment composition | `create_sagemaker_deployment`, `delete_sagemaker_deployment` | composed task calls | `test_inference_workflow`, `test_moto_e2e` |
+| Valid default provider names | sanitized task name, stable task hash and request token | all managed job types | `test_name_utils` |
 | Triton URI template | `triton_image_uri` | n/a | `test_boto3_mixin` |
 
 Every managed job also exports matching stop and describe helpers. Result
