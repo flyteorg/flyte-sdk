@@ -18,6 +18,7 @@ from flyteidl2.core.tasks_pb2 import TaskTemplate
 from google.protobuf.json_format import MessageToDict
 
 from flyteplugins.sagemaker._utils import (
+    default_sagemaker_name,
     json_safe,
     normalize_integers,
     render_config,
@@ -387,7 +388,10 @@ class SageMakerManagedJobConnector(BotoCaller, AsyncConnector[SageMakerJobMetada
         custom = self._custom(task_template)
         config = dict(custom.get("config") or custom.get("request") or {})
         if self.definition.name_key not in config:
-            config[self.definition.name_key] = task_template.id.name.rsplit(".", 1)[-1]
+            config[self.definition.name_key] = default_sagemaker_name(
+                task_template.id.name,
+                self.definition.name_key,
+            )
         region = resolve_region(custom.get("region"), inputs)
         rendered, _token = render_config(
             config,

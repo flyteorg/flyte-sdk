@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from flyteplugins.sagemaker import (
@@ -32,7 +34,10 @@ def test_helper_boto_tasks_use_correct_method(task_cls, method):
 
 def test_processing_config_job_name():
     custom = SageMakerProcessingJob(request={"RoleArn": "role"}).to_custom_config("process")
-    assert custom["request"]["ProcessingJobName"] == "process"
+    assert re.fullmatch(
+        r"process-[0-9a-f]{8}-\{idempotence_token\}",
+        custom["request"]["ProcessingJobName"],
+    )
 
 
 def test_processing_config_preserves_explicit_name():

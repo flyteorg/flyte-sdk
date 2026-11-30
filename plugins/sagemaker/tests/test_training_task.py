@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from flyteplugins.sagemaker import (
@@ -34,7 +36,8 @@ def test_helper_boto_tasks_use_correct_method(task_cls, method):
 
 def test_decorator_config_defaults_job_name():
     config = SageMakerTrainingJob(request={"RoleArn": "role"}, region="us-west-2")
-    assert config.to_custom_config("train")["request"]["TrainingJobName"] == "train"
+    name = config.to_custom_config("training.train_model")["request"]["TrainingJobName"]
+    assert re.fullmatch(r"training-train-model-[0-9a-f]{8}-\{idempotence_token\}", name)
 
 
 def test_decorator_config_requires_request():

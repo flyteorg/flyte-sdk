@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 
 import pytest
@@ -87,3 +88,25 @@ async def test_static_duplicate_name_propagates(monkeypatch):
             ),
             "s3://bucket/out",
         )
+
+
+@pytest.mark.asyncio
+async def test_connector_fallback_sanitizes_invalid_task_name(monkeypatch):
+    client = aws_client()
+    client.create_training_job.return_value = {}
+    connector = SageMakerTrainingJobConnector()
+    monkeypatch.setattr(connector, "_get_client", lambda region: client)
+    task_template = template(
+        connector.task_type_name,
+        {
+            "region": "us-west-2",
+            "config": {"ResourceConfig": {"InstanceCount": 1}},
+        },
+    )
+    task_template.id.name = "training.train_model"
+
+    metadata = await connector.create(task_template, "s3://bucket/out")
+
+    name = client.create_training_job.call_args.kwargs["TrainingJobName"]
+    assert re.fullmatch(r"[A-Za-z0-9](?:-*[A-Za-z0-9]){0,62}", name)
+    assert metadata.job_name == name
