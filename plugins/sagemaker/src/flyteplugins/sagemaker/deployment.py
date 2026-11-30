@@ -26,6 +26,17 @@ def _result(value: Any) -> tuple[dict[str, Any], str]:
     raise TypeError(f"Unexpected Boto task result {value!r}")
 
 
+def _task_inputs(task: Any, values: Dict[str, Any]) -> Dict[str, Any]:
+    return {name: values[name] for name in task.interface.inputs if name in values}
+
+
+def _validate_inputs(tasks: tuple[Any, ...], values: Dict[str, Any]) -> None:
+    declared = {name for task in tasks for name in task.interface.inputs}
+    unexpected = set(values) - declared
+    if unexpected:
+        raise ValueError(f"Unexpected deployment inputs: {sorted(unexpected)}")
+
+
 @dataclass
 class SageMakerDeployment:
     """Flyte 2 callable composition for model, endpoint config and endpoint creation."""
@@ -36,10 +47,20 @@ class SageMakerDeployment:
     region_at_runtime: bool = False
 
     async def __call__(self, **inputs: Any) -> list[dict[str, Any]]:
-        model, model_token = _result(await self.model_task.aio(**inputs))
-        endpoint_config_inputs = {**inputs, "idempotence_token": model_token}
+        _validate_inputs(
+            (self.model_task, self.endpoint_config_task, self.endpoint_task),
+            inputs,
+        )
+        model, model_token = _result(await self.model_task.aio(**_task_inputs(self.model_task, inputs)))
+        endpoint_config_inputs = _task_inputs(
+            self.endpoint_config_task,
+            {**inputs, "idempotence_token": model_token},
+        )
         endpoint_config, endpoint_token = _result(await self.endpoint_config_task.aio(**endpoint_config_inputs))
-        endpoint_inputs = {**inputs, "idempotence_token": endpoint_token}
+        endpoint_inputs = _task_inputs(
+            self.endpoint_task,
+            {**inputs, "idempotence_token": endpoint_token},
+        )
         endpoint = await self.endpoint_task.aio(**endpoint_inputs)
         if isinstance(endpoint, tuple):
             endpoint = endpoint[0]
@@ -61,9 +82,19 @@ class SageMakerDeploymentDeletion:
         model_name: str,
         **inputs: Any,
     ) -> None:
-        await self.endpoint_task.aio(endpoint_name=endpoint_name, **inputs)
-        await self.endpoint_config_task.aio(endpoint_config_name=endpoint_config_name, **inputs)
-        await self.model_task.aio(model_name=model_name, **inputs)
+        values = {
+            **inputs,
+            "endpoint_name": endpoint_name,
+            "endpoint_config_name": endpoint_config_name,
+            "model_name": model_name,
+        }
+        _validate_inputs(
+            (self.endpoint_task, self.endpoint_config_task, self.model_task),
+            values,
+        )
+        await self.endpoint_task.aio(**_task_inputs(self.endpoint_task, values))
+        await self.endpoint_config_task.aio(**_task_inputs(self.endpoint_config_task, values))
+        await self.model_task.aio(**_task_inputs(self.model_task, values))
 
 
 def create_sagemaker_deployment(

@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import pytest
 
 from flyteplugins.sagemaker import (
@@ -60,3 +62,57 @@ def test_deployment_does_not_mutate_configs():
     assert model == {}
     assert endpoint_config == {"ProductionVariants": [{}]}
     assert endpoint == {}
+
+
+@pytest.mark.asyncio
+async def test_deployment_routes_only_declared_inputs_to_each_step(monkeypatch):
+    deployment = create_sagemaker_deployment(
+        "demo",
+        {"ModelName": "{inputs.model_name}"},
+        {
+            "EndpointConfigName": "{inputs.endpoint_config_name}",
+            "ProductionVariants": [{}],
+        },
+        {"EndpointName": "{inputs.endpoint_name}"},
+        model_input_types={"model_name": str},
+        endpoint_config_input_types={"endpoint_config_name": str},
+        endpoint_input_types={"endpoint_name": str},
+        region_at_runtime=True,
+    )
+    model = AsyncMock(return_value=({"ModelArn": "arn:model"}, "model-token"))
+    endpoint_config = AsyncMock(return_value=({"EndpointConfigArn": "arn:config"}, "config-token"))
+    endpoint = AsyncMock(return_value={"EndpointArn": "arn:endpoint"})
+    monkeypatch.setattr(deployment.model_task, "aio", model)
+    monkeypatch.setattr(deployment.endpoint_config_task, "aio", endpoint_config)
+    monkeypatch.setattr(deployment.endpoint_task, "aio", endpoint)
+
+    result = await deployment(
+        model_name="model",
+        endpoint_config_name="config",
+        endpoint_name="endpoint",
+        region="us-west-2",
+    )
+
+    model.assert_awaited_once_with(model_name="model", region="us-west-2")
+    endpoint_config.assert_awaited_once_with(
+        endpoint_config_name="config",
+        idempotence_token="model-token",
+        region="us-west-2",
+    )
+    endpoint.assert_awaited_once_with(
+        endpoint_name="endpoint",
+        idempotence_token="config-token",
+        region="us-west-2",
+    )
+    assert result == [
+        {"ModelArn": "arn:model"},
+        {"EndpointConfigArn": "arn:config"},
+        {"EndpointArn": "arn:endpoint"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_deployment_rejects_inputs_not_declared_by_any_step():
+    deployment = create_sagemaker_deployment("demo", {}, {}, {}, region="us-west-2")
+    with pytest.raises(ValueError, match=r"Unexpected deployment inputs.*typo"):
+        await deployment(typo="value")
