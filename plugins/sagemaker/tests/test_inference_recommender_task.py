@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from flyteplugins.sagemaker import (
@@ -32,4 +34,10 @@ def test_helper_boto_tasks_use_correct_method(task_cls, method):
 @pytest.mark.parametrize("job_request", [{"JobType": "Default"}, {"JobName": "fixed"}])
 def test_decorator_config(job_request):
     custom = SageMakerInferenceRecommenderJob(request=job_request).to_custom_config("recommend")
-    assert custom["request"]["JobName"] == job_request.get("JobName", "recommend")
+    if "JobName" in job_request:
+        assert custom["request"]["JobName"] == job_request["JobName"]
+    else:
+        assert re.fullmatch(
+            r"recommend-[0-9a-f]{8}-\{idempotence_token\}",
+            custom["request"]["JobName"],
+        )

@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from flyteplugins.sagemaker import (
@@ -33,4 +35,7 @@ def test_helper_boto_tasks_use_correct_method(task_cls, method):
 def test_transform_config_name(explicit):
     request = {"TransformJobName": "fixed"} if explicit else {"ModelName": "model"}
     name = SageMakerTransformJob(request=request).to_custom_config("generated")["request"]["TransformJobName"]
-    assert name == ("fixed" if explicit else "generated")
+    if explicit:
+        assert name == "fixed"
+    else:
+        assert re.fullmatch(r"generated-[0-9a-f]{8}-\{idempotence_token\}", name)

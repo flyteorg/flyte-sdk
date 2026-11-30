@@ -47,6 +47,18 @@ TRITON_ACCOUNT_IDS = {
 }
 
 
+def default_sagemaker_name(task_name: str, name_key: str) -> str:
+    """Return a valid, deterministic, request-idempotent SageMaker name."""
+    limit = _SAGEMAKER_NAME_LENGTHS[name_key]
+    source = task_name or "flyte"
+    sanitized = re.sub(r"[^A-Za-z0-9-]+", "-", source)
+    sanitized = re.sub(r"-+", "-", sanitized).strip("-") or "flyte"
+    task_hash = xxhash.xxh64(source.encode()).hexdigest()[:8]
+    suffix = f"-{task_hash}-{{idempotence_token}}"
+    base = sanitized[: max(1, limit - len(suffix))].rstrip("-") or "f"
+    return f"{base}{suffix}"
+
+
 def normalize_integers(value: Any) -> Any:
     """Recursively turn protobuf-Struct whole-number floats back into integers."""
     if isinstance(value, float) and value.is_integer():

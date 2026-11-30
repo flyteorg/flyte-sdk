@@ -10,6 +10,8 @@ from flyte.connectors import AsyncConnectorExecutorMixin
 from flyte.extend import AsyncFunctionTaskTemplate, TaskTemplate
 from flyte.models import NativeInterface, SerializationContext
 
+from flyteplugins.sagemaker._utils import default_sagemaker_name
+
 TRAINING_TASK_TYPE = "sagemaker-training-job"
 TRAINING_PYTHON_TASK_TYPE = "sagemaker-training-task"
 PROCESSING_TASK_TYPE = "sagemaker-processing-job"
@@ -34,7 +36,7 @@ class _ManagedJob:
 
     def to_custom_config(self, task_name: str) -> Dict[str, Any]:
         request = dict(self.request)
-        request.setdefault(self.job_name_key, task_name)
+        request.setdefault(self.job_name_key, default_sagemaker_name(task_name, self.job_name_key))
         return {
             "region": self.region,
             "request": request,
