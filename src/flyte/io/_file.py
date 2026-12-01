@@ -112,7 +112,11 @@ def guess_content_type(local_path: Union[str, Path]) -> Optional[str]:
     """
     import mimetypes
 
+    # Built-in table first, so the Windows registry cannot override common types.
+    # Fall back to the OS lookup for types it lacks, e.g. `.webp` before Python 3.13.
     content_type, encoding = mimetypes.MimeTypes().guess_type(str(local_path))
+    if content_type is None:
+        content_type, encoding = mimetypes.guess_type(str(local_path))
     return None if encoding else content_type
 
 

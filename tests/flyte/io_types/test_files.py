@@ -578,6 +578,14 @@ def test_guess_content_type_consistent():
         assert guess_content_type("data.csv") == "text/csv"
 
 
+def test_guess_content_type_falls_back_for_unknown_extension():
+    """Extensions missing from Python's built-in table (e.g. `.webp` before Python 3.13)
+    still get a type from the OS lookup. A made-up extension is used so the test
+    takes the fallback path on every Python version."""
+    with patch("mimetypes.guess_type", return_value=("application/x-flyte-test", None)):
+        assert guess_content_type("file.flytetest") == "application/x-flyte-test"
+
+
 @pytest.mark.asyncio
 async def test_lazy_uploader_sends_content_type():
     """Without a Content-Type the object is stored as binary/octet-stream and a browser
