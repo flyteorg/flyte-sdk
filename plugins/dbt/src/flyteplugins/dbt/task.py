@@ -13,6 +13,7 @@ from flyte.models import NativeInterface
 from flyteplugins.dbt.runner import (
     DbtEventCallback,
     DbtNodeResult,
+    DbtTaskHook,
     invoke_dbt,
 )
 
@@ -105,6 +106,8 @@ class DbtTask(RuntimeTaskTemplate):
     profile: str | None = None
     target_path: str | None = None
     callbacks: list[DbtEventCallback | str] = field(default_factory=list)
+    before_dbt: DbtTaskHook | str | None = None
+    after_dbt: DbtTaskHook | str | None = None
 
     def __init__(
         self,
@@ -116,17 +119,23 @@ class DbtTask(RuntimeTaskTemplate):
         profile: str | None = None,
         target_path: str | None = None,
         callbacks: list[DbtEventCallback | str] | None = None,
+        before_dbt: DbtTaskHook | str | None = None,
+        after_dbt: DbtTaskHook | str | None = None,
         **kwargs: Any,
     ):
         project_dir = kwargs.pop("project_dir", project_dir)
         profiles_dir = kwargs.pop("profiles_dir", profiles_dir)
         profile = kwargs.pop("profile", profile)
         target_path = kwargs.pop("target_path", target_path)
+        before_dbt = kwargs.pop("before_dbt", before_dbt)
+        after_dbt = kwargs.pop("after_dbt", after_dbt)
         self.project_dir = project_dir
         self.profiles_dir = profiles_dir
         self.profile = profile
         self.target_path = target_path
         self.callbacks = list(callbacks or [])
+        self.before_dbt = before_dbt
+        self.after_dbt = after_dbt
         from flyteplugins.dbt.resolver import DbtTaskResolver
 
         task_name = f"{task_environment.name}.{name}" if task_environment else name
@@ -192,6 +201,8 @@ class DbtTask(RuntimeTaskTemplate):
         return invoke_dbt(
             cli_args,
             callbacks=self.callbacks,
+            before_dbt=self.before_dbt,
+            after_dbt=self.after_dbt,
         )
 
     async def aio(
@@ -248,4 +259,6 @@ class DbtTask(RuntimeTaskTemplate):
             invoke_dbt,
             cli_args,
             self.callbacks,
+            self.before_dbt,
+            self.after_dbt,
         )
