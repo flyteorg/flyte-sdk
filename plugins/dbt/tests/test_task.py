@@ -567,16 +567,19 @@ def test_invoke_dbt_runs_hooks_before_and_after_dbt():
         events.append("after")
 
     runner = Mock()
-    runner.invoke.side_effect = lambda args: (events.append("dbt") or Mock(success=True, result=[], exception=None))
+    runner.invoke.side_effect = lambda args: events.append("dbt") or Mock(success=True, result=[], exception=None)
     dbt_module = types.ModuleType("dbt")
     dbt_cli_module = types.ModuleType("dbt.cli")
     dbt_cli_main_module = types.ModuleType("dbt.cli.main")
     dbt_cli_main_module.dbtRunner = Mock(return_value=runner)
 
-    with patch.dict(
-        sys.modules,
-        {"dbt": dbt_module, "dbt.cli": dbt_cli_module, "dbt.cli.main": dbt_cli_main_module},
-    ), patch("flyteplugins.dbt.runner.write_dbt_report", side_effect=lambda results: events.append("report")):
+    with (
+        patch.dict(
+            sys.modules,
+            {"dbt": dbt_module, "dbt.cli": dbt_cli_module, "dbt.cli.main": dbt_cli_main_module},
+        ),
+        patch("flyteplugins.dbt.runner.write_dbt_report", side_effect=lambda results: events.append("report")),
+    ):
         invoke_dbt(["build"], before_dbt=before_dbt, after_dbt=after_dbt)
 
     assert events == ["before", "dbt", "report", "after"]
