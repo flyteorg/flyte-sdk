@@ -8,6 +8,12 @@ from typing import ClassVar, Literal
 
 from flyte._logging import logger
 from flyte.config import set_if_exists
+from flyte.storage._federated import (
+    FederatedGCSCredentialProvider,
+    FederatedS3CredentialProvider,
+    is_federated_store,
+    shared_credentials,
+)
 
 
 @dataclass(init=True, repr=True, eq=True, frozen=True)
@@ -92,7 +98,11 @@ class S3(Storage):
     credential provider so profile-based auth can be used. This requires that the `boto3` library
     is installed.
 
-    3. If neither of the above applies, obstore uses the default AWS credential chain
+    3. If neither applies and the task's organization store is federated
+    (`UNION_STORE_CREDENTIALS=federated`, set on a shared queue), credentials for the task's own run
+    come from the control plane (`GetCloudCredentials`) and are refreshed before they expire.
+
+    4. If none of the above applies, obstore uses the default AWS credential chain
     (for remote runs this commonly resolves via workload identity / IAM attached to
     the service account and then IMDS fallbacks where applicable).
     """
@@ -187,7 +197,10 @@ class S3(Storage):
             self._CONFIG_KEY_FSSPEC_S3_KEY_ID in config and self._CONFIG_KEY_FSSPEC_S3_SECRET in config
         )
 
-        if not anonymous and not has_static_credentials:
+        if not anonymous and not has_static_credentials and is_federated_store():
+            kwargs["credential_provider"] = FederatedS3CredentialProvider(shared_credentials())
+            logger.debug("Using the organization's federated store credentials for S3")
+        elif not anonymous and not has_static_credentials:
             aws_profile = os.getenv("AWS_PROFILE", None)
             aws_config_file = os.getenv("AWS_CONFIG_FILE", None)
             if aws_profile is not None and aws_config_file is not None:
@@ -231,7 +244,11 @@ class GCS(Storage):
         return GCS(**kwargs)
 
     def get_fsspec_kwargs(self, anonymous: bool = False, **kwargs) -> typing.Dict[str, typing.Any]:
-        return super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
+        kwargs = super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
+        # A federated store: a token for the task's own run, from the control plane.
+        if not anonymous and is_federated_store() and "credential_provider" not in kwargs:
+            kwargs["credential_provider"] = FederatedGCSCredentialProvider(shared_credentials())
+        return kwargs
 
 
 @dataclass(init=True, repr=True, eq=True, frozen=True)
