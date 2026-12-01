@@ -125,7 +125,7 @@ def test_dbt_task_registers_with_environment_and_inherits_settings():
     resolver_index = args.index("--resolver")
     loader_args = args[resolver_index + 2 :]
     assert loader_args[:2] == ["name", "dbt-env.dbt-test"]
-    assert loader_args[-2:] == ["callbacks_json", "[]"]
+    assert loader_args[-6:] == ["callbacks_json", "[]", "before_dbt", "", "after_dbt", ""]
 
 
 def test_dbt_task_environment_settings_can_be_overridden():
