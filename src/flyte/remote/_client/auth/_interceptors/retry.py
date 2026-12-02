@@ -15,6 +15,9 @@ def _is_org_rps_refusal(e: ConnectError) -> bool:
     """Whether e is the gateway refusing a call because the org is over a per-second request-rate limit
     (inventory_rps, create_run_rps, runtime_rps). The token bucket refills within about a second, so retrying works.
     RESOURCE_EXHAUSTED for any other limit (max_concurrent_runs, ...) means "wait for runs to drain" and must surface.
+
+    With the interceptors' defaults (4 attempts, waits of about 0.5s, 1s and 2s, each jittered by +/-50%) a refused
+    caller keeps trying for about 3.5s, a few refills of the bucket; the jitter spreads concurrent callers out.
     """
     if e.code != Code.RESOURCE_EXHAUSTED:
         return False
