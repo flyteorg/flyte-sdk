@@ -28,6 +28,28 @@ from fsspec.utils import stringify_path
 
 __all__ = ["RedisFileSystem", "RedisStreamedFile"]
 
+DEFAULT_MAX_CONNECTIONS = 100
+"""Connections a filesystem opens to one Redis server from one event loop, unless configured."""
+
+DEFAULT_POOL_TIMEOUT = 60.0
+"""Seconds a read or write waits for a free connection before it fails, unless configured."""
+
+MAX_CONNECTIONS_ENV = "FLYTE_REDIS_MAX_CONNECTIONS"
+POOL_TIMEOUT_ENV = "FLYTE_REDIS_POOL_TIMEOUT"
+
+
+def _from_env(name: str, default: float, cast) -> Any:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return default
+    try:
+        parsed = cast(value)
+    except ValueError:
+        raise ValueError(f"{name} must be a number, got {value!r}") from None
+    if parsed <= 0:
+        raise ValueError(f"{name} must be positive, got {value!r}")
+    return parsed
+
 
 def _write_local_file(lpath, data: bytes) -> None:
     parent = os.path.dirname(lpath)
@@ -52,15 +74,39 @@ class RedisFileSystem(AsyncFileSystem):
 
     protocol = "redis"
 
-    def __init__(self, client_factory=None, **storage_options):
+    def __init__(
+        self,
+        client_factory=None,
+        max_connections: int | None = None,
+        pool_timeout: float | None = None,
+        **storage_options,
+    ):
         """Create the filesystem, optionally with a custom Redis client factory.
+
+        Each Redis server gets a blocking connection pool: when all `max_connections` connections
+        are busy, a read or write waits for one to be released (up to `pool_timeout` seconds)
+        instead of failing. A process that runs many tasks at once, such as a reusable environment
+        with high concurrency, therefore shares a bounded number of connections.
 
         Args:
             client_factory: Optional callable `(netloc: str) -> redis.asyncio.Redis`,
-                primarily for testing (e.g. fakeredis). Defaults to `redis.asyncio.from_url`.
+                primarily for testing (e.g. fakeredis). When given, the pool settings are not used.
+            max_connections: Connections opened to one server per event loop. Defaults to the
+                `FLYTE_REDIS_MAX_CONNECTIONS` environment variable, else 100.
+            pool_timeout: Seconds to wait for a free connection before raising
+                `redis.exceptions.ConnectionError`. Defaults to the `FLYTE_REDIS_POOL_TIMEOUT`
+                environment variable, else 60.
         """
         super().__init__(**storage_options)
         self._client_factory = client_factory
+        self._max_connections = (
+            max_connections
+            if max_connections is not None
+            else _from_env(MAX_CONNECTIONS_ENV, DEFAULT_MAX_CONNECTIONS, int)
+        )
+        self._pool_timeout = (
+            pool_timeout if pool_timeout is not None else _from_env(POOL_TIMEOUT_ENV, DEFAULT_POOL_TIMEOUT, float)
+        )
         # Redis asyncio clients bind connections to the event loop they are first used on. fsspec
         # may drive this filesystem both from the caller's loop (await fs._info(...)) and from its
         # own dedicated IO-loop thread (sync mirrors), so cache one client per (netloc, loop).
@@ -88,7 +134,14 @@ class RedisFileSystem(AsyncFileSystem):
             return self._client_factory(netloc)
         import redis.asyncio as aioredis
 
-        return aioredis.Redis.from_url(f"redis://{netloc}")
+        # A blocking pool makes callers wait for a free connection. The default pool would instead
+        # raise MaxConnectionsError once it is full, and redis-py 8 caps it at 100 connections.
+        pool = aioredis.BlockingConnectionPool.from_url(
+            f"redis://{netloc}",
+            max_connections=self._max_connections,
+            timeout=self._pool_timeout,
+        )
+        return aioredis.Redis(connection_pool=pool)
 
     def _client(self, netloc: str):
         key = (netloc, id(asyncio.get_running_loop()))
