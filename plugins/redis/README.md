@@ -65,7 +65,7 @@ data = b"".join([c async for c in storage.get_stream("redis://localhost:6379/scr
 - No TTL is applied; keys persist until removed (`storage` deletes, `redis-cli DEL`, or server
   eviction policy).
 - `rediss://` (TLS) is not wired up yet; it would only need a second entry point alias.
-- Connections are pooled per Redis server and event loop, up to 100 by default. When all are busy,
+- Connections are pooled per Redis server and event loop, up to 16 by default. When all are busy,
   a read or write waits for a free one (up to 60 seconds) instead of failing, so a process running
   hundreds of tasks at once shares a bounded number of connections. Set
   `FLYTE_REDIS_MAX_CONNECTIONS` and `FLYTE_REDIS_POOL_TIMEOUT` (seconds) to change these.

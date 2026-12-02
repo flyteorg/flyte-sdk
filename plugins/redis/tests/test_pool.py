@@ -14,7 +14,7 @@ import pytest
 import redis.asyncio.connection as redis_connection
 from fakeredis.aioredis import FakeAsyncRedisConnection
 
-from flyteplugins.redis.fs import RedisFileSystem
+from flyteplugins.redis.fs import DEFAULT_MAX_CONNECTIONS, RedisFileSystem
 
 NETLOC = "localhost:6379"
 BASE = f"redis://{NETLOC}"
@@ -65,13 +65,13 @@ async def _round_trips(fs: RedisFileSystem, n: int) -> None:
 async def test_more_concurrent_operations_than_connections_wait(server):
     # More concurrent reads and writes than the pool has connections: callers must wait for a free
     # connection, not fail. With redis-py 8's default pool (100 connections) this raised
-    # MaxConnectionsError.
+    # MaxConnectionsError. The plugin now defaults to 16 and makes callers wait.
     fs = RedisFileSystem(skip_instance_cache=True)
     await _round_trips(fs, 300)
 
     pool = fs._client(NETLOC).connection_pool
     assert isinstance(pool, redis_connection.BlockingConnectionPool)
-    assert pool.max_connections == 100
+    assert pool.max_connections == DEFAULT_MAX_CONNECTIONS == 16
 
 
 @pytest.mark.asyncio

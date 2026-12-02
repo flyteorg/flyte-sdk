@@ -28,7 +28,7 @@ from fsspec.utils import stringify_path
 
 __all__ = ["RedisFileSystem", "RedisStreamedFile"]
 
-DEFAULT_MAX_CONNECTIONS = 100
+DEFAULT_MAX_CONNECTIONS = 16
 """Connections a filesystem opens to one Redis server from one event loop, unless configured."""
 
 DEFAULT_POOL_TIMEOUT = 60.0
