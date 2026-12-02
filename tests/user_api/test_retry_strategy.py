@@ -187,3 +187,81 @@ def test_task_accepts_valid_bare_retries(good):
     async def t(): ...
 
     assert isinstance(t.retries, RetryStrategy)
+
+
+# ---------------- on_resource_error / on_system_error ----------------
+
+_CLASS_POLICY_FIELDS = ["on_resource_error", "on_system_error"]
+
+
+def test_retry_strategy_class_policies_default_to_unset():
+    r = RetryStrategy(count=3)
+    assert r.on_resource_error is None
+    assert r.on_system_error is None
+
+
+@pytest.mark.parametrize("field", _CLASS_POLICY_FIELDS)
+@pytest.mark.parametrize("n", [0, 1, 10])
+def test_retry_strategy_class_policy_int_is_normalized(field, n):
+    r = RetryStrategy(count=3, **{field: n})
+    policy = getattr(r, field)
+    assert isinstance(policy, RetryStrategy)
+    assert policy.count == n
+    assert policy.backoff is None
+
+
+@pytest.mark.parametrize("field", _CLASS_POLICY_FIELDS)
+def test_retry_strategy_class_policy_zero_is_not_unset(field):
+    assert getattr(RetryStrategy(count=3, **{field: 0}), field) == RetryStrategy(count=0)
+
+
+@pytest.mark.parametrize("field", _CLASS_POLICY_FIELDS)
+def test_retry_strategy_class_policy_accepts_strategy_with_backoff(field):
+    nested = RetryStrategy(count=2, backoff=Backoff(base=timedelta(seconds=30)))
+    r = RetryStrategy(count=3, **{field: nested})
+    assert getattr(r, field) is nested
+
+
+@pytest.mark.parametrize("field", _CLASS_POLICY_FIELDS)
+@pytest.mark.parametrize("bad", [1.5, "3", [3], object()])
+def test_retry_strategy_class_policy_rejects_other_types(field, bad):
+    with pytest.raises(
+        ValueError, match=rf"RetryStrategy\.{field} must be an int \(a retry count\) or a flyte\.RetryStrategy"
+    ):
+        RetryStrategy(count=3, **{field: bad})
+
+
+@pytest.mark.parametrize("field", _CLASS_POLICY_FIELDS)
+def test_retry_strategy_class_policy_rejects_negative(field):
+    with pytest.raises(ValueError, match=rf"RetryStrategy\.{field} must be greater than or equal to 0, got -1"):
+        RetryStrategy(count=3, **{field: -1})
+
+
+@pytest.mark.parametrize("field", _CLASS_POLICY_FIELDS)
+@pytest.mark.parametrize("nested_field", _CLASS_POLICY_FIELDS)
+def test_retry_strategy_class_policy_rejects_nested_class_policy(field, nested_field):
+    nested = RetryStrategy(count=1, **{nested_field: 0})
+    with pytest.raises(ValueError, match=rf"RetryStrategy\.{field} must not set {nested_field} itself"):
+        RetryStrategy(count=3, **{field: nested})
+
+
+@pytest.mark.parametrize("too_many", [11, RetryStrategy(count=11)])
+def test_retry_strategy_on_resource_error_is_bounded(too_many):
+    with pytest.raises(ValueError, match=r"RetryStrategy\.on_resource_error allows at most 10 retries, got 11"):
+        RetryStrategy(count=3, on_resource_error=too_many)
+
+
+def test_retry_strategy_on_system_error_is_not_bounded_by_the_sdk():
+    # The platform limit is not known to the SDK; a value above it is capped by the backend.
+    assert RetryStrategy(count=0, on_system_error=100).on_system_error.count == 100
+
+
+def test_task_keeps_class_policies():
+    env = flyte.TaskEnvironment(name="retries_env_class_policies")
+
+    @env.task(retries=RetryStrategy(count=3, on_resource_error=0, on_system_error=2))
+    async def t(): ...
+
+    assert t.retries.count == 3
+    assert t.retries.on_resource_error == RetryStrategy(count=0)
+    assert t.retries.on_system_error == RetryStrategy(count=2)

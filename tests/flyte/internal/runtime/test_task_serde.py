@@ -8,6 +8,7 @@ from flyteidl2.core import identifier_pb2, interface_pb2, literals_pb2, tasks_pb
 from flyteidl2.core.security_pb2 import Secret as ProtoSecret
 from flyteidl2.core.security_pb2 import SecurityContext
 from flyteidl2.task import common_pb2, environment_pb2
+from google.protobuf.duration_pb2 import Duration
 from kubernetes.client import (
     CoreV1ResourceClaim,
     V1Container,
@@ -924,6 +925,75 @@ def test_get_proto_retry_strategy_backoff_constant_no_cap():
     assert proto.backoff.base.seconds == 2
     assert proto.backoff.factor == 1.0
     assert not proto.backoff.HasField("cap")
+
+
+def test_get_proto_retry_strategy_class_policies_unset():
+    proto = get_proto_retry_strategy(RetryStrategy(count=5))
+    assert not proto.HasField("on_resource_error")
+    assert not proto.HasField("on_system_error")
+
+
+@pytest.mark.parametrize("field", ["on_resource_error", "on_system_error"])
+def test_get_proto_retry_strategy_class_policy_zero_is_written(field):
+    # 0 retries is a policy of its own, distinct from the field being unset.
+    proto = get_proto_retry_strategy(RetryStrategy(count=5, **{field: 0}))
+    assert proto.retries == 5
+    assert proto.HasField(field)
+    assert getattr(proto, field).retries == 0
+    assert not getattr(proto, field).HasField("backoff")
+    other = "on_system_error" if field == "on_resource_error" else "on_resource_error"
+    assert not proto.HasField(other)
+
+
+def test_get_proto_retry_strategy_class_policies_with_backoff():
+    proto = get_proto_retry_strategy(
+        RetryStrategy(
+            count=3,
+            backoff=Backoff(base=timedelta(seconds=10), factor=2.0, cap=timedelta(minutes=5)),
+            on_resource_error=RetryStrategy(count=2, backoff=Backoff(base=timedelta(seconds=30))),
+            on_system_error=RetryStrategy(
+                count=4, backoff=Backoff(base=timedelta(seconds=1), factor=3.0, cap=timedelta(seconds=60))
+            ),
+        )
+    )
+    assert proto == literals_pb2.RetryStrategy(
+        retries=3,
+        backoff=literals_pb2.Backoff(base=Duration(seconds=10), factor=2.0, cap=Duration(seconds=300)),
+        on_resource_error=literals_pb2.RetryPolicy(
+            retries=2, backoff=literals_pb2.Backoff(base=Duration(seconds=30), factor=1.0)
+        ),
+        on_system_error=literals_pb2.RetryPolicy(
+            retries=4, backoff=literals_pb2.Backoff(base=Duration(seconds=1), factor=3.0, cap=Duration(seconds=60))
+        ),
+    )
+
+
+def test_get_proto_retry_strategy_class_policies_survive_the_wire():
+    proto = get_proto_retry_strategy(RetryStrategy(count=1, on_resource_error=0, on_system_error=2))
+    parsed = literals_pb2.RetryStrategy.FromString(proto.SerializeToString())
+    assert parsed.HasField("on_resource_error")
+    assert parsed.on_resource_error.retries == 0
+    assert parsed.on_system_error.retries == 2
+
+
+def test_get_proto_retry_strategy_class_policy_assigned_as_int():
+    # RetryStrategy is mutable, so a field assigned after construction skips normalization.
+    retries = RetryStrategy(count=1)
+    retries.on_resource_error = 4
+    assert get_proto_retry_strategy(retries).on_resource_error.retries == 4
+
+
+def test_get_proto_task_writes_class_policies():
+    env = flyte.TaskEnvironment(name="class_policies_env", image="python:3.10")
+
+    @env.task(retries=flyte.RetryStrategy(count=3, on_resource_error=0, on_system_error=2))
+    async def t(): ...
+
+    md = get_proto_task(t, _context()).metadata
+    assert md.retries.retries == 3
+    assert md.retries.HasField("on_resource_error")
+    assert md.retries.on_resource_error.retries == 0
+    assert md.retries.on_system_error.retries == 2
 
 
 # ---------------- Timeout serde ----------------

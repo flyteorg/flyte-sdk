@@ -1,7 +1,17 @@
 # Retries & Timeouts
 
 These examples cover how Flyte tasks handle retries (`RetryStrategy`) and the
-three timeout bounds on `flyte.Timeout`:
+three timeout bounds on `flyte.Timeout`.
+
+`RetryStrategy` has one setting per class of failure:
+
+| Setting             | Failure class | Covers                                                                 | When unset                          |
+| ------------------- | ------------- | ---------------------------------------------------------------------- | ----------------------------------- |
+| `count`, `backoff`  | user          | exceptions from user code, timeouts                                    | no retries                          |
+| `on_resource_error` | resource      | OOM kill, `disk` limit exceeded, eviction of a task over its requests  | retried like a user failure         |
+| `on_system_error`   | system        | lost node, spot preemption, infrastructure errors                      | the platform's own retry limit      |
+
+The timeout bounds:
 
 | Bound             | Scope        | Anchored at                         | Enforced by     |
 | ----------------- | ------------ | ----------------------------------- | --------------- |
@@ -18,6 +28,7 @@ attempts run. The other two are per-attempt and respect `retries`.
 | ------------------------------- | -------------------------------------------------------------------- |
 | `backoff.py`                    | Focused demo of exponential backoff between **user** retries (`base`/`factor`/`cap`). Run locally to watch the inter-attempt gaps grow `1s → 2s → 4s → 5s` (capped). |
 | `retry_and_timeout.py`          | Full lap of all controls in one task: retries with backoff, all three timeout bounds, `NonRecoverableError` short-circuit. Run locally with `flyte.init()` to observe `Backoff` delays. |
+| `resource_retries.py`           | Per-class retry policies: `on_resource_error` for a task evicted for exceeding its `disk` limit (never retried, or retried a set number of times with a backoff), a parent that catches `EphemeralStorageLimitExceededError` and reruns the task with more `disk`, and `on_system_error` to cap the platform's own retries. Needs a real cluster. |
 | `non_recoverable_error.py`      | `NonRecoverableError` terminates a task on the first attempt even when `retries=3`. |
 | `max_runtime.py`                | Single `max_runtime` task that sleeps past its budget — TIMED_OUT, no retries. |
 | `queued_timeout.py`             | Single `max_queued_time` task that requests a GPU the cluster doesn't have, so the pod stays Pending and the budget fires. |
