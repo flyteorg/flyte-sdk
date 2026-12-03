@@ -200,7 +200,7 @@ class RedisFileSystem(AsyncFileSystem):
         # Starting the generator on the running loop registers it with the loop, whose
         # shutdown_asyncgens() (run by asyncio.run before it closes the loop) then runs `finally`.
         # It yields at once, so one synchronous step starts it.
-        step = agen.asend(None)
+        step = agen.__anext__()
         try:
             step.send(None)
         except StopIteration:
