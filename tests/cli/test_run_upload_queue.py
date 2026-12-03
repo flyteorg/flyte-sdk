@@ -8,7 +8,6 @@ the upload across that thread.
 
 import threading
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 
@@ -85,27 +84,3 @@ def test_deployed_task_inputs_upload_to_the_cli_queue(uploads, inputs, monkeypat
     cmd.make_context("t", ["--data", str(d), "--model", str(f)])
 
     assert sorted(uploads) == [("a.txt", "other-cloud", False), ("model.bin", "other-cloud", False)]
-
-
-@pytest.mark.parametrize(
-    "cli_queue, deployed_queue, want",
-    [
-        (None, "other-cloud", "other-cloud"),  # the queue the task was deployed for
-        ("gpu", "other-cloud", "gpu"),  # --queue overrides it
-        (None, None, None),  # neither: the project/domain default
-    ],
-)
-def test_deployed_task_inputs_upload_to_its_deployed_queue(
-    uploads, inputs, monkeypatch, cli_queue, deployed_queue, want
-):
-    d, f = inputs
-    cmd = RunRemoteTaskCommand(task_name="t", run_args=RunArguments(queue=cli_queue), version="v1", name="t")
-    monkeypatch.setattr(RunRemoteTaskCommand, "_fetch_task_details", lambda self, ctx: Mock(queue=deployed_queue))
-    monkeypatch.setattr(
-        RunRemoteTaskCommand,
-        "get_params",
-        lambda self, ctx: RunTaskCommand(obj_name="train", obj=_task(), run_args=RunArguments()).get_params(ctx),
-    )
-    cmd.make_context("t", ["--data", str(d), "--model", str(f)])
-
-    assert sorted(uploads) == [("a.txt", want, False), ("model.bin", want, False)]

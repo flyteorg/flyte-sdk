@@ -753,11 +753,11 @@ async def test_deploy_task_without_triggers_emits_no_trigger_count(monkeypatch):
     [
         ("gpu", None, "gpu"),  # the environment's queue
         ("gpu", "cpu", "cpu"),  # flyte deploy --queue
-        (None, None, ""),  # neither: runs take the project/domain default queue
+        (None, None, ""),  # neither: the project/domain default queue
     ],
 )
-async def test_deploy_task_records_its_queue(monkeypatch, env_queue, override, expected):
-    """A run that names no queue is placed on the queue the task's code bundle was uploaded for."""
+async def test_deploy_task_sends_its_queue(monkeypatch, env_queue, override, expected):
+    """The server records the cluster pool of the queue the task's code bundle was uploaded for."""
     root_dir = pathlib.Path(__file__).parents[2].resolve()
     monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
 
@@ -778,7 +778,7 @@ async def test_deploy_task_records_its_queue(monkeypatch, env_queue, override, e
     ):
         await _deploy_task(task, context, dryrun=False, queue=override)
 
-    assert deploy.call_args.args[0].spec.queue == expected
+    assert deploy.call_args.args[0].queue == expected
 
 
 @pytest.mark.parametrize(
