@@ -1,12 +1,11 @@
 """
-Retry policies for resource and system failures.
+Retries of resource and system failures.
 
-`RetryStrategy.count` covers failures of user code. Two more settings cover the other classes:
-
-- `on_resource_error`: the task did not fit its resources. It was OOM killed, exceeded its `disk`
-  limit, or was evicted from a node that ran low on a resource the task was using more of than
-  it requested. Unset, such a failure is retried like a user failure.
-- `on_system_error`: an upper bound on the retries the platform makes for failures it attributes
+- A task that did not fit its resources fails with a user failure: it was OOM killed, exceeded its
+  `disk` limit, or was evicted from a node that ran low on a resource the task was using more of
+  than it requested. It is retried `RetryStrategy.count` times, paced by `RetryStrategy.backoff`,
+  like a task whose code raised an exception.
+- `on_system_error` is an upper bound on the retries the platform makes for failures it attributes
   to itself, such as a lost node or a spot preemption.
 
 The tasks here write more to local disk than their `disk` resource allows, so the kubelet evicts
@@ -60,21 +59,16 @@ async def fill_disk(size_gb: int, hold_seconds: int) -> int:
     return written
 
 
-# Never retry a resource failure. Without `on_resource_error` the eviction would be retried 3 times
-# like a failure of user code, and every attempt would fill the disk and be evicted again.
-@env.task(retries=flyte.RetryStrategy(count=3, on_resource_error=0))
+# No retries: the task fails on its first eviction with `EphemeralStorageLimitExceededError`.
+@env.task
 async def fail_fast(size_gb: int = 2, hold_seconds: int = 120) -> int:
     return await fill_disk(size_gb, hold_seconds)
 
 
-# Retry a resource failure twice, 30 seconds apart. These retries have their own budget: the 3 user
-# retries stay available for failures of user code.
-@env.task(
-    retries=flyte.RetryStrategy(
-        count=3,
-        on_resource_error=flyte.RetryStrategy(count=2, backoff=flyte.Backoff(base=timedelta(seconds=30))),
-    ),
-)
+# An eviction uses up the task's retries like a failure of user code. This task is retried twice,
+# 30 seconds apart. Every attempt fills the disk and is evicted again, so it fails after 3 attempts:
+# a failure to fit `resources` repeats until they change.
+@env.task(retries=flyte.RetryStrategy(count=2, backoff=flyte.Backoff(base=timedelta(seconds=30))))
 async def retry_with_backoff(size_gb: int = 2, hold_seconds: int = 120) -> int:
     return await fill_disk(size_gb, hold_seconds)
 

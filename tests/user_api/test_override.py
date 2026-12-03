@@ -491,55 +491,55 @@ def _serialization_context() -> SerializationContext:
     )
 
 
-def test_override_retries_with_class_policies():
-    """`on_resource_error` and `on_system_error` set through override reach the task and its proto."""
-    overridden = oomer.override(retries=RetryStrategy(count=2, on_resource_error=0, on_system_error=1))
+def test_override_retries_with_on_system_error():
+    """`on_system_error` set through override reaches the task and its proto."""
+    overridden = oomer.override(retries=RetryStrategy(count=2, on_system_error=1))
 
-    assert overridden.retries.on_resource_error == RetryStrategy(count=0)
     assert overridden.retries.on_system_error == RetryStrategy(count=1)
     assert oomer.retries == RetryStrategy(count=0)
 
     retries = get_proto_task(overridden, _serialization_context()).metadata.retries
     assert retries.retries == 2
-    assert retries.HasField("on_resource_error")
-    assert retries.on_resource_error.retries == 0
     assert retries.on_system_error.retries == 1
 
 
-def test_override_retries_zero_count_with_class_policy_is_applied():
-    """A strategy with `count=0` still carries class policies, so it must not be read as "no override"."""
+def test_override_retries_zero_count_with_on_system_error_is_applied():
+    """A strategy with `count=0` still carries `on_system_error`, so it must not be read as "no override"."""
     task = oomer.override(retries=3)
 
-    overridden = task.override(retries=RetryStrategy(count=0, on_resource_error=0))
+    overridden = task.override(retries=RetryStrategy(count=0, on_system_error=0))
 
-    assert overridden.retries == RetryStrategy(count=0, on_resource_error=0)
+    assert overridden.retries == RetryStrategy(count=0, on_system_error=0)
 
 
-def test_override_other_fields_keeps_class_policies():
-    task = oomer.override(retries=RetryStrategy(count=2, on_resource_error=1))
+def test_override_other_fields_keeps_on_system_error():
+    task = oomer.override(retries=RetryStrategy(count=2, on_system_error=1))
 
     overridden = task.override(resources=flyte.Resources(cpu=2, memory="1Gi"))
 
-    assert overridden.retries == RetryStrategy(count=2, on_resource_error=1)
+    assert overridden.retries == RetryStrategy(count=2, on_system_error=1)
 
 
-def test_override_ref_task_retries_with_class_policies():
-    """A remote task's retry strategy is replaced as a whole, class policies included."""
-    task = oomer.override(retries=RetryStrategy(count=4, on_resource_error=3, on_system_error=5))
+def test_override_ref_task_retries_with_on_system_error():
+    """A remote task's retry strategy is replaced as a whole, `on_system_error` included."""
+    task = oomer.override(retries=RetryStrategy(count=4, on_system_error=5))
     task_template = get_proto_task(task, _serialization_context())
     td = TaskDetails(
         pb2=task_definition_pb2.TaskDetails(spec=task_definition_pb2.TaskSpec(task_template=task_template))
     )
 
-    with_policy = td.override(retries=RetryStrategy(count=0, on_resource_error=0))
+    with_policy = td.override(retries=RetryStrategy(count=0, on_system_error=0))
     retries = with_policy.pb2.spec.task_template.metadata.retries
     assert retries.retries == 0
-    assert retries.HasField("on_resource_error")
-    assert retries.on_resource_error.retries == 0
+    assert retries.HasField("on_system_error")
+    assert retries.on_system_error.retries == 0
+
+    without_policy = td.override(retries=RetryStrategy(count=1))
+    retries = without_policy.pb2.spec.task_template.metadata.retries
+    assert retries.retries == 1
     assert not retries.HasField("on_system_error")
 
     untouched = td.override(short_name="renamed")
     retries = untouched.pb2.spec.task_template.metadata.retries
     assert retries.retries == 4
-    assert retries.on_resource_error.retries == 3
     assert retries.on_system_error.retries == 5

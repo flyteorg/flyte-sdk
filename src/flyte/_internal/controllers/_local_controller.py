@@ -33,9 +33,8 @@ R = TypeVar("R")
 # Fallback backoff used when the task's RetryStrategy has no Backoff set.
 # When `RetryStrategy.backoff` is supplied, the local controller honors it
 # directly so behavior matches the platform's leasor.
-# `RetryStrategy.on_resource_error` and `RetryStrategy.on_system_error` are not consulted:
-# a local run has no kubelet to OOM kill or evict a task and no platform retries, so every
-# failure is a user failure retried against `RetryStrategy.count`.
+# `RetryStrategy.on_system_error` is not consulted: a local run has no platform retries, so
+# every failure is a user failure retried against `RetryStrategy.count`.
 _MIN_BACKOFF_ON_ERR_SEC = 0.5
 _BACKOFF_MULTIPLIER = 2.0
 

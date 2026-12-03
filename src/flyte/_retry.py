@@ -2,15 +2,13 @@
 Retry policy for Flyte tasks.
 
 A retry is a fresh attempt at executing a failed action. How a failure is
-retried depends on its class, and `RetryStrategy` has one setting per class:
+retried depends on its class:
 
-- *User* failures: an exception raised by user code, or a timeout.
+- *User* failures: an exception raised by user code, a timeout, or a task that
+  did not fit the resources it asked for. Such a task was OOM killed, exceeded
+  its ephemeral storage (`disk`) limit, or was evicted from a node that ran
+  low on a resource the task was using more of than it requested.
   `RetryStrategy.count` is the number of user retries.
-- *Resource* failures: the task did not fit the resources it asked for. It was
-  OOM killed, exceeded its ephemeral storage (`disk`) limit, or was evicted
-  from a node that ran low on a resource the task was using more of than it
-  requested. `RetryStrategy.on_resource_error` gives these their own budget;
-  when it is unset they are retried like user failures.
 - *System* failures: the ones the platform attributes to itself, such as a
   lost node, a spot preemption or an infrastructure error. The platform
   retries these on its own, up to its own limit.
@@ -29,9 +27,6 @@ import math
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Optional, Union
-
-# The most resource retries a task may ask for. The backend enforces the same bound.
-_MAX_RESOURCE_RETRIES = 10
 
 
 @dataclass(frozen=True)
@@ -101,17 +96,12 @@ class RetryStrategy:
     Retry strategy for a task.
 
     Args:
-        count: Number of user retries. `count=0` disables retries.
+        count: Number of user retries. `count=0` disables retries. A task that did not fit its
+            resources is retried under this count too: it was OOM killed, exceeded its ephemeral
+            storage (`disk`) limit, or was evicted from a node that ran low on a resource the
+            task was using more of than it requested.
         backoff: Optional `flyte.Backoff` policy applied between retries.
             When unset, retries fire immediately back-to-back.
-        on_resource_error: How to retry a resource failure: the task was OOM killed, exceeded
-            its ephemeral storage (`disk`) limit, or was evicted from a node that ran low on a
-            resource the task was using more of than it requested. Such a failure repeats until
-            the task's `resources` change, so it rarely pays to retry it many times. An `int`
-            is the number of retries, between 0 and 10; a `RetryStrategy` adds a `backoff`
-            between them. When unset, a resource failure counts against `count` and is paced by
-            `backoff`, like a user failure. When set, resource failures have their own budget
-            and do not use up `count`; `0` means a resource failure is never retried.
         on_system_error: Upper bound on how many times the platform retries a failure it
             attributes to itself rather than to the task: a lost node, a spot preemption, an
             infrastructure error. An `int` is the bound; a `RetryStrategy` adds a `backoff`
@@ -142,28 +132,18 @@ class RetryStrategy:
     )
     async def call_api_with_backoff(): ...
 
-    # Retry user-code failures 3 times, never retry an OOM kill or an eviction for exceeding
-    # `disk`, and let the platform retry its own failures at most twice.
+    # Retry user failures, an OOM kill or an eviction for exceeding `disk` among them, 3 times,
+    # and let the platform retry its own failures at most twice.
     @env.task(
         resources=flyte.Resources(memory="8Gi", disk="24Gi"),
-        retries=flyte.RetryStrategy(count=3, on_resource_error=0, on_system_error=2),
+        retries=flyte.RetryStrategy(count=3, on_system_error=2),
     )
     async def process(): ...
-
-    # Retry a resource failure once, a minute later.
-    @env.task(
-        retries=flyte.RetryStrategy(
-            count=3,
-            on_resource_error=flyte.RetryStrategy(count=1, backoff=flyte.Backoff(base=timedelta(minutes=1))),
-        ),
-    )
-    async def process_with_resource_backoff(): ...
     ```
     """
 
     count: int
     backoff: Optional[Backoff] = None
-    on_resource_error: Union[int, "RetryStrategy", None] = None
     on_system_error: Union[int, "RetryStrategy", None] = None
 
     def __post_init__(self):
@@ -178,40 +158,32 @@ class RetryStrategy:
         if self.count < 0:
             raise ValueError(f"RetryStrategy.count must be greater than or equal to 0, got {self.count}")
 
-        self.on_resource_error = _normalize_class_policy("on_resource_error", self.on_resource_error)
-        if self.on_resource_error is not None and self.on_resource_error.count > _MAX_RESOURCE_RETRIES:
-            raise ValueError(
-                f"RetryStrategy.on_resource_error allows at most {_MAX_RESOURCE_RETRIES} retries, "
-                f"got {self.on_resource_error.count}"
-            )
-        self.on_system_error = _normalize_class_policy("on_system_error", self.on_system_error)
+        self.on_system_error = _normalize_system_policy(self.on_system_error)
 
 
-def _normalize_class_policy(field: str, value: Union[int, RetryStrategy, None]) -> Optional[RetryStrategy]:
+def _normalize_system_policy(value: Union[int, RetryStrategy, None]) -> Optional[RetryStrategy]:
     """
-    Validates `RetryStrategy.on_resource_error` or `RetryStrategy.on_system_error` and returns it as a
-    `RetryStrategy`, or `None` when the field is unset.
+    Validates `RetryStrategy.on_system_error` and returns it as a `RetryStrategy`, or `None` when
+    the field is unset.
 
     Args:
-        field: Name of the field, for error messages.
         value: The field as the user wrote it.
     """
     if value is None:
         return None
     if isinstance(value, RetryStrategy):
-        # A class policy is a count and a backoff. A policy inside a policy has no meaning and no place
+        # The policy is a count and a backoff. A policy inside a policy has no meaning and no place
         # on the wire.
-        for nested in ("on_resource_error", "on_system_error"):
-            if getattr(value, nested) is not None:
-                raise ValueError(
-                    f"RetryStrategy.{field} must not set {nested} itself; "
-                    f"only count and backoff apply to a nested RetryStrategy"
-                )
+        if value.on_system_error is not None:
+            raise ValueError(
+                "RetryStrategy.on_system_error must not set on_system_error itself; "
+                "only count and backoff apply to a nested RetryStrategy"
+            )
         return value
     if not isinstance(value, int):
         raise ValueError(
-            f"RetryStrategy.{field} must be an int (a retry count) or a flyte.RetryStrategy, got {value!r}"
+            f"RetryStrategy.on_system_error must be an int (a retry count) or a flyte.RetryStrategy, got {value!r}"
         )
     if value < 0:
-        raise ValueError(f"RetryStrategy.{field} must be greater than or equal to 0, got {value}")
+        raise ValueError(f"RetryStrategy.on_system_error must be greater than or equal to 0, got {value}")
     return RetryStrategy(count=value)

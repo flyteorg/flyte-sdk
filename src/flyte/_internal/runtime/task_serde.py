@@ -158,10 +158,8 @@ def get_proto_retry_strategy(
     proto = literals_pb2.RetryStrategy(retries=retries.count)
     if retries.backoff is not None:
         proto.backoff.CopyFrom(_backoff_to_proto(retries.backoff))
-    # A class policy is written only when the task sets one: an unset field and a policy of 0 retries
-    # mean different things to the backend.
-    if retries.on_resource_error is not None:
-        proto.on_resource_error.CopyFrom(_retry_policy_to_proto(retries.on_resource_error))
+    # The system policy is written only when the task sets one: an unset field and a policy of 0
+    # retries mean different things to the backend.
     if retries.on_system_error is not None:
         proto.on_system_error.CopyFrom(_retry_policy_to_proto(retries.on_system_error))
     return proto
