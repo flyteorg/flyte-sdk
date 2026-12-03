@@ -680,6 +680,29 @@ async def test_apply_overrides_deployed_task_skips_sys_path(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("run_queue", "expected"), [(None, "gpu"), ("cpu", "cpu")])
+async def test_apply_overrides_deployed_task_runs_on_its_queue(monkeypatch, run_queue, expected):
+    """A deployed task runs on the queue its code bundle was uploaded for unless the run names one."""
+    from flyteidl2.task import task_definition_pb2
+
+    from flyte._run import _Runner
+    from flyte.remote._task import TaskDetails
+
+    root_dir = _sys_path_runner(monkeypatch)
+    mock_client, _ = _make_mock_client()
+    await _init_for_testing(client=mock_client, project="test", domain="test", root_dir=root_dir)
+
+    details = TaskDetails(
+        pb2=task_definition_pb2.TaskDetails(
+            task_id=task_definition_pb2.TaskIdentifier(name="e.t", version="v1"),
+            spec=task_definition_pb2.TaskSpec(queue="gpu"),
+        )
+    )
+    out = _Runner(force_mode="remote", queue=run_queue)._apply_overrides(None, task=details)
+    assert out.queue == expected
+
+
+@pytest.mark.asyncio
 async def test_apply_overrides_deployed_base_strips_inherited_sys_path(monkeypatch):
     """Rerun/recover of a deployed run: older SDKs sent _F_SYS_PATH for deployed tasks too, so the
     inherited floor is scrubbed and nothing re-adds it."""

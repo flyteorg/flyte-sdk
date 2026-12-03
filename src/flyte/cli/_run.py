@@ -713,8 +713,24 @@ class RunRemoteTaskCommand(common.BoolFlagValueHintMixin, click.RichCommand):
         self.task_name = task_name
         self.run_args = run_args
         self.version = version
+        self._task_details: Any = None
 
         super().__init__(*args, **kwargs)
+
+    def _fetch_task_details(self, ctx: click.Context) -> Any:
+        """The deployed task at the pinned version, as the execution path runs it; fetched once."""
+        if self._task_details is None:
+            import flyte.remote
+
+            common.initialize_config(
+                ctx,
+                self.run_args.project,
+                self.run_args.domain,
+                sync_local_sys_paths=not self.run_args.no_sync_local_sys_paths,
+            )
+            task = flyte.remote.Task.get(self.task_name, version=self.version, auto_version="latest")
+            self._task_details = task.fetch()
+        return self._task_details
 
     def _validate_required_params(self, ctx: click.Context) -> None:
         """
@@ -846,24 +862,16 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
 
     def parse_args(self, ctx: click.Context, args: List[str]) -> List[str]:
         # As RunTaskCommand.parse_args: local File/Dir/DataFrame inputs go to the storage of the
-        # `--queue` the run is sent to (a deployed task carries no queue of its own).
-        return _parse_in_upload_queue(super().parse_args, ctx, args, self.run_args.queue)
+        # queue the run is sent to: `--queue`, else the queue the task was deployed for.
+        queue = self.run_args.queue or self._fetch_task_details(ctx).queue
+        return _parse_in_upload_queue(super().parse_args, ctx, args, queue)
 
     def get_params(self, ctx: click.Context) -> List[click.Parameter]:
         # Note this function may be called multiple times by click.
-        import flyte.remote
         from flyte._internal.runtime.types_serde import transform_native_to_typed_interface
 
-        common.initialize_config(
-            ctx,
-            self.run_args.project,
-            self.run_args.domain,
-            sync_local_sys_paths=not self.run_args.no_sync_local_sys_paths,
-        )
-
         # Build the input form from the pinned version, exactly like the execution path.
-        task = flyte.remote.Task.get(self.task_name, version=self.version, auto_version="latest")
-        task_details = task.fetch()
+        task_details = self._fetch_task_details(ctx)
 
         interface = transform_native_to_typed_interface(task_details.interface)
         if interface is None:

@@ -237,6 +237,9 @@ async def _deploy_task(
             custom_context={},
         )
         spec = translate_task_to_wire(task, serialization_context, default_inputs=default_inputs, task_context=tctx)
+        # Record the queue the code bundle was uploaded for, so a run that names no queue is placed
+        # in the pool that can read it rather than on the project/domain default queue.
+        spec.queue = queue or task.queue or ""
         # Insert ENV description into spec
         env = task.parent_env() if task.parent_env else None
         if env and env.description:

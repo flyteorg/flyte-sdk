@@ -747,6 +747,40 @@ async def test_deploy_task_without_triggers_emits_no_trigger_count(monkeypatch):
     count_mock.assert_not_called()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("env_queue", "override", "expected"),
+    [
+        ("gpu", None, "gpu"),  # the environment's queue
+        ("gpu", "cpu", "cpu"),  # flyte deploy --queue
+        (None, None, ""),  # neither: runs take the project/domain default queue
+    ],
+)
+async def test_deploy_task_records_its_queue(monkeypatch, env_queue, override, expected):
+    """A run that names no queue is placed on the queue the task's code bundle was uploaded for."""
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+
+    env = flyte.TaskEnvironment(name="test_env", image="python:3.10", queue=env_queue)
+
+    @env.task()
+    async def task() -> None:
+        pass
+
+    context = SerializationContext(version="v1", root_dir=root_dir)
+    deploy = AsyncMock()
+
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=Mock(sync_local_sys_paths=False)),
+        patch("flyte._deploy.get_client", return_value=Mock(task_service=Mock(deploy_task=deploy))),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+    ):
+        await _deploy_task(task, context, dryrun=False, queue=override)
+
+    assert deploy.call_args.args[0].spec.queue == expected
+
+
 @pytest.mark.parametrize(
     ("kwargs", "expected"),
     [

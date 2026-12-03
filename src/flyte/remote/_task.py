@@ -463,9 +463,9 @@ class TaskDetails(ToJSONMixin):
     @property
     def queue(self) -> Optional[str]:
         """
-        Get the queue name to use for task execution, if overridden.
+        Get the queue name to use for task execution: the override, else the queue the task was deployed for.
         """
-        return self.overriden_queue
+        return self.overriden_queue or self.pb2.spec.queue or None
 
     def override(
         self,

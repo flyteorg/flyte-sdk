@@ -64,6 +64,8 @@ def _build_remote_interface(
 class _FakeTaskDetails:
     """Stand-in for `flyte.remote.TaskDetails` with a real `NativeInterface`."""
 
+    queue = None  # deployed for the project/domain default queue
+
     def __init__(self, interface: NativeInterface):
         self._interface = interface
 
