@@ -152,7 +152,7 @@ async def _get_model_files(stream_safetensors: bool = STREAM_SAFETENSORS):
 def _tensor_parallel_size(argv: list[str]) -> int:
     """The tensor-parallel size the server args ask for, read without building SGLang's ServerArgs.
 
-    ``prepare_server_args`` can read the model's config from ``--model-path``, which isn't on
+    `prepare_server_args` can read the model's config from `--model-path`, which isn't on
     disk until the download it decides on has run.
     """
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
