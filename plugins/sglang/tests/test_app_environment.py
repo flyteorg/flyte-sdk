@@ -696,3 +696,30 @@ def test_clone_with_model_dir():
     clone = app.clone_with("clone", model_dir="/dev/shm/model")
     assert clone.model_dir == "/dev/shm/model"
     assert clone.env_vars["FLYTE_MODEL_LOADER_LOCAL_MODEL_PATH"] == "/dev/shm/model"
+
+
+def test_string_model_path_is_downloaded_as_a_directory():
+    """fserve only downloads parameters typed as a file or directory, and a string has no type."""
+    from flyte.app._parameter import SerializableParameter
+
+    app = SGLangAppEnvironment(
+        name="test-app",
+        model_path="s3://bucket/model",
+        draft_model_path="s3://bucket/draft",
+        speculative_config={"algorithm": "EAGLE3"},
+        model_id="test-model",
+        stream_model=False,
+    )
+    for param in app.parameters:
+        serialized = SerializableParameter.from_parameter(param)
+        assert serialized.type == "directory"
+        assert serialized.download is True
+
+
+def test_streamed_model_path_stays_a_string():
+    from flyte.app._parameter import SerializableParameter
+
+    app = SGLangAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    serialized = SerializableParameter.from_parameter(app.parameters[0])
+    assert serialized.type == "string"
+    assert serialized.download is False

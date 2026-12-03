@@ -251,8 +251,15 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
             input_kwargs["download"] = True
             input_kwargs["mount"] = self._model_mount_path
 
+        # A plain string path has no type of its own, and fserve only downloads parameters typed
+        # as a file or directory, so without this the weights were never downloaded.
+        def as_dir(value: Any) -> dict[str, Any]:
+            return {"type": "directory"} if isinstance(value, str) else {}
+
         parameters: list[Parameter] = []
         if self.model_path:
+            if input_kwargs["download"]:
+                input_kwargs.update(as_dir(self.model_path))
             parameters.append(Parameter(name="model_path", value=self.model_path, **input_kwargs))
         if self.draft_model_path:
             parameters.append(
@@ -261,6 +268,7 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
                     value=self.draft_model_path,
                     download=True,
                     mount=self._draft_model_mount_path,
+                    **as_dir(self.draft_model_path),
                 )
             )
         if parameters:
