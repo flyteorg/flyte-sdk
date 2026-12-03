@@ -19,7 +19,9 @@ Directories are emulated as key prefixes — they exist iff at least one key liv
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import sys
 from typing import Any
 from urllib.parse import urlparse
 
@@ -36,6 +38,10 @@ DEFAULT_POOL_TIMEOUT = 60.0
 
 MAX_CONNECTIONS_ENV = "FLYTE_REDIS_MAX_CONNECTIONS"
 POOL_TIMEOUT_ENV = "FLYTE_REDIS_POOL_TIMEOUT"
+
+SCAN_COUNT = 1000
+"""Keys Redis examines per SCAN step. SCAN walks the whole keyspace to find a prefix, so a larger
+step means fewer round trips when a path has no keys under it (e.g. an exists() check that misses)."""
 
 
 def _from_env(name: str, default: float, cast) -> Any:
@@ -92,7 +98,7 @@ class RedisFileSystem(AsyncFileSystem):
             client_factory: Optional callable `(netloc: str) -> redis.asyncio.Redis`,
                 primarily for testing (e.g. fakeredis). When given, the pool settings are not used.
             max_connections: Connections opened to one server per event loop. Defaults to the
-                `FLYTE_REDIS_MAX_CONNECTIONS` environment variable, else 100.
+                `FLYTE_REDIS_MAX_CONNECTIONS` environment variable, else 16.
             pool_timeout: Seconds to wait for a free connection before raising
                 `redis.exceptions.ConnectionError`. Defaults to the `FLYTE_REDIS_POOL_TIMEOUT`
                 environment variable, else 60.
@@ -109,8 +115,12 @@ class RedisFileSystem(AsyncFileSystem):
         )
         # Redis asyncio clients bind connections to the event loop they are first used on. fsspec
         # may drive this filesystem both from the caller's loop (await fs._info(...)) and from its
-        # own dedicated IO-loop thread (sync mirrors), so cache one client per (netloc, loop).
-        self._clients: dict[tuple[str, int], Any] = {}
+        # own dedicated IO-loop thread (sync mirrors), so cache one client per (loop, netloc).
+        # Keyed by the loop object, not id(loop): a new loop can reuse a closed loop's id.
+        self._clients: dict[asyncio.AbstractEventLoop, dict[str, Any]] = {}
+        # Per loop, a suspended async generator that closes the loop's clients when the loop shuts
+        # down (asyncio.run finalizes async generators while the loop still runs).
+        self._closers: dict[asyncio.AbstractEventLoop, Any] = {}
 
     # Paths stay fully qualified (like HTTPFileSystem) because fsspec constructs this filesystem
     # without the path, so the server address must travel inside each path.
@@ -144,10 +154,58 @@ class RedisFileSystem(AsyncFileSystem):
         return aioredis.Redis(connection_pool=pool)
 
     def _client(self, netloc: str):
-        key = (netloc, id(asyncio.get_running_loop()))
-        if key not in self._clients:
-            self._clients[key] = self._make_client(netloc)
-        return self._clients[key]
+        loop = asyncio.get_running_loop()
+        clients = self._clients.get(loop)
+        if clients is None:
+            self._drop_closed_loops()
+            clients = self._clients[loop] = {}
+            self._close_at_loop_shutdown(loop, clients)
+        client = clients.get(netloc)
+        if client is None:
+            client = clients[netloc] = self._make_client(netloc)
+        return client
+
+    def _drop_closed_loops(self):
+        """Forget clients of loops that closed without asyncio.run's shutdown steps.
+
+        Their connections can't be closed on a closed loop, but once nothing holds the clients the
+        garbage collector closes the sockets.
+        """
+        # list() copies the keys at once; fsspec's IO-loop thread can add a loop at the same time.
+        for loop in [loop for loop in list(self._clients) if loop.is_closed()]:
+            self._clients.pop(loop, None)
+            self._closers.pop(loop, None)
+
+    def _close_at_loop_shutdown(self, loop, clients: dict):
+        async def closer():
+            try:
+                yield
+            finally:
+                for client in list(clients.values()):
+                    with contextlib.suppress(Exception):
+                        await client.aclose()
+                    with contextlib.suppress(Exception):
+                        await client.connection_pool.disconnect()
+                clients.clear()
+                if self._clients.get(loop) is clients:
+                    self._clients.pop(loop, None)
+                self._closers.pop(loop, None)
+
+        if sys.get_asyncgen_hooks().finalizer is None:
+            # Not an asyncio loop that finalizes async generators: nothing would run the closer, so
+            # rely on _drop_closed_loops instead.
+            return
+
+        agen = closer()
+        # Starting the generator on the running loop registers it with the loop, whose
+        # shutdown_asyncgens() (run by asyncio.run before it closes the loop) then runs `finally`.
+        # It yields at once, so one synchronous step starts it.
+        step = agen.asend(None)
+        try:
+            step.send(None)
+        except StopIteration:
+            pass
+        self._closers[loop] = agen
 
     def _resolve(self, path: str):
         """Return (client, key) for a redis path."""
@@ -166,9 +224,9 @@ class RedisFileSystem(AsyncFileSystem):
                 raise FileNotFoundError(path)
             return data
 
-        if not await client.exists(key):
+        exists, size = await self._exists_and_size(client, key)
+        if not exists:
             raise FileNotFoundError(path)
-        size = await client.strlen(key)
         start = 0 if start is None else (start + size if start < 0 else start)
         end = size if end is None else (end + size if end < 0 else min(end, size))
         if end <= start:
@@ -176,13 +234,24 @@ class RedisFileSystem(AsyncFileSystem):
         # GETRANGE is end-inclusive, fsspec ranges are end-exclusive
         return await client.getrange(key, start, end - 1)
 
+    @staticmethod
+    async def _exists_and_size(client, key) -> tuple[bool, int]:
+        """EXISTS and STRLEN in one round trip (STRLEN alone can't tell a missing key from b"")."""
+        pipe = client.pipeline(transaction=True)
+        pipe.exists(key)
+        pipe.strlen(key)
+        exists, size = await pipe.execute()
+        return bool(exists), size
+
     async def _info(self, path, **kwargs):
         client, key = self._resolve(path)
         path = self._strip_protocol(path)
-        if key and await client.exists(key):
-            return {"name": path, "size": await client.strlen(key), "type": "file"}
+        if key:
+            exists, size = await self._exists_and_size(client, key)
+            if exists:
+                return {"name": path, "size": size, "type": "file"}
         pattern = f"{key}/*" if key else "*"
-        async for _ in client.scan_iter(match=pattern, count=100):
+        async for _ in client.scan_iter(match=pattern, count=SCAN_COUNT):
             return {"name": path, "size": 0, "type": "directory"}
         raise FileNotFoundError(path)
 
@@ -197,7 +266,7 @@ class RedisFileSystem(AsyncFileSystem):
             name = base + key
             infos[name] = {"name": name, "size": await client.strlen(key), "type": "file"}
 
-        async for raw in client.scan_iter(match=f"{prefix}*", count=100):
+        async for raw in client.scan_iter(match=f"{prefix}*", count=SCAN_COUNT):
             child_key = raw.decode() if isinstance(raw, bytes) else raw
             remainder = child_key[len(prefix) :]
             child = remainder.split("/", 1)[0]
@@ -237,10 +306,23 @@ class RedisFileSystem(AsyncFileSystem):
         if "b" not in mode:
             raise ValueError("Only binary modes are supported")
         if mode == "rb":
-            info = await self._info(path)
-            if info["type"] != "file":
-                raise IsADirectoryError(path)
-            return RedisStreamedFile(self, path, mode, size=info["size"], **kwargs)
+            # One round trip reads the first block, so a small value (all flyte metadata) needs no
+            # further call. Larger values stream the rest with GETRANGE.
+            block_size = kwargs.get("block_size")
+            head_size = block_size if isinstance(block_size, int) and block_size > 0 else self.blocksize
+            client, key = self._resolve(path)
+            pipe = client.pipeline(transaction=True)
+            pipe.exists(key)
+            pipe.getrange(key, 0, head_size - 1)
+            exists, head = await pipe.execute()
+            if not exists:
+                if await self._isdir(path):
+                    raise IsADirectoryError(path)
+                raise FileNotFoundError(path)
+            size = len(head) if len(head) < head_size else await client.strlen(key)
+            f = RedisStreamedFile(self, path, mode, size=size, **kwargs)
+            f._head = head
+            return f
         if mode in ("wb", "ab"):
             return RedisStreamedFile(self, path, mode, **kwargs)
         raise NotImplementedError(f"Unsupported mode: {mode}")
@@ -248,24 +330,32 @@ class RedisFileSystem(AsyncFileSystem):
 
 class RedisStreamedFile(AbstractAsyncStreamedFile):
     """
-    Streamed reads via GETRANGE; streamed writes accumulate with APPEND so a value larger than one
-    flush buffer never needs to be held in memory at once.
+    Reads serve the first block fetched by `open_async` and stream the rest with GETRANGE. Writes
+    send the first chunk with SET (one command, which replaces any old value at once) and later
+    chunks with APPEND, so a value larger than one flush buffer is never held in memory at once.
     """
 
-    async def _fetch_range(self, start, end):
-        return await self.fs._cat_file(self.path, start=start, end=end)
+    _head: bytes = b""
 
-    async def _initiate_upload(self):
-        if self.mode == "wb":
-            client, key = self.fs._resolve(self.path)
-            await client.delete(key)
+    async def _fetch_range(self, start, end):
+        end = min(end, self.size)
+        if start >= end:
+            return b""
+        if end <= len(self._head):
+            return self._head[start:end]
+        client, key = self.fs._resolve(self.path)
+        # GETRANGE is end-inclusive, fsspec ranges are end-exclusive
+        return await client.getrange(key, start, end - 1)
 
     async def _upload_chunk(self, final=False):
         client, key = self.fs._resolve(self.path)
         data = self.buffer.getvalue()
-        if data:
+        if self.mode == "wb" and self.offset == 0:
+            # First chunk; with final=True also the only one. b"" still creates the key, e.g. for
+            # an empty serialized LiteralMap.
+            await client.set(key, data)
+        elif data or self.offset == 0:
+            # APPEND creates a missing key, also with b"" (an empty file opened with "ab"), and
+            # leaves an existing value as it is.
             await client.append(key, data)
-        elif final and self.offset == 0:
-            # zero-byte file (e.g. an empty serialized LiteralMap) must still create the key
-            await client.set(key, b"")
         return True

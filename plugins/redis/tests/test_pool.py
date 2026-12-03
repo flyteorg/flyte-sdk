@@ -105,6 +105,6 @@ def test_invalid_pool_setting_from_environment(monkeypatch, value):
 async def test_credentials_in_the_url_reach_the_pool(server):
     fs = RedisFileSystem(skip_instance_cache=True)
     fs._client("user:s3cret@localhost:6379")
-    pool = fs._clients[("user:s3cret@localhost:6379", id(asyncio.get_running_loop()))].connection_pool
+    pool = fs._clients[asyncio.get_running_loop()]["user:s3cret@localhost:6379"].connection_pool
     assert pool.connection_kwargs["username"] == "user"
     assert pool.connection_kwargs["password"] == "s3cret"
