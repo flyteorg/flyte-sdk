@@ -177,8 +177,11 @@ class Informer:
         watch_idle_timeout_sec: Optional[float] = 300.0,
         # A watch that delivered an update after its snapshot, or stayed open this long after its
         # first response, was working: however it ends, the failure count starts over. Any other
-        # failure adds to the count, even one that came after the snapshot.
-        watch_healthy_after_sec: float = 60.0,
+        # failure adds to the count, even one that came after the snapshot. The failure this
+        # guards against drops a watch within a second or two of its snapshot, while proxies and
+        # load balancers cut idle streams after tens of seconds. Kept well below those, so a parent
+        # waiting on a long, quiet child isn't failed by a proxy's idle timeout.
+        watch_healthy_after_sec: float = 10.0,
     ):
         self.name = self.mkname(run_name=run_id.name, parent_action_name=parent_action_name)
         self.parent_action_name = parent_action_name
