@@ -1,3 +1,4 @@
+import argparse
 import logging
 import os
 import sys
@@ -9,7 +10,7 @@ from flyte.app.extras._model_loader.config import (
     REMOTE_MODEL_PATH,
     STREAM_SAFETENSORS,
 )
-from flyte.app.extras._model_loader.loader import SafeTensorsStreamer, prefetch
+from flyte.app.extras._model_loader.loader import SAFETENSORS_SHARDED_PATTERN, SafeTensorsStreamer, prefetch
 
 from flyteplugins.sglang._constants import SGLANG_MIN_VERSION, SGLANG_MIN_VERSION_STR
 
@@ -135,7 +136,7 @@ if REMOTE_MODEL_PATH and STREAM_SAFETENSORS:
     sglang.srt.model_loader.loader.DefaultModelLoader = FlyteModelLoader
 
 
-async def _get_model_files():
+async def _get_model_files(stream_safetensors: bool = STREAM_SAFETENSORS):
     import flyte.storage as storage
 
     if not await storage.exists(REMOTE_MODEL_PATH):
@@ -144,8 +145,42 @@ async def _get_model_files():
     await prefetch(
         REMOTE_MODEL_PATH,
         LOCAL_MODEL_PATH,
-        exclude_safetensors=STREAM_SAFETENSORS,
+        exclude_safetensors=stream_safetensors,
     )
+
+
+def _tensor_parallel_size(argv: list[str]) -> int:
+    """The tensor-parallel size the server args ask for, read without building SGLang's ServerArgs.
+
+    ``prepare_server_args`` can read the model's config from ``--model-path``, which isn't on
+    disk until the download it decides on has run.
+    """
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("--tp-size", "--tensor-parallel-size", dest="tp_size", type=int, default=1)
+    args, _ = parser.parse_known_args(argv)
+    return args.tp_size
+
+
+async def _has_rank_shards(tensor_parallel_size: int) -> bool:
+    """Whether the remote checkpoint is pre-sharded per rank, which streaming with TP needs."""
+    streamer = SafeTensorsStreamer(
+        REMOTE_MODEL_PATH, LOCAL_MODEL_PATH, rank=0, tensor_parallel_size=tensor_parallel_size
+    )
+    try:
+        await streamer._list_safetensors_files_with_pattern(SAFETENSORS_SHARDED_PATTERN.format(rank=0))
+    except ValueError:
+        return False
+    return True
+
+
+def _stop_streaming() -> None:
+    """Load the weights from local files with SGLang's own loader, here and in the rank processes.
+
+    The rank processes are spawned and import this module again, so the environment variable,
+    read at import, keeps them from installing the streaming loader.
+    """
+    os.environ["FLYTE_MODEL_LOADER_STREAM_SAFETENSORS"] = "false"
+    sglang.srt.model_loader.loader.DefaultModelLoader = _OrigDefaultModelLoader
 
 
 def main():
@@ -161,8 +196,20 @@ def main():
 
     # Prefetch the model
     if REMOTE_MODEL_PATH:
+        stream_safetensors = STREAM_SAFETENSORS
+        tensor_parallel_size = _tensor_parallel_size(sys.argv[1:])
+        if stream_safetensors and tensor_parallel_size > 1 and not asyncio.run(_has_rank_shards(tensor_parallel_size)):
+            # Streaming with TP reads each rank's own pre-sharded files, and this checkpoint has
+            # none. Download it once instead, and let every rank load its shard from local files.
+            logger.warning(
+                f"{REMOTE_MODEL_PATH} is not sharded per rank, which streaming with tensor parallel "
+                f"size {tensor_parallel_size} needs. Downloading the whole checkpoint to {LOCAL_MODEL_PATH} "
+                "instead, so that directory needs room for all of it. Prefetch with a shard_config to stream."
+            )
+            stream_safetensors = False
+            _stop_streaming()
         logger.info("Prefetching model files...")
-        asyncio.run(_get_model_files())
+        asyncio.run(_get_model_files(stream_safetensors))
 
     server_args = prepare_server_args(sys.argv[1:])
     try:
