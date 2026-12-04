@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import collections.abc
 import copy
 import dataclasses
 import datetime
@@ -12,6 +13,7 @@ import os
 import sys
 import textwrap
 import threading
+import types
 import typing
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -33,7 +35,7 @@ from google.protobuf.struct_pb2 import Struct as _Struct
 from mashumaro.codecs.json import JSONDecoder, JSONEncoder
 from mashumaro.codecs.msgpack import MessagePackDecoder, MessagePackEncoder
 from mashumaro.mixins.json import DataClassJSONMixin
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 from pydantic.json_schema import GenerateJsonSchema
 from typing_extensions import Annotated, get_args, get_origin
 
@@ -542,6 +544,63 @@ def _walk_enum_fields(data: dict, model_type: Type[BaseModel], *, to_names: bool
     return result
 
 
+def _strip_computed_fields(tp: typing.Any, data: typing.Any) -> typing.Any:
+    """Drop `@computed_field` values from serialized data before it is validated as `tp`.
+
+    `model_dump_json()` includes computed fields, so they are kept in stored outputs and shown in the UI. Pydantic
+    treats them as extra inputs when it reads the model back, which fails for models with `extra="forbid"`, and
+    computes them again anyway. Stripping them on read also handles outputs that are already stored.
+
+    Ported from flytekit's helper of the same name so both SDKs read the same payloads the same way. A key that is
+    a real field or field alias is never dropped, and values are never changed.
+    """
+    origin = get_origin(tp)
+    if origin is typing.Annotated:
+        return _strip_computed_fields(get_args(tp)[0], data)
+    if origin is typing.Union or origin is types.UnionType:
+        candidates = [arg for arg in get_args(tp) if arg is not type(None)]
+        # With several candidate types it isn't known which one the data is for, so leave it as it is.
+        return _strip_computed_fields(candidates[0], data) if len(candidates) == 1 else data
+
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        if issubclass(tp, RootModel):
+            return _strip_computed_fields(tp.model_fields["root"].annotation, data)
+        if not isinstance(data, dict):
+            return data
+        field_types = {}
+        for name, info in tp.model_fields.items():
+            for key in (name, info.alias, info.validation_alias):
+                if isinstance(key, str):
+                    field_types[key] = info.annotation
+        computed_keys: set[str] = set()
+        for name, computed_info in tp.model_computed_fields.items():
+            computed_keys.update(key for key in (name, computed_info.alias) if isinstance(key, str))
+        return {
+            key: _strip_computed_fields(field_types[key], value) if key in field_types else value
+            for key, value in data.items()
+            if key in field_types or key not in computed_keys
+        }
+
+    args = get_args(tp)
+    if not args:
+        return data
+    # Lists come from JSON or msgpack; tuples from model_dump() in python mode (see PydanticWrappingTransformer).
+    if isinstance(data, (list, tuple)):
+        if origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                return [_strip_computed_fields(args[0], item) for item in data]
+            # Leave a wrong-length value untouched: zip would truncate it and hide the length error from validation.
+            if len(args) != len(data):
+                return data
+            return [_strip_computed_fields(arg, item) for arg, item in zip(args, data)]
+        if isinstance(origin, type) and issubclass(origin, collections.abc.Iterable):
+            return [_strip_computed_fields(args[0], item) for item in data]
+    if isinstance(data, dict) and isinstance(origin, type) and issubclass(origin, collections.abc.Mapping):
+        if len(args) == 2:
+            return {key: _strip_computed_fields(args[1], value) for key, value in data.items()}
+    return data
+
+
 class CustomPydanticJsonSchemaGenerator(GenerateJsonSchema):
     """Custom JSON schema generator that uses enum member names instead of values.
 
@@ -593,7 +652,9 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         # working since UnionTransformer delegates here and catches TypeTransformerFailedError.
         if isinstance(python_val, dict):
             try:
-                python_val = python_type.model_validate(python_val, strict=False, context={"deserialize": True})
+                python_val = python_type.model_validate(
+                    _strip_computed_fields(python_type, python_val), strict=False, context={"deserialize": True}
+                )
             except Exception as e:
                 raise TypeTransformerFailedError(f"Failed to coerce dict into {python_type}: {e}") from e
 
@@ -602,6 +663,8 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         # and prevents deadlocks when @model_serializer tries to run async code via loop_manager.
         await _invoke_lazy_uploaders(python_val)
 
+        # Keep computed fields in the output so they stay in stored results and the UI; they are
+        # stripped again on the read side before validation (see _strip_computed_fields).
         json_str = python_val.model_dump_json()
         dict_obj = json.loads(json_str)
         dict_obj = _walk_enum_fields(dict_obj, type(python_val), to_names=True)
@@ -612,6 +675,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         if binary_idl_object.tag == MESSAGEPACK:
             dict_obj = msgpack.loads(binary_idl_object.value, strict_map_key=False)
             dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
+            dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
             python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
             return python_val
         else:
@@ -630,6 +694,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         json_str = _json_format.MessageToJson(lv.scalar.generic)
         dict_obj = json.loads(json_str)
         dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
+        dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
         python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
         return python_val
 
