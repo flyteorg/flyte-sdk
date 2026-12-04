@@ -522,6 +522,10 @@ class JsonParamType(click.ParamType):
 
         # Only call issubclass if the type is a class (not a generic type)
         if isinstance(self._python_type, type) and issubclass(self._python_type, BaseModel):
+            from flyte.types._type_engine import _strip_computed_fields
+
+            # JSON copied from a previous output still has the computed fields in it.
+            parsed_value = _strip_computed_fields(self._python_type, parsed_value)
             return typing.cast(BaseModel, self._python_type).model_validate_json(
                 json.dumps(parsed_value), strict=False, context={"deserialize": True}
             )
@@ -594,6 +598,8 @@ class JsonParamType(click.ParamType):
         """Convert a parsed JSON value to a NamedTuple."""
         from pydantic import create_model
 
+        from flyte.types._type_engine import _strip_computed_fields
+
         # Get field names and types from the NamedTuple
         annotations = getattr(namedtuple_type, "__annotations__", {})
         field_definitions: typing.Dict[str, typing.Any] = {}
@@ -604,7 +610,9 @@ class JsonParamType(click.ParamType):
 
         # Create a Pydantic model to validate and convert the data
         model_class = create_model(f"NamedTupleWrapper_{namedtuple_type.__name__}", **field_definitions)
-        model_instance = model_class.model_validate(parsed_value, strict=False, context={"deserialize": True})
+        model_instance = model_class.model_validate(
+            _strip_computed_fields(model_class, parsed_value), strict=False, context={"deserialize": True}
+        )
 
         # Convert back to NamedTuple
         field_names = typing.cast(Any, namedtuple_type)._fields
@@ -614,6 +622,8 @@ class JsonParamType(click.ParamType):
         """Convert a parsed JSON value to a TypedDict."""
         from pydantic import create_model
         from typing_extensions import NotRequired, Required, get_args, get_origin
+
+        from flyte.types._type_engine import _strip_computed_fields
 
         if not isinstance(parsed_value, dict):
             raise click.BadParameter(f"Expected dict for TypedDict type, got {type(parsed_value)}")
@@ -641,7 +651,9 @@ class JsonParamType(click.ParamType):
 
         # Create a Pydantic model to validate and convert the data
         model_class = create_model(f"TypedDictWrapper_{typeddict_type.__name__}", **field_definitions)
-        model_instance = model_class.model_validate(parsed_value, strict=False, context={"deserialize": True})
+        model_instance = model_class.model_validate(
+            _strip_computed_fields(model_class, parsed_value), strict=False, context={"deserialize": True}
+        )
 
         # Convert back to dict (TypedDict is just a dict with type hints)
         result = {}

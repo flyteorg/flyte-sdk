@@ -228,7 +228,7 @@ class PydanticWrappingTransformer(TypeTransformer[T]):
             # rebuilt when the wrapper is serialized, so they still reach stored outputs.
             from ._type_engine import _strip_computed_fields
 
-            return _strip_computed_fields(value.model_dump(), type(value))
+            return _strip_computed_fields(type(value), value.model_dump())
         elif hasattr(value, "_asdict"):
             # Convert NamedTuple to dict, recursively handling nested values
             data = value._asdict()

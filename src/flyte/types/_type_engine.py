@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import collections.abc
 import copy
 import dataclasses
 import datetime
@@ -34,7 +35,7 @@ from google.protobuf.struct_pb2 import Struct as _Struct
 from mashumaro.codecs.json import JSONDecoder, JSONEncoder
 from mashumaro.codecs.msgpack import MessagePackDecoder, MessagePackEncoder
 from mashumaro.mixins.json import DataClassJSONMixin
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 from pydantic.json_schema import GenerateJsonSchema
 from typing_extensions import Annotated, get_args, get_origin
 
@@ -456,11 +457,11 @@ class RestrictedTypeTransformer(TypeTransformer[T], ABC):
 
 
 def _unwrap_optional(tp: type) -> type:
-    """Unwrap Optional[X], including the PEP 604 `X | None` form, to X. Returns tp unchanged otherwise."""
+    """Unwrap Optional[X] to X. Returns tp unchanged if not Optional."""
     origin = get_origin(tp)
-    # typing.Optional reports typing.Union; `X | None` reports types.UnionType on pythons before 3.14.
-    if origin is typing.Union or origin is types.UnionType:
-        non_none = [a for a in get_args(tp) if a is not type(None)]
+    args = get_args(tp)
+    if origin is typing.Union:
+        non_none = [a for a in args if a is not type(None)]
         if len(non_none) == 1:
             return non_none[0]
     return tp
@@ -543,70 +544,61 @@ def _walk_enum_fields(data: dict, model_type: Type[BaseModel], *, to_names: bool
     return result
 
 
-def _strip_computed_field_value(value: typing.Any, field_type: typing.Any) -> typing.Any:
-    """Recurse into a field value, stripping computed fields from nested models, lists, dicts, tuples and unions."""
-    if value is None:
-        return None
+def _strip_computed_fields(tp: typing.Any, data: typing.Any) -> typing.Any:
+    """Drop ``@computed_field`` values from serialized data before it is validated as ``tp``.
 
-    resolved = _unwrap_optional(field_type)
+    ``model_dump_json()`` includes computed fields, so they are kept in stored outputs and shown in the UI. Pydantic
+    treats them as extra inputs when it reads the model back, which fails for models with ``extra="forbid"``, and
+    computes them again anyway. Stripping them on read also handles outputs that are already stored.
 
-    if isinstance(resolved, type) and issubclass(resolved, BaseModel):
-        return _strip_computed_fields(value, resolved) if isinstance(value, dict) else value
-
-    origin = get_origin(resolved)
-    args = get_args(resolved)
-
-    # A genuine multi-type union (e.g. ModelA | ModelB): strip against every model member.
-    if (origin is typing.Union or origin is types.UnionType) and isinstance(value, dict):
-        for arg in args:
-            if isinstance(arg, type) and issubclass(arg, BaseModel):
-                value = _strip_computed_fields(value, arg)
-        return value
-
-    if origin is list and args and isinstance(value, list):
-        return [_strip_computed_field_value(item, args[0]) for item in value]
-
-    if origin is dict and len(args) == 2 and isinstance(value, dict):
-        return {k: _strip_computed_field_value(v, args[1]) for k, v in value.items()}
-
-    if origin is tuple and args and isinstance(value, (list, tuple)):
-        if len(args) == 2 and args[1] is Ellipsis:
-            return [_strip_computed_field_value(item, args[0]) for item in value]
-        # Leave a wrong-length value untouched: zip would truncate it and hide the length error from validation.
-        if len(value) != len(args):
-            return value
-        return [_strip_computed_field_value(item, t) for item, t in zip(value, args)]
-
-    return value
-
-
-def _strip_computed_fields(data: typing.Any, model_type: typing.Any) -> typing.Any:
-    """Drop @computed_field keys from a serialized dict before `model_validate`.
-
-    Models are serialized with their computed fields included, so they stay in stored outputs and
-    the UI. A model with `extra="forbid"` would reject those keys on the way back, so remove them
-    here, recursing through nested models, lists and dicts. Inspecting `model_computed_fields`
-    directly keeps this working on every pydantic version and also loads outputs stored before this
-    fix. Values are never altered, so `extra="forbid"` still rejects genuinely unexpected keys.
+    Ported from flytekit's helper of the same name so both SDKs read the same payloads the same way. A key that is
+    a real field or field alias is never dropped, and values are never changed.
     """
-    if not isinstance(data, dict):
-        return data
-    if not (isinstance(model_type, type) and issubclass(model_type, BaseModel)):
-        return data
+    origin = get_origin(tp)
+    if origin is typing.Annotated:
+        return _strip_computed_fields(get_args(tp)[0], data)
+    if origin is typing.Union or origin is types.UnionType:
+        candidates = [arg for arg in get_args(tp) if arg is not type(None)]
+        # With several candidate types it isn't known which one the data is for, so leave it as it is.
+        return _strip_computed_fields(candidates[0], data) if len(candidates) == 1 else data
 
-    computed = set(getattr(model_type, "model_computed_fields", None) or {})
-    try:
-        hints = typing.get_type_hints(model_type)
-    except Exception:
-        hints = {}
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        if issubclass(tp, RootModel):
+            return _strip_computed_fields(tp.model_fields["root"].annotation, data)
+        if not isinstance(data, dict):
+            return data
+        field_types = {}
+        for name, info in tp.model_fields.items():
+            for key in (name, info.alias, info.validation_alias):
+                if isinstance(key, str):
+                    field_types[key] = info.annotation
+        computed_keys = set()
+        for name, info in tp.model_computed_fields.items():
+            computed_keys.update(key for key in (name, info.alias) if isinstance(key, str))
+        return {
+            key: _strip_computed_fields(field_types[key], value) if key in field_types else value
+            for key, value in data.items()
+            if key in field_types or key not in computed_keys
+        }
 
-    result = {}
-    for key, value in data.items():
-        if key in computed:
-            continue
-        field_type = hints.get(key)
-        result[key] = _strip_computed_field_value(value, field_type) if field_type is not None else value
-    return result
+    args = get_args(tp)
+    if not args:
+        return data
+    # Lists come from JSON or msgpack; tuples from model_dump() in python mode (see PydanticWrappingTransformer).
+    if isinstance(data, (list, tuple)):
+        if origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                return [_strip_computed_fields(args[0], item) for item in data]
+            # Leave a wrong-length value untouched: zip would truncate it and hide the length error from validation.
+            if len(args) != len(data):
+                return data
+            return [_strip_computed_fields(arg, item) for arg, item in zip(args, data)]
+        if isinstance(origin, type) and issubclass(origin, collections.abc.Iterable):
+            return [_strip_computed_fields(args[0], item) for item in data]
+    if isinstance(data, dict) and isinstance(origin, type) and issubclass(origin, collections.abc.Mapping):
+        if len(args) == 2:
+            return {key: _strip_computed_fields(args[1], value) for key, value in data.items()}
+    return data
 
 
 class CustomPydanticJsonSchemaGenerator(GenerateJsonSchema):
@@ -661,7 +653,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         if isinstance(python_val, dict):
             try:
                 python_val = python_type.model_validate(
-                    _strip_computed_fields(python_val, python_type), strict=False, context={"deserialize": True}
+                    _strip_computed_fields(python_type, python_val), strict=False, context={"deserialize": True}
                 )
             except Exception as e:
                 raise TypeTransformerFailedError(f"Failed to coerce dict into {python_type}: {e}") from e
@@ -683,7 +675,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         if binary_idl_object.tag == MESSAGEPACK:
             dict_obj = msgpack.loads(binary_idl_object.value, strict_map_key=False)
             dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
-            dict_obj = _strip_computed_fields(dict_obj, expected_python_type)
+            dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
             python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
             return python_val
         else:
@@ -702,7 +694,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         json_str = _json_format.MessageToJson(lv.scalar.generic)
         dict_obj = json.loads(json_str)
         dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
-        dict_obj = _strip_computed_fields(dict_obj, expected_python_type)
+        dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
         python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
         return python_val
 
