@@ -1239,7 +1239,7 @@ requires-dist = [
     { name = "docstring-parser", specifier = ">=0.16" },
     { name = "fastapi", marker = "extra == 'examples-test'" },
     { name = "flyte-controller-base", marker = "extra == 'rust-controller'", directory = "rs_controller" },
-    { name = "flyteidl2", git = "https://github.com/flyteorg/flyte.git?subdirectory=gen%2Fpython&rev=3c61ebdaee7449a116670cb6bef736689011fd51" },
+    { name = "flyteidl2", git = "https://github.com/flyteorg/flyte.git?subdirectory=gen%2Fpython&rev=8b525e57ce45c1cf205c2aa91402106e5e891e1b" },
     { name = "fsspec", specifier = ">=2025.3.0" },
     { name = "grpcio", marker = "extra == 'connector'", specifier = ">=1.71.0" },
     { name = "grpcio-health-checking", marker = "extra == 'connector'" },
@@ -1322,8 +1322,8 @@ requires-dist = [{ name = "flyteidl2" }]
 
 [[package]]
 name = "flyteidl2"
-version = "2.0.58.dev33+g3c61ebdae"
-source = { git = "https://github.com/flyteorg/flyte.git?subdirectory=gen%2Fpython&rev=3c61ebdaee7449a116670cb6bef736689011fd51#3c61ebdaee7449a116670cb6bef736689011fd51" }
+version = "2.0.59.dev28+g8b525e57c"
+source = { git = "https://github.com/flyteorg/flyte.git?subdirectory=gen%2Fpython&rev=8b525e57ce45c1cf205c2aa91402106e5e891e1b#8b525e57ce45c1cf205c2aa91402106e5e891e1b" }
 dependencies = [
     { name = "googleapis-common-protos" },
     { name = "protobuf" },

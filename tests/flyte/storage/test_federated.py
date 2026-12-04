@@ -1,7 +1,8 @@
 import datetime
-import types
 
 import pytest
+from flyteidl2.dataproxy import dataproxy_service_pb2 as pb2
+from google.protobuf import timestamp_pb2
 
 from flyte.storage import _config, _federated
 from flyte.storage._federated import (
@@ -11,36 +12,30 @@ from flyte.storage._federated import (
     _RunAction,
 )
 
-KINDS = {1: "CREDENTIAL_KIND_AWS_SIGV4", 2: "CREDENTIAL_KIND_GCP_ACCESS_TOKEN"}
-
-
-@pytest.fixture
-def fake_pb2(monkeypatch):
-    """The GetCloudCredentials messages (flyteidl2 with flyte#8187), as plain records."""
-    pb2 = types.SimpleNamespace(
-        GetCloudCredentialsRequest=lambda **kw: kw,
-        MetadataStore=lambda **kw: kw,
-        CREDENTIAL_ACCESS_READ_WRITE=2,
-        CredentialKind=types.SimpleNamespace(Name=lambda v: KINDS.get(v, "CREDENTIAL_KIND_AZURE_SAS")),
-    )
-    monkeypatch.setattr(_federated, "_dataproxy_pb2", lambda: pb2)
-    return pb2
-
-
-class _Response:
-    def __init__(self, kind=1, expires_in=datetime.timedelta(hours=1), key="AKIA", token="tok"):
-        self.kind = kind
-        self.access_key_id = key
-        self.secret_access_key = "secret"
-        self.session_token = token
-        at = datetime.datetime.now(datetime.timezone.utc) + expires_in
-        self.expiration = types.SimpleNamespace(ToDatetime=lambda tzinfo=None: at)
-
-    def HasField(self, name):
-        return name == "expiration"
-
-
 RUN = _RunAction(org="acme", project="p", domain="development", run="r1", action="a0")
+
+
+def _expires(delta=datetime.timedelta(hours=1)) -> timestamp_pb2.Timestamp:
+    ts = timestamp_pb2.Timestamp()
+    ts.FromDatetime(datetime.datetime.now(datetime.timezone.utc) + delta)
+    return ts
+
+
+def _aws(key="AKIA", token="tok", expires_in=datetime.timedelta(hours=1), enforced=True) -> pb2.StorageGrant:
+    return pb2.StorageGrant(
+        bucket_uri="s3://b",
+        prefixes=["metadata/r1/"],
+        access=pb2.CREDENTIAL_ACCESS_READ_WRITE,
+        expiration=_expires(expires_in),
+        store_enforced=enforced,
+        aws=pb2.AwsCredentials(access_key_id=key, secret_access_key="secret", session_token=token),
+    )
+
+
+def _gcp(token="ya29") -> pb2.StorageGrant:
+    return pb2.StorageGrant(
+        bucket_uri="gs://b", expiration=_expires(), store_enforced=True, gcp=pb2.GcpAccessToken(token=token)
+    )
 
 
 def _fetcher(*responses):
@@ -55,28 +50,25 @@ def _fetcher(*responses):
 
 
 @pytest.mark.asyncio
-async def test_asks_for_its_own_run_and_action_and_maps_aws_credentials(fake_pb2):
-    fetch, calls = _fetcher(_Response())
-    provider = FederatedS3CredentialProvider(FederatedCredentials(fetch=fetch, run=RUN))
-    cred = await provider()
+async def test_asks_for_its_own_run_and_action_and_maps_aws_credentials():
+    fetch, calls = _fetcher(pb2.GetStorageCredentialsResponse(grants=[_aws()]))
+    cred = await FederatedS3CredentialProvider(FederatedCredentials(fetch=fetch, run=RUN))()
     assert cred["access_key_id"] == "AKIA"
     assert cred["secret_access_key"] == "secret"
     assert cred["token"] == "tok"
     assert cred["expires_at"].tzinfo is not None
     request = calls[0]
-    assert request["metadata_store"] == {"run_name": "r1", "action_name": "a0"}
-    assert request["access"] == 2
-    assert (request["scope"].organization, request["scope"].name, request["scope"].domain) == (
-        "acme",
-        "p",
-        "development",
-    )
+    assert isinstance(request, pb2.GetStorageCredentialsRequest)
+    assert (request.metadata_store.run_name, request.metadata_store.action_name) == ("r1", "a0")
+    assert request.access == pb2.CREDENTIAL_ACCESS_READ_WRITE
+    assert (request.scope.organization, request.scope.name, request.scope.domain) == ("acme", "p", "development")
 
 
 @pytest.mark.asyncio
-async def test_reuses_credentials_until_they_are_about_to_expire(fake_pb2):
+async def test_reuses_credentials_until_they_are_about_to_expire():
     fetch, calls = _fetcher(
-        _Response(key="first", expires_in=datetime.timedelta(minutes=1)), _Response(key="second"), _Response()
+        pb2.GetStorageCredentialsResponse(grants=[_aws(key="first", expires_in=datetime.timedelta(minutes=1))]),
+        pb2.GetStorageCredentialsResponse(grants=[_aws(key="second")]),
     )
     provider = FederatedS3CredentialProvider(FederatedCredentials(fetch=fetch, run=RUN))
     assert (await provider())["access_key_id"] == "first"
@@ -88,27 +80,46 @@ async def test_reuses_credentials_until_they_are_about_to_expire(fake_pb2):
 
 
 @pytest.mark.asyncio
-async def test_refuses_credentials_of_another_cloud(fake_pb2):
-    fetch, _ = _fetcher(_Response(kind=2))
-    with pytest.raises(RuntimeError, match="not AWS ones"):
+async def test_refreshes_with_the_first_grant_to_expire():
+    soon, later = _aws(key="a", expires_in=datetime.timedelta(minutes=30)), _aws(key="b")
+    fetch, _ = _fetcher(pb2.GetStorageCredentialsResponse(grants=[later, soon]))
+    _, expires_at = await FederatedCredentials(fetch=fetch, run=RUN).get()
+    assert expires_at == soon.expiration.ToDatetime(tzinfo=datetime.timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_refuses_credentials_of_another_cloud():
+    fetch, _ = _fetcher(pb2.GetStorageCredentialsResponse(grants=[_gcp()]))
+    with pytest.raises(RuntimeError, match="not aws ones"):
         await FederatedS3CredentialProvider(FederatedCredentials(fetch=fetch, run=RUN))()
 
 
 @pytest.mark.asyncio
-async def test_maps_a_gcp_token(fake_pb2):
-    fetch, _ = _fetcher(_Response(kind=2, token="ya29"))
+async def test_maps_a_gcp_token():
+    fetch, _ = _fetcher(pb2.GetStorageCredentialsResponse(grants=[_gcp(token="ya29")]))
     cred = await FederatedGCSCredentialProvider(FederatedCredentials(fetch=fetch, run=RUN))()
     assert cred["token"] == "ya29"
 
 
 @pytest.mark.asyncio
-async def test_needs_an_expiration(fake_pb2):
-    response = _Response()
-    response.HasField = lambda name: False
+async def test_warns_when_the_store_does_not_enforce_the_grant(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(_federated.logger, "warning", lambda msg, *a: warnings.append(msg))
+    fetch, _ = _fetcher(pb2.GetStorageCredentialsResponse(grants=[_aws(token="", enforced=False)]))
+    cred = await FederatedS3CredentialProvider(FederatedCredentials(fetch=fetch, run=RUN))()
+    assert cred["token"] is None
+    assert any("does not limit these credentials" in w for w in warnings)
 
-    async def fetch(request):
-        return response
 
+@pytest.mark.asyncio
+async def test_needs_grants_with_expirations():
+    fetch, _ = _fetcher(pb2.GetStorageCredentialsResponse())
+    with pytest.raises(RuntimeError, match="no grants"):
+        await FederatedCredentials(fetch=fetch, run=RUN).get()
+
+    grant = _aws()
+    grant.ClearField("expiration")
+    fetch, _ = _fetcher(pb2.GetStorageCredentialsResponse(grants=[grant]))
     with pytest.raises(RuntimeError, match="no expiration"):
         await FederatedCredentials(fetch=fetch, run=RUN).get()
 
@@ -146,13 +157,3 @@ def test_gcs_uses_the_federated_provider_only_when_the_store_is_federated(monkey
     assert "credential_provider" not in _config.GCS().get_fsspec_kwargs()
     monkeypatch.setenv("UNION_STORE_CREDENTIALS", "federated")
     assert isinstance(_config.GCS().get_fsspec_kwargs()["credential_provider"], FederatedGCSCredentialProvider)
-
-
-def test_builds_the_real_request_when_flyteidl2_has_it():
-    try:
-        pb2 = _federated._dataproxy_pb2()
-    except RuntimeError:
-        pytest.skip("flyteidl2 does not have GetCloudCredentials yet (flyte#8187)")
-    request = FederatedCredentials(run=RUN)._request()
-    assert request.metadata_store.run_name == "r1"
-    assert request.access == pb2.CREDENTIAL_ACCESS_READ_WRITE

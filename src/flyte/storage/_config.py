@@ -100,7 +100,7 @@ class S3(Storage):
 
     3. If neither applies and the task's organization store is federated
     (`UNION_STORE_CREDENTIALS=federated`, set on a shared queue), credentials for the task's own run
-    come from the control plane (`GetCloudCredentials`) and are refreshed before they expire.
+    come from the control plane (`GetStorageCredentials`) and are refreshed before they expire.
 
     4. If none of the above applies, obstore uses the default AWS credential chain
     (for remote runs this commonly resolves via workload identity / IAM attached to

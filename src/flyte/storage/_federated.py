@@ -3,7 +3,7 @@ Credentials for an organization's federated store.
 
 On a shared queue, an organization can bring a store Union reaches by federation (OIDC) instead of
 a key. A task there is given no credential: its environment sets ``UNION_STORE_CREDENTIALS`` to
-``federated``, and the SDK asks the control plane (``DataProxyService.GetCloudCredentials``) for
+``federated``, and the SDK asks the control plane (``DataProxyService.GetStorageCredentials``) for
 short-lived credentials to its own run's data, which it refreshes before they expire.
 """
 
@@ -65,12 +65,12 @@ class _RunAction:
 
 
 def _dataproxy_pb2() -> typing.Any:
-    """The data proxy messages, which must include GetCloudCredentials (flyteidl2 with flyte#8187)."""
+    """The data proxy messages, which must include GetStorageCredentials (flyteidl2 with flyte#8187)."""
     from flyteidl2.dataproxy import dataproxy_service_pb2
 
-    if not hasattr(dataproxy_service_pb2, "GetCloudCredentialsRequest"):
+    if not hasattr(dataproxy_service_pb2, "GetStorageCredentialsRequest"):
         raise RuntimeError(
-            f"{FEDERATED_STORE_ENV}=federated needs a flyteidl2 with DataProxyService.GetCloudCredentials; "
+            f"{FEDERATED_STORE_ENV}=federated needs a flyteidl2 with DataProxyService.GetStorageCredentials; "
             "upgrade flyteidl2"
         )
     return dataproxy_service_pb2
@@ -79,13 +79,13 @@ def _dataproxy_pb2() -> typing.Any:
 async def _default_fetch(request: typing.Any) -> typing.Any:
     from flyte._initialize import get_client
 
-    # Present with a flyteidl2 that has GetCloudCredentials (checked with the messages, in _request).
-    get_cloud_credentials = getattr(get_client().dataproxy_service, "get_cloud_credentials", None)
-    if get_cloud_credentials is None:
+    # Present with a flyteidl2 that has GetStorageCredentials (checked with the messages, in _request).
+    get_storage_credentials = getattr(get_client().dataproxy_service, "get_storage_credentials", None)
+    if get_storage_credentials is None:
         raise RuntimeError(
-            f"{FEDERATED_STORE_ENV}=federated needs a client with GetCloudCredentials; upgrade flyteidl2"
+            f"{FEDERATED_STORE_ENV}=federated needs a client with GetStorageCredentials; upgrade flyteidl2"
         )
-    return await get_cloud_credentials(request)
+    return await get_storage_credentials(request)
 
 
 Fetch = typing.Callable[[typing.Any], typing.Awaitable[typing.Any]]
@@ -93,7 +93,7 @@ Fetch = typing.Callable[[typing.Any], typing.Awaitable[typing.Any]]
 
 class FederatedCredentials:
     """
-    The current task's credentials to its run's data, from GetCloudCredentials, shared by every
+    The current task's credentials to its run's data, from GetStorageCredentials, shared by every
     store in the process and refreshed before they expire.
 
     One request covers the run: the server grants reading the whole run's data and writing this
@@ -111,7 +111,7 @@ class FederatedCredentials:
 
         pb2 = _dataproxy_pb2()
         run = self._run or _RunAction.from_env()
-        return pb2.GetCloudCredentialsRequest(
+        return pb2.GetStorageCredentialsRequest(
             scope=identifier_pb2.ProjectIdentifier(organization=run.org, name=run.project, domain=run.domain),
             metadata_store=pb2.MetadataStore(run_name=run.run, action_name=run.action),
             access=pb2.CREDENTIAL_ACCESS_READ_WRITE,
@@ -128,18 +128,30 @@ class FederatedCredentials:
         # race only fetch twice.
         if not self._fresh():
             response = await self._fetch(self._request())
-            if not response.HasField("expiration"):
-                raise RuntimeError("GetCloudCredentials returned credentials with no expiration")
+            if not response.grants:
+                raise RuntimeError("GetStorageCredentials returned no grants")
+            if not all(g.HasField("expiration") for g in response.grants):
+                raise RuntimeError("GetStorageCredentials returned credentials with no expiration")
             self._response = response
-            self._expires_at = response.expiration.ToDatetime(tzinfo=datetime.timezone.utc)
+            # Refreshed when the first of its grants is about to expire.
+            self._expires_at = min(g.expiration.ToDatetime(tzinfo=datetime.timezone.utc) for g in response.grants)
             logger.debug("Fetched federated store credentials, expiring at %s", self._expires_at)
         assert self._expires_at is not None
         return self._response, self._expires_at
 
 
-def _kind_name(response: typing.Any) -> str:
-    pb2 = _dataproxy_pb2()
-    return pb2.CredentialKind.Name(response.kind)
+def _grant_credentials(response: typing.Any, kind: str) -> typing.Any:
+    """The first grant's credentials of kind (a StorageGrant.credentials field), or an error."""
+    kinds = [g.WhichOneof("credentials") for g in response.grants]
+    for grant, got in zip(response.grants, kinds):
+        if got == kind:
+            if not grant.store_enforced:
+                logger.warning(
+                    "The organization's store does not limit these credentials to this run: "
+                    "the task holds more access than it asked for"
+                )
+            return getattr(grant, kind)
+    raise RuntimeError(f"the organization's federated store returned {kinds} credentials, not {kind} ones")
 
 
 class FederatedS3CredentialProvider:
@@ -150,14 +162,11 @@ class FederatedS3CredentialProvider:
 
     async def __call__(self) -> S3Credential:
         response, expires_at = await self._credentials.get()
-        if _kind_name(response) != "CREDENTIAL_KIND_AWS_SIGV4":
-            raise RuntimeError(
-                f"the organization's federated store returned {_kind_name(response)} credentials, not AWS ones"
-            )
+        aws = _grant_credentials(response, "aws")
         return {
-            "access_key_id": response.access_key_id,
-            "secret_access_key": response.secret_access_key,
-            "token": response.session_token or None,
+            "access_key_id": aws.access_key_id,
+            "secret_access_key": aws.secret_access_key,
+            "token": aws.session_token or None,
             "expires_at": expires_at,
         }
 
@@ -170,11 +179,8 @@ class FederatedGCSCredentialProvider:
 
     async def __call__(self) -> GCSCredential:
         response, expires_at = await self._credentials.get()
-        if _kind_name(response) != "CREDENTIAL_KIND_GCP_ACCESS_TOKEN":
-            raise RuntimeError(
-                f"the organization's federated store returned {_kind_name(response)} credentials, not GCP ones"
-            )
-        return {"token": response.session_token, "expires_at": expires_at}
+        gcp = _grant_credentials(response, "gcp")
+        return {"token": gcp.token, "expires_at": expires_at}
 
 
 @functools.cache
