@@ -517,9 +517,13 @@ async def upload_dir(dir_path: Path, verify: bool = True, prefix: str | None = N
     """
     Uploads a directory to a remote location and returns the remote URI.
 
+    Each file keeps its path relative to ``dir_path``, so ``dir_path/a/x.txt`` is stored at
+    ``<prefix>/a/x.txt``.
+
     Args:
         dir_path: The directory path to upload.
         verify: Whether to verify the certificate for HTTPS requests.
+        prefix: Remote directory name to upload under. A random one is generated if not given.
 
     Returns:
         The remote URI of the uploaded directory.
@@ -536,7 +540,9 @@ async def upload_dir(dir_path: Path, verify: bool = True, prefix: str | None = N
     uploaded_files = []
     for file in files:
         if file.is_file():
-            uploaded_files.append(_upload_single_file(cfg, file, verify=verify, basedir=prefix))
+            rel_parent = file.relative_to(dir_path).parent.as_posix()
+            basedir = prefix if rel_parent == "." else f"{prefix}/{rel_parent}"
+            uploaded_files.append(_upload_single_file(cfg, file, verify=verify, basedir=basedir))
 
     urls = await asyncio.gather(*uploaded_files)
     native_url = urls[0][1]  # Assuming all files are uploaded to the same prefix
