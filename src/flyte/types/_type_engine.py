@@ -545,10 +545,10 @@ def _walk_enum_fields(data: dict, model_type: Type[BaseModel], *, to_names: bool
 
 
 def _strip_computed_fields(tp: typing.Any, data: typing.Any) -> typing.Any:
-    """Drop ``@computed_field`` values from serialized data before it is validated as ``tp``.
+    """Drop `@computed_field` values from serialized data before it is validated as `tp`.
 
-    ``model_dump_json()`` includes computed fields, so they are kept in stored outputs and shown in the UI. Pydantic
-    treats them as extra inputs when it reads the model back, which fails for models with ``extra="forbid"``, and
+    `model_dump_json()` includes computed fields, so they are kept in stored outputs and shown in the UI. Pydantic
+    treats them as extra inputs when it reads the model back, which fails for models with `extra="forbid"`, and
     computes them again anyway. Stripping them on read also handles outputs that are already stored.
 
     Ported from flytekit's helper of the same name so both SDKs read the same payloads the same way. A key that is
@@ -572,9 +572,9 @@ def _strip_computed_fields(tp: typing.Any, data: typing.Any) -> typing.Any:
             for key in (name, info.alias, info.validation_alias):
                 if isinstance(key, str):
                     field_types[key] = info.annotation
-        computed_keys = set()
-        for name, info in tp.model_computed_fields.items():
-            computed_keys.update(key for key in (name, info.alias) if isinstance(key, str))
+        computed_keys: set[str] = set()
+        for name, computed_info in tp.model_computed_fields.items():
+            computed_keys.update(key for key in (name, computed_info.alias) if isinstance(key, str))
         return {
             key: _strip_computed_fields(field_types[key], value) if key in field_types else value
             for key, value in data.items()
