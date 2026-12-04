@@ -104,11 +104,15 @@ class OOMError(RuntimeUserError):
 class EphemeralStorageLimitExceededError(RuntimeUserError):
     """
     This error is raised when the underlying task execution fails because the task wrote more to local disk than
-    its ephemeral storage limit allows, so its pod was evicted. The limit is the `disk` value of the task's
-    `flyte.Resources`.
+    an ephemeral storage limit allows, so its pod was evicted. The error message says which limit was exceeded:
 
-    Running the task again unchanged fails the same way. Raise `disk`, for example with
-    `task.override(resources=flyte.Resources(disk=...))`, or write less to local disk.
+    - The limit of the pod or of a container, which is the `disk` value of the task's `flyte.Resources`. Raise
+      `disk`, for example with `task.override(resources=flyte.Resources(disk=...))`.
+    - The size limit of an `emptyDir` volume, which is set on the volume, for example in the task's pod template,
+      and does not follow `disk`. Raise that volume's size limit.
+
+    Running the task again unchanged fails the same way. Change the limit that was exceeded, or write less to
+    local disk.
     """
 
 
