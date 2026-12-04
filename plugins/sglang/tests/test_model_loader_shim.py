@@ -47,7 +47,10 @@ def shim(monkeypatch):
         "sglang.srt.utils": _module("sglang.srt.utils", kill_process_tree=mock.Mock()),
         "sglang.srt.server": _module("sglang.srt.server", launch_server=mock.Mock()),
         "flyte.app.extras._model_loader.loader": _module(
-            "flyte.app.extras._model_loader.loader", SafeTensorsStreamer=mock.Mock(), prefetch=mock.Mock()
+            "flyte.app.extras._model_loader.loader",
+            SAFETENSORS_SHARDED_PATTERN="model-rank-{rank}-part-*.safetensors",
+            SafeTensorsStreamer=mock.Mock(),
+            prefetch=mock.AsyncMock(),
         ),
     }
     # Attribute access (``sglang.srt.model_loader.loader.X``) walks the parents, not sys.modules.
@@ -83,3 +86,57 @@ def test_streams_weights_with_source_prefix(shim, monkeypatch):
     weights = list(shim.FlyteModelLoader()._get_weights_iterator(source))
 
     assert weights == [("model.layer.weight", "t0"), ("model.layer.bias", "t1")]
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        ([], 1),
+        (["--model-path", "/m", "--tp-size", "4"], 4),
+        (["--tensor-parallel-size=8", "--port", "8080"], 8),
+        (["--tp-size", "2", "--dp-size", "4"], 2),
+    ],
+)
+def test_tensor_parallel_size_from_server_args(shim, argv, expected):
+    assert shim._tensor_parallel_size(argv) == expected
+
+
+@pytest.fixture
+def launch(shim, monkeypatch):
+    """Run the shim's main() with streaming on and the remote checkpoint present."""
+    monkeypatch.setattr(shim, "REMOTE_MODEL_PATH", "s3://bucket/model")
+    monkeypatch.setattr(shim, "STREAM_SAFETENSORS", True)
+    monkeypatch.setenv("FLYTE_MODEL_LOADER_STREAM_SAFETENSORS", "true")
+    monkeypatch.setattr("flyte.storage.exists", mock.AsyncMock(return_value=True))
+    shim.sglang.srt.model_loader.loader.DefaultModelLoader = shim.FlyteModelLoader
+
+    def run(argv, has_shards):
+        monkeypatch.setattr(sys, "argv", ["sglang-fserve", *argv])
+        monkeypatch.setattr(shim, "_has_rank_shards", mock.AsyncMock(return_value=has_shards))
+        shim.main()
+        return shim.prefetch.await_args.kwargs["exclude_safetensors"]
+
+    return run
+
+
+def test_unsharded_checkpoint_with_tp_is_downloaded_once(shim, launch):
+    """Streaming with TP needs per-rank files. Without them the whole checkpoint is downloaded
+    and SGLang's own loader reads it, in this process and in the spawned rank processes."""
+    import os
+
+    assert launch(["--tp-size", "8"], has_shards=False) is False
+    assert os.environ["FLYTE_MODEL_LOADER_STREAM_SAFETENSORS"] == "false"
+    assert shim.sglang.srt.model_loader.loader.DefaultModelLoader is _FakeDefaultModelLoader
+
+
+def test_sharded_checkpoint_with_tp_still_streams(shim, launch):
+    import os
+
+    assert launch(["--tp-size", "8"], has_shards=True) is True
+    assert os.environ["FLYTE_MODEL_LOADER_STREAM_SAFETENSORS"] == "true"
+    assert shim.sglang.srt.model_loader.loader.DefaultModelLoader is shim.FlyteModelLoader
+
+
+def test_single_gpu_streams_without_checking_for_shards(shim, launch):
+    assert launch([], has_shards=False) is True
+    shim._has_rank_shards.assert_not_awaited()
