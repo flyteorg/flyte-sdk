@@ -8,12 +8,14 @@ from typing import ClassVar, Literal
 
 from flyte._logging import logger
 from flyte.config import set_if_exists
-from flyte.storage._federated import (
-    FederatedGCSCredentialProvider,
-    FederatedS3CredentialProvider,
-    is_federated_store,
-    shared_credentials,
-)
+
+# Set to `federated` in a task whose organization's store is federated (see flyte.storage._federated,
+# imported only then: it is not on the startup path).
+_FEDERATED_STORE_ENV = "UNION_STORE_CREDENTIALS"
+
+
+def _is_federated_store() -> bool:
+    return os.getenv(_FEDERATED_STORE_ENV, "").strip().lower() == "federated"
 
 
 @dataclass(init=True, repr=True, eq=True, frozen=True)
@@ -197,7 +199,9 @@ class S3(Storage):
             self._CONFIG_KEY_FSSPEC_S3_KEY_ID in config and self._CONFIG_KEY_FSSPEC_S3_SECRET in config
         )
 
-        if not anonymous and not has_static_credentials and is_federated_store():
+        if not anonymous and not has_static_credentials and _is_federated_store():
+            from flyte.storage._federated import FederatedS3CredentialProvider, shared_credentials
+
             kwargs["credential_provider"] = FederatedS3CredentialProvider(shared_credentials())
             logger.debug("Using the organization's federated store credentials for S3")
         elif not anonymous and not has_static_credentials:
@@ -246,7 +250,9 @@ class GCS(Storage):
     def get_fsspec_kwargs(self, anonymous: bool = False, **kwargs) -> typing.Dict[str, typing.Any]:
         kwargs = super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
         # A federated store: a token for the task's own run, from the control plane.
-        if not anonymous and is_federated_store() and "credential_provider" not in kwargs:
+        if not anonymous and _is_federated_store() and "credential_provider" not in kwargs:
+            from flyte.storage._federated import FederatedGCSCredentialProvider, shared_credentials
+
             kwargs["credential_provider"] = FederatedGCSCredentialProvider(shared_credentials())
         return kwargs
 
