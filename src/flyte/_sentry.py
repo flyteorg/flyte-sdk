@@ -238,6 +238,14 @@ def _is_non_connect_endpoint_response(exc: BaseException) -> bool:
        `application/proto` or `application/json` on a unary success, and the SDK's
        codec has no say in what the server sends back, so a missing header means
        whatever answered was not a Connect handler.
+    6. An error status outside the IANA registry. FLYTE-SDK-AN: `flyte run` through a
+       Cloudflare tunnel got HTTP 530 with a `text/html` body out of
+       CreateUploadLocation, surfaced as `RuntimeSystemError: Upload failed for ...: `
+       with nothing after the colon. `from_http_status` takes the message from
+       `http.HTTPStatus`, which knows every registered status, so an unregistered one
+       (Cloudflare's 520-530, a load balancer's private codes) yields an *empty*
+       message. A Connect handler only ever answers with registered statuses, so an
+       empty synthesized message means an intermediary wrote the status line.
 
     Either way it is endpoint/network configuration, never a Python-SDK logic bug,
     and the SDK cannot recover from it.
@@ -271,6 +279,9 @@ def _is_non_connect_endpoint_response(exc: BaseException) -> bool:
         # only mapped status that gets this far.
         return code is Code.INTERNAL and message == _SYNTHESIZED_BAD_REQUEST_PHRASE
     if message in _NON_OK_SUCCESS_HTTP_PHRASES or message in _NOT_A_CONNECT_ROUTE_HTTP_PHRASES:
+        return True
+    if message == "":
+        # An unregistered HTTP status (see item 6): `HTTPStatus` has no phrase for it.
         return True
     content_type = _INVALID_CONTENT_TYPE_RE.match(message)
     if content_type is None:

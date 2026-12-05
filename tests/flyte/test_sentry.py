@@ -933,6 +933,41 @@ def test_non_connect_endpoint_response_ignores_other_4xx_and_5xx(status):
     assert not _sentry._is_non_connect_endpoint_response(_wire_error_for_status(status))
 
 
+# --- FLYTE-SDK-AN: an error status outside the IANA registry ---
+
+
+@pytest.mark.parametrize("status", [520, 521, 522, 523, 524, 525, 526, 527, 530, 598])
+def test_non_connect_endpoint_response_skips_unregistered_status(status):
+    """Cloudflare/load-balancer private statuses have no `HTTPStatus` phrase, so the message is empty."""
+    err = _wire_error_for_status(status)
+    assert err.message == ""
+    assert _sentry._is_non_connect_endpoint_response(err)
+
+
+def test_capture_exception_skips_unregistered_status_wrapped_in_runtime_system_error():
+    """FLYTE-SDK-AN: a 530 from a Cloudflare tunnel, surfaced by `_upload_single_file`."""
+    from flyte.errors import RuntimeSystemError
+
+    try:
+        try:
+            raise _wire_error_for_status(530)
+        except Exception as inner:
+            raise RuntimeSystemError("UploadFailed", "Upload failed for /tmp/fast.tar.gz: ") from inner
+    except RuntimeSystemError as outer:
+        err = outer
+    with mock.patch.object(_sentry, "init") as init_mock:
+        _sentry.capture_exception(err)
+    init_mock.assert_not_called()
+
+
+def test_unregistered_status_filter_keeps_registered_5xx_reported():
+    """The empty-message case must not swallow a registered 5xx such as FLYTE-SDK-64's 500."""
+    for status in (500, 501, 505, 507, 511):
+        err = _wire_error_for_status(status)
+        assert err.message != ""
+        assert not _sentry._is_non_connect_endpoint_response(err)
+
+
 # --- FLYTE-SDK-7C: a 400 whose body was never a Connect error body ---
 
 
