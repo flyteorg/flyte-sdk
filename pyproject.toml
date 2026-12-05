@@ -26,7 +26,8 @@ dependencies = [
     "async-lru>=2.0.5",
     "mashumaro>=3.15",
     "aiolimiter>=1.2.1",
-    "flyteidl2==2.0.58",
+    # Until flyteorg/flyte#8187 (GetCloudCredentials) is released: its branch, from [tool.uv.sources].
+    "flyteidl2",
     "packaging",
     "sentry-sdk>=2.0",
     "pyOpenSSL>=24.0.0",
@@ -257,6 +258,8 @@ pydantic-monty-client = "0 days"
 
 [tool.uv.sources]
 flyte_controller_base = { path = "rs_controller" }
+# flyteorg/flyte#8187 (GetCloudCredentials), unreleased: pin back to a flyteidl2 release once it ships.
+flyteidl2 = { git = "https://github.com/flyteorg/flyte.git", rev = "8b525e57ce45c1cf205c2aa91402106e5e891e1b", subdirectory = "gen/python" }
 
 [tool.ty.rules]
 # The codebase is checked by both mypy and ty; `# type: ignore` comments needed by

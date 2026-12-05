@@ -1239,7 +1239,7 @@ requires-dist = [
     { name = "docstring-parser", specifier = ">=0.16" },
     { name = "fastapi", marker = "extra == 'examples-test'" },
     { name = "flyte-controller-base", marker = "extra == 'rust-controller'", directory = "rs_controller" },
-    { name = "flyteidl2", specifier = "==2.0.58" },
+    { name = "flyteidl2", git = "https://github.com/flyteorg/flyte.git?subdirectory=gen%2Fpython&rev=8b525e57ce45c1cf205c2aa91402106e5e891e1b" },
     { name = "fsspec", specifier = ">=2025.3.0" },
     { name = "grpcio", marker = "extra == 'connector'", specifier = ">=1.71.0" },
     { name = "grpcio-health-checking", marker = "extra == 'connector'" },
@@ -1318,20 +1318,17 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "flyteidl2", specifier = "==2.0.58" }]
+requires-dist = [{ name = "flyteidl2" }]
 
 [[package]]
 name = "flyteidl2"
-version = "2.0.58"
-source = { registry = "https://pypi.org/simple" }
+version = "2.0.59.dev28+g8b525e57c"
+source = { git = "https://github.com/flyteorg/flyte.git?subdirectory=gen%2Fpython&rev=8b525e57ce45c1cf205c2aa91402106e5e891e1b#8b525e57ce45c1cf205c2aa91402106e5e891e1b" }
 dependencies = [
     { name = "googleapis-common-protos" },
     { name = "protobuf" },
     { name = "protoc-gen-openapiv2" },
     { name = "protovalidate" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/d0/5a/6a62a7672e8aea7774de8ffec0cf98ab991149d23a224e746209e2e28162/flyteidl2-2.0.58-py3-none-any.whl", hash = "sha256:f4f0b58343b73e1ffc3dd3f480eba4e8ebc104f260322ef83f76b6c844c502a7", size = 394862, upload-time = "2026-11-30T20:55:19.484Z" },
 ]
 
 [[package]]
