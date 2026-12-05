@@ -2,7 +2,7 @@
 Credentials for an organization's federated store.
 
 On a shared queue, an organization can bring a store Union reaches by federation (OIDC) instead of
-a key. A task there is given no credential: its environment sets `UNION_STORE_CREDENTIALS` to
+a key. A task there is given no credential: its environment sets `FLYTE_STORAGE_CREDENTIALS` to
 `federated`, and the SDK asks the control plane (`DataProxyService.GetStorageCredentials`) for
 short-lived credentials to its own run's data, which it refreshes before they expire.
 """
@@ -20,7 +20,7 @@ from flyte._logging import logger
 if typing.TYPE_CHECKING:
     from obstore.store import GCSCredential, S3Credential
 
-FEDERATED_STORE_ENV = "UNION_STORE_CREDENTIALS"
+FEDERATED_STORE_ENV = "FLYTE_STORAGE_CREDENTIALS"
 """Set to `federated` in a task whose organization's store is federated."""
 
 _ORG_ENV = "_U_ORG_NAME"

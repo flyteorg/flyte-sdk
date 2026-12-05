@@ -11,7 +11,7 @@ from flyte.config import set_if_exists
 
 # Set to `federated` in a task whose organization's store is federated (see flyte.storage._federated,
 # imported only then: it is not on the startup path).
-_FEDERATED_STORE_ENV = "UNION_STORE_CREDENTIALS"
+_FEDERATED_STORE_ENV = "FLYTE_STORAGE_CREDENTIALS"
 
 
 def _is_federated_store() -> bool:
@@ -101,7 +101,7 @@ class S3(Storage):
     is installed.
 
     3. If neither applies and the task's organization store is federated
-    (`UNION_STORE_CREDENTIALS=federated`, set on a shared queue), credentials for the task's own run
+    (`FLYTE_STORAGE_CREDENTIALS=federated`, set on a shared queue), credentials for the task's own run
     come from the control plane (`GetStorageCredentials`) and are refreshed before they expire.
 
     4. If none of the above applies, obstore uses the default AWS credential chain

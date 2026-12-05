@@ -140,11 +140,11 @@ def test_run_comes_from_the_task_environment(monkeypatch):
 
 
 def test_s3_uses_the_federated_provider_only_when_the_store_is_federated(monkeypatch):
-    monkeypatch.delenv("UNION_STORE_CREDENTIALS", raising=False)
+    monkeypatch.delenv("FLYTE_STORAGE_CREDENTIALS", raising=False)
     monkeypatch.delenv("AWS_PROFILE", raising=False)
     assert "credential_provider" not in _config.S3().get_fsspec_kwargs()
 
-    monkeypatch.setenv("UNION_STORE_CREDENTIALS", "federated")
+    monkeypatch.setenv("FLYTE_STORAGE_CREDENTIALS", "federated")
     kwargs = _config.S3().get_fsspec_kwargs()
     assert isinstance(kwargs["credential_provider"], FederatedS3CredentialProvider)
     # Static credentials still win, and anonymous access stays anonymous.
@@ -153,7 +153,7 @@ def test_s3_uses_the_federated_provider_only_when_the_store_is_federated(monkeyp
 
 
 def test_gcs_uses_the_federated_provider_only_when_the_store_is_federated(monkeypatch):
-    monkeypatch.delenv("UNION_STORE_CREDENTIALS", raising=False)
+    monkeypatch.delenv("FLYTE_STORAGE_CREDENTIALS", raising=False)
     assert "credential_provider" not in _config.GCS().get_fsspec_kwargs()
-    monkeypatch.setenv("UNION_STORE_CREDENTIALS", "federated")
+    monkeypatch.setenv("FLYTE_STORAGE_CREDENTIALS", "federated")
     assert isinstance(_config.GCS().get_fsspec_kwargs()["credential_provider"], FederatedGCSCredentialProvider)
