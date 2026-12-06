@@ -3085,6 +3085,9 @@ def _get_element_type(
             return float
     # Recursively discover the types when an array or object element type is discovered
     elif element_type == "array":
+        # A fixed-length tuple (e.g. tuple[int, str]) has per-position types in prefixItems and no items.
+        if prefix_items := element_property.get("prefixItems"):
+            return typing.Tuple[tuple(_get_element_type(item, schema, seen) for item in prefix_items)]  # type: ignore
         return typing.List[_get_element_type(element_property.get("items", {}), schema, seen)]  # type: ignore
     elif element_type == "object":
         if element_property.get("additionalProperties"):
