@@ -6,7 +6,8 @@ import pytest
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 
-from flyte.errors import InitializationError, RuntimeSystemError
+from flyte._upload_queue import upload_queue
+from flyte.errors import InitializationError, RuntimeSystemError, RuntimeUserError
 from flyte.remote._data import _upload_single_file
 
 
@@ -54,7 +55,7 @@ async def test_upload_connect_error_translation(code, expected_error, expected_c
 
 
 @pytest.mark.asyncio
-async def test_upload_unavailable_says_why_and_names_the_queue(tmp_path):
+async def test_upload_no_cluster_in_queue_says_so(tmp_path):
     test_file = tmp_path / "test.txt"
     test_file.write_text("hello")
 
@@ -68,12 +69,15 @@ async def test_upload_unavailable_says_why_and_names_the_queue(tmp_path):
         patch("flyte._initialize._get_init_config", return_value=cfg),
         patch("flyte.remote._data.get_client", return_value=mock_client),
     ):
-        with pytest.raises(InitializationError) as exc_info:
+        with pytest.raises(RuntimeUserError) as exc_info:
+            await _upload_single_file(cfg, test_file, basedir="")
+        with upload_queue("gpu"), pytest.raises(RuntimeUserError, match="No cluster is available in queue 'gpu'"):
             await _upload_single_file(cfg, test_file, basedir="")
 
+    assert exc_info.value.code == "ClusterUnavailable"
     message = str(exc_info.value)
+    assert message.startswith("No cluster is available in the default queue")
     assert 'no healthy cluster for org "test-org" pool "default"' in message
-    assert "queue=not set" in message
     assert "--queue" in message and "run.default_queue" in message
 
 
