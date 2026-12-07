@@ -242,7 +242,7 @@ def test_default_image_allows_minimum_python():
 def test_default_image_without_flyte_allows_old_python():
     """install_flyte=False leaves installing flyte to the caller, so the Python version is not checked."""
     img = Image.from_debian_base(python_version=(3, 10), install_flyte=False)
-    assert img.base_image == "python:3.10-slim-bookworm"
+    assert img.base_image == "python:3.10-slim-trixie"
 
 
 def test_image_from_uv_script():
@@ -361,7 +361,7 @@ def test_image_uri_consistency_for_uvscript():
     img = Image.from_uv_script(
         "./agent_simulation_loadtest.py", name="flyte", registry="ghcr.io/flyteorg", python_version=(3, 12)
     )
-    assert img.base_image == "python:3.12-slim-bookworm", "Base image should be python:3.12-slim-bookworm"
+    assert img.base_image == "python:3.12-slim-trixie", "Base image should be python:3.12-slim-trixie"
 
 
 def test_poetry_project_validate_missing_pyproject():
