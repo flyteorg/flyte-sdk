@@ -453,7 +453,17 @@ async def _upload_single_file(
                     f"Details: {connect_err.message}",
                 ) from e
             elif connect_err.code == Code.UNAVAILABLE:
-                raise InitializationError("EndpointUnavailable", "user", "Service is unavailable.") from e
+                from flyte._upload_queue import current_upload_queue
+
+                raise InitializationError(
+                    "EndpointUnavailable",
+                    "user",
+                    f"Upload failed for {fp} ({target}, queue={current_upload_queue() or 'not set'}): "
+                    f"service is unavailable. Details: {connect_err.message}\n"
+                    "If the endpoint in config.yaml is right, no healthy cluster serves this queue. "
+                    "Name a queue with `flyte run --queue <queue>` or `flyte.with_runcontext(queue=...)`, "
+                    "or set a default with `flyte edit settings` (run.default_queue).",
+                ) from e
             else:
                 raise RuntimeSystemError(
                     connect_err.code.value, f"Upload failed for {fp} ({target}): {connect_err.message}"

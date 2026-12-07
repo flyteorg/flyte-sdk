@@ -54,6 +54,30 @@ async def test_upload_connect_error_translation(code, expected_error, expected_c
 
 
 @pytest.mark.asyncio
+async def test_upload_unavailable_says_why_and_names_the_queue(tmp_path):
+    test_file = tmp_path / "test.txt"
+    test_file.write_text("hello")
+
+    cfg = _make_cfg()
+    # SelectCluster's ConnectError reaches the upload wrapped in a RuntimeError.
+    wrapped = RuntimeError("SelectCluster failed for operation=1")
+    wrapped.__cause__ = ConnectError(Code.UNAVAILABLE, 'no healthy cluster for org "test-org" pool "default"')
+    mock_client = _make_mock_client(wrapped)
+
+    with (
+        patch("flyte._initialize._get_init_config", return_value=cfg),
+        patch("flyte.remote._data.get_client", return_value=mock_client),
+    ):
+        with pytest.raises(InitializationError) as exc_info:
+            await _upload_single_file(cfg, test_file, basedir="")
+
+    message = str(exc_info.value)
+    assert 'no healthy cluster for org "test-org" pool "default"' in message
+    assert "queue=not set" in message
+    assert "--queue" in message and "run.default_queue" in message
+
+
+@pytest.mark.asyncio
 async def test_upload_generic_exception_includes_cause_message(tmp_path):
     """Non-ConnectError exceptions surface the underlying cause's message to the user.
 
