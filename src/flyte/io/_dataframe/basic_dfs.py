@@ -60,7 +60,7 @@ class PandasToCSVEncodingHandler(DataFrameEncoder):
             uri = typing.cast(str, dataframe.uri)
 
         if not storage.is_remote(uri):
-            Path(uri).mkdir(parents=True, exist_ok=True)
+            Path(strip_protocol(uri)).mkdir(parents=True, exist_ok=True)
         csv_file = storage.join(uri, "data.csv")
         df = typing.cast(pd.DataFrame, dataframe.val)
         path, filesystem = _get_pandas_path_and_filesystem(csv_file)
@@ -134,7 +134,7 @@ class PandasToParquetEncodingHandler(DataFrameEncoder):
             uri = typing.cast(str, dataframe.uri)
 
         if not storage.is_remote(uri):
-            Path(uri).mkdir(parents=True, exist_ok=True)
+            Path(strip_protocol(uri)).mkdir(parents=True, exist_ok=True)
         path, filesystem = _get_pandas_path_and_filesystem(storage.join(uri, f"{0:05}"))
         df = typing.cast(pd.DataFrame, dataframe.val)
         df.to_parquet(
@@ -195,7 +195,7 @@ class ArrowToParquetEncodingHandler(DataFrameEncoder):
             uri = typing.cast(str, dataframe.uri)
 
         if not storage.is_remote(uri):
-            Path(uri).mkdir(parents=True, exist_ok=True)
+            Path(strip_protocol(uri)).mkdir(parents=True, exist_ok=True)
         path = storage.join(uri, f"{0:05}")
         filesystem = storage.get_underlying_filesystem(path=path)
         pq.write_table(dataframe.val, strip_protocol(path), filesystem=filesystem)
@@ -218,7 +218,7 @@ class ParquetToArrowDecodingHandler(DataFrameDecoder):
 
         path = flyte_value.uri
         if not storage.is_remote(path):
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(strip_protocol(path)).parent.mkdir(parents=True, exist_ok=True)
             _, path = split_protocol(path)
 
         columns = None
