@@ -884,7 +884,7 @@ class Image:
                     extendable=True,
                 )
         image = Image._new(
-            base_image=f"python:{python_version[0]}.{python_version[1]}-slim-bookworm",
+            base_image=f"python:{python_version[0]}.{python_version[1]}-slim-trixie",
             registry=_get_configured_registry(),
             name=_DEFAULT_IMAGE_NAME,
             python_version=python_version,
