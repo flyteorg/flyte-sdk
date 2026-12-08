@@ -69,3 +69,23 @@ def test_partial_build_run_records_nothing():
 def test_recording_failure_is_swallowed():
     """A broken message can never propagate out of the recording helper."""
     _maybe_record_build_run(Mock())
+
+
+@pytest.mark.asyncio
+async def test_lookup_names_the_queue():
+    """Inside a remote lookup for a queue, the GetImage request names it; outside one it names none
+    (the default pool, as before)."""
+    from flyteidl2.imagebuilder import payload_pb2 as image_payload_pb2
+
+    image_pb = image_definition_pb2.Image(fqin="registry.example.com/my-image:v1.0")
+    cfg = MagicMock()
+    cfg.org, cfg.project, cfg.domain = "testorg", "flytesnacks", "development"
+    get_image = AsyncMock(return_value=image_payload_pb2.GetImageResponse(image=image_pb))
+    cfg.client.image_service.get_image = get_image
+    with patch("flyte.remote.Task.get"), patch("flyte._initialize._get_init_config", return_value=cfg):
+        with ib._image_cache_scope("union-ondemand"):
+            assert await RemoteImageChecker.image_exists("registry.example.com/my-image", "v1.0") == image_pb.fqin
+        assert get_image.call_args.args[0].queue == "union-ondemand"
+
+        assert await RemoteImageChecker.image_exists("registry.example.com/my-image", "v1.0") == image_pb.fqin
+        assert get_image.call_args.args[0].queue == ""
