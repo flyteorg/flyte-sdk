@@ -182,6 +182,8 @@ class ContainerTask(TaskTemplate):
         new = copy.copy(self)
         for name, value in changes.items():
             setattr(new, name, value)
+        if "image" in changes:
+            new._image = changes["image"]
         new.__post_init__()
         new._version_cache()
         return new

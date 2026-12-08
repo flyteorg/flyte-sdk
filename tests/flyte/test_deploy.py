@@ -747,6 +747,37 @@ async def test_deploy_task_without_triggers_emits_no_trigger_count(monkeypatch):
     count_mock.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_deploy_task_reports_an_overridden_image(monkeypatch):
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+
+    env = flyte.TaskEnvironment(name="test_env_overridden_image", image="python:3.10")
+
+    @env.task()
+    async def task() -> None:
+        pass
+
+    context = SerializationContext(
+        version="v1",
+        root_dir=root_dir,
+        image_cache=ImageCache(image_lookup={"test_env_overridden_image": "registry.example.com/env:v1"}),
+    )
+    config = Mock(sync_local_sys_paths=False)
+
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=config),
+        patch("flyte._deploy.get_client", return_value=Mock(task_service=Mock(deploy_task=AsyncMock()))),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        patch("flyte._deploy.status") as status_mock,
+    ):
+        await _deploy_task(task.override(image="registry.example.com/other:v2"), context, dryrun=False)
+
+    (deploying_msg,) = status_mock.step.call_args.args
+    assert "with image registry.example.com/other:v2 " in deploying_msg
+
+
 @pytest.mark.parametrize(
     ("kwargs", "expected"),
     [

@@ -77,7 +77,7 @@ class TaskEnvironment(Environment):
     | Parameter | `TaskEnvironment` | `@env.task` | `task.override()` |
     |-----------|:-----------------:|:-----------:|:-----------------:|
     | `name` | Yes (required) | — | — |
-    | `image` | Yes | — | — |
+    | `image` | Yes | — | Yes** |
     | `depends_on` | Yes | — | — |
     | `description` | Yes | — | — |
     | `plugin_config` | Yes | — | — |
@@ -102,6 +102,9 @@ class TaskEnvironment(Environment):
 
     *When `reusable` is set, `resources`, `env_vars`, and `secrets` can only
     be overridden via `task.override()` with `reusable="off"` in the same call.
+
+    **`task.override()` takes only an image that needs no build: an image URI or
+    `flyte.Image.from_base(uri)`. It cannot be combined with `reusable`.
 
     Args:
         name: Name of the environment (required). Must be snake_case or kebab-case.
