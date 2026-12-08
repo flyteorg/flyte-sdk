@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.15'",
@@ -760,7 +760,7 @@ requires-dist = [
     { name = "docstring-parser", specifier = ">=0.16" },
     { name = "fastapi", marker = "extra == 'examples-test'" },
     { name = "flyte-controller-base", marker = "extra == 'rust-controller'", directory = "../../rs_controller" },
-    { name = "flyteidl2", specifier = "==2.0.58" },
+    { name = "flyteidl2", specifier = "==2.0.59" },
     { name = "fsspec", specifier = ">=2025.3.0" },
     { name = "grpcio", marker = "extra == 'connector'", specifier = ">=1.71.0" },
     { name = "grpcio-health-checking", marker = "extra == 'connector'" },
@@ -832,7 +832,7 @@ dev = [
 
 [[package]]
 name = "flyteidl2"
-version = "2.0.58"
+version = "2.0.59"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "googleapis-common-protos" },
@@ -841,7 +841,7 @@ dependencies = [
     { name = "protovalidate" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/d0/5a/6a62a7672e8aea7774de8ffec0cf98ab991149d23a224e746209e2e28162/flyteidl2-2.0.58-py3-none-any.whl", hash = "sha256:f4f0b58343b73e1ffc3dd3f480eba4e8ebc104f260322ef83f76b6c844c502a7", size = 394862, upload-time = "2026-11-30T20:55:19.484Z" },
+    { url = "https://files.pythonhosted.org/packages/23/8e/eb044efa6f1d84f96a79fdfc5cfc7f06002f0ff6ed77b255ddfd3d7bbf66/flyteidl2-2.0.59-py3-none-any.whl", hash = "sha256:4bf6830380c8f8b2abc50ed77d7515200641f578a6a84bc17dd26409e3d7923c", size = 399586, upload-time = "2026-12-08T21:08:48.962Z" },
 ]
 
 [[package]]
@@ -1274,7 +1274,7 @@ name = "importlib-metadata"
 version = "8.7.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "zipp" },
+    { name = "zipp", marker = "python_full_version < '3.12'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f3/49/3b30cad09e7771a4982d9975a8cbf64f00d4a1ececb53297f1d9a7be1b10/importlib_metadata-8.7.1.tar.gz", hash = "sha256:49fef1ae6440c182052f407c8d34a68f72efc36db9ca90dc0113398f2fdde8bb", size = 57107, upload-time = "2025-12-21T10:00:19.278Z" }
 wheels = [

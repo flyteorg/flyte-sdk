@@ -270,9 +270,9 @@ dependencies = [
 
 [[package]]
 name = "flyteidl2"
-version = "2.0.58"
+version = "2.0.59"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "457b364e143122ee201fd58f09270cb19858f4504ebeffce4c46f9d3d6669c02"
+checksum = "1443418a7a58dae4e1617ca5a9b070126d2e19206769cf39a4429b4865c4ab7b"
 dependencies = [
  "async-trait",
  "futures",

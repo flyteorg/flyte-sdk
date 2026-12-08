@@ -23,7 +23,7 @@ def _err(code: str, kind, category=execution_pb2.ExecutionError.CATEGORY_UNSPECI
 @pytest.mark.parametrize("code, expected", RESOURCE_ERRORS)
 def test_user_kind_resource_code_selects_its_error(code, expected):
     exc = convert_error_to_native(
-        _err(code, execution_pb2.ExecutionError.USER, execution_pb2.ExecutionError.CATEGORY_RESOURCE)
+        _err(code, execution_pb2.ExecutionError.USER, execution_pb2.ExecutionError.CATEGORY_COMPUTE_RESOURCE)
     )
 
     assert type(exc) is expected
@@ -71,7 +71,7 @@ def test_user_kind_node_pressure_rejected_is_a_plain_user_error():
 def test_oom_is_still_an_oom_error():
     for code in ("OOMKilled", "RetriesExhausted|OOMKilled"):
         exc = convert_error_to_native(
-            _err(code, execution_pb2.ExecutionError.USER, execution_pb2.ExecutionError.CATEGORY_RESOURCE)
+            _err(code, execution_pb2.ExecutionError.USER, execution_pb2.ExecutionError.CATEGORY_COMPUTE_RESOURCE)
         )
         assert type(exc) is flyte.errors.OOMError
 
