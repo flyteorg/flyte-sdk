@@ -429,6 +429,21 @@ def test_override_to_auto_cache_versions_by_what_the_container_runs():
     assert _discovery_version(overridden) == _discovery_version(_overridable(cache="auto"))
 
 
+def test_override_image_runs_the_container_locally_in_it():
+    overridden = _overridable().override(image="alpine:3.20")
+
+    assert isinstance(overridden, ContainerTask)
+    assert overridden._image == flyte.Image.from_base("alpine:3.20")
+
+
+def test_override_image_versions_the_cache_by_it():
+    task = _overridable(cache="auto")
+
+    overridden = task.override(image="alpine:3.20")
+
+    assert _discovery_version(overridden) != _discovery_version(task)
+
+
 def test_override_rejects_a_field_that_does_not_exist():
     with pytest.raises(TypeError, match="not_a_field"):
         _overridable().override(not_a_field=1)

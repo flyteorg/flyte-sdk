@@ -696,6 +696,37 @@ def test_lookup_image_in_cache_no_ref_name_no_layers():
     assert result == "python:3.10-slim"
 
 
+def test_get_proto_task_no_image_build_url_for_an_overridden_image():
+    """The environment's image build run doesn't describe an image set with `override(image=...)`."""
+    from flyte._internal.imagebuild.image_builder import ImageCache, RunIdentifierData
+
+    env = flyte.TaskEnvironment(name="test_env_build_url_override", image="python:3.10")
+
+    @env.task()
+    async def task_with_build_url(x: int) -> int:
+        return x
+
+    cache = ImageCache(
+        image_lookup={"test_env_build_url_override": "registry/my-image:sha256abc"},
+        build_run_ids={
+            "test_env_build_url_override": RunIdentifierData(
+                org="my-org", project="my-project", domain="development", name="abc123"
+            )
+        },
+    )
+    context = SerializationContext(
+        project="test-project",
+        domain="test-domain",
+        version="test-version",
+        image_cache=cache,
+        root_dir=pathlib.Path.cwd(),
+    )
+
+    proto_task = get_proto_task(task_with_build_url.override(image="registry/other:v2"), context)
+
+    assert not proto_task.metadata.HasField("image_build_run")
+
+
 def test_get_proto_task_sets_image_build_url():
     """image_build_run is set in TaskMetadata when a build run identifier exists in the cache."""
     from flyte._internal.imagebuild.image_builder import ImageCache, RunIdentifierData

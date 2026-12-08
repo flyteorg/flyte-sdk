@@ -61,6 +61,27 @@ FunctionTypes: TypeAlias = AsyncFunctionType | SyncFunctionType
 F = TypeVar("F", bound=FunctionTypes)
 
 
+def _image_override(image: Union[str, Image, None], reusable: object) -> Dict[str, Any]:
+    """The fields `TaskTemplate.override` sets to run the task in `image`."""
+    if image is None:
+        return {}
+    if reusable is not None:
+        raise ValueError(
+            "Cannot override image when reusable is set."
+            " Reusable tasks run in the parent env's image. You can disable reusability and"
+            " override image if needed. (set reusable='off')"
+        )
+    if isinstance(image, str):
+        image = Image.from_base(image)
+    if image._is_cloned or image._ref_name is not None:
+        raise ValueError(
+            "Only an image that needs no build can be overridden, such as an image URI or"
+            " `flyte.Image.from_base(uri)`. Images that need a build are built at deploy time for their"
+            " environment: declare one on a `flyte.TaskEnvironment` instead."
+        )
+    return {"image": image, "_image_overridden": True}
+
+
 def _rebuild_as(
     task: TaskTemplate[P, R, F], plugin_task_class: type[AsyncFunctionTaskTemplate[P, R, F]]
 ) -> AsyncFunctionTaskTemplate[P, R, F]:
@@ -170,6 +191,9 @@ class TaskTemplate(Generic[P, R, F]):
 
     # Only used in python 3.10 and 3.11, where we cannot use markcoroutinefunction
     _call_as_synchronous: bool = False
+    # Set by `override(image=...)`. Images are otherwise resolved by the parent environment's name,
+    # which would replace the overridden image with the environment's.
+    _image_overridden: bool = field(default=False, repr=False)
 
     def __post_init__(self):
         # Auto set the image based on the image request
@@ -454,6 +478,7 @@ class TaskTemplate(Generic[P, R, F]):
         self,
         *,
         short_name: Optional[str] = None,
+        image: Union[str, Image, None] = None,
         resources: Optional[Resources] = None,
         cache: Optional[CacheRequest] = None,
         retries: Union[int, RetryStrategy] = 0,
@@ -478,6 +503,14 @@ class TaskTemplate(Generic[P, R, F]):
 
         Args:
             short_name: Optional override for the short name of the task.
+            image: Optional override for the image to run the task in: an image URI, or an image that
+                needs no build, such as `flyte.Image.from_base(uri)`. Images that need a build are
+                built at deploy time for their environment, so they cannot be set per call. The image
+                must contain the task's code dependencies, like the environment's image does.
+
+                ```python
+                await my_task.override(image="ghcr.io/org/trainer:sha-abc123")(x=1)
+                ```
             resources: Optional override for the resources to use for the task.
             cache: Optional override for the cache policy for the task.
             retries: Optional override for the number of retries for the task.
@@ -496,7 +529,7 @@ class TaskTemplate(Generic[P, R, F]):
             links: Optional override for the Links associated with the task.
             plugin_config: Optional override for the plugin specific configuration. Only supported by task
                 templates that declare a `plugin_config` field.
-            kwargs: Additional keyword arguments for further overrides. Some fields like name, image, docs,
+            kwargs: Additional keyword arguments for further overrides. Some fields like name, docs,
                 and interface cannot be overridden.
 
         Returns:
@@ -546,11 +579,10 @@ class TaskTemplate(Generic[P, R, F]):
         entrypoint = entrypoint if entrypoint is not None else self.entrypoint
         produces_artifacts = produces_artifacts if produces_artifacts is not None else self.produces_artifacts
 
+        kwargs.update(_image_override(image, reusable))
         for k, v in kwargs.items():
             if k == "name":
                 raise ValueError("Name cannot be overridden")
-            if k == "image":
-                raise ValueError("Image cannot be overridden")
             if k == "docs":
                 raise ValueError("Docs cannot be overridden")
             if k == "interface":

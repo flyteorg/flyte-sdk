@@ -246,7 +246,11 @@ def get_proto_task(
         )
 
     image_build_run = None
-    if serialize_context.image_cache and task.parent_env_name in serialize_context.image_cache.build_run_ids:
+    if (
+        serialize_context.image_cache
+        and not task._image_overridden
+        and task.parent_env_name in serialize_context.image_cache.build_run_ids
+    ):
         run_id_data = serialize_context.image_cache.build_run_ids[task.parent_env_name]
         image_build_run = common_identifier_pb2.RunIdentifier(
             org=run_id_data.org,
@@ -363,7 +367,11 @@ def _get_urun_container(serialize_context: SerializationContext, task_template: 
     if env_name is None:
         raise flyte.errors.RuntimeSystemError("BadConfig", f"Task {task_template.name} has no parent environment name")
 
-    img_uri = lookup_image_in_cache(serialize_context, env_name, img) if img else None
+    img_uri: str | None
+    if img and task_template._image_overridden:
+        img_uri = img.uri
+    else:
+        img_uri = lookup_image_in_cache(serialize_context, env_name, img) if img else None
 
     config_dict = task_template.config(serialize_context)
     config = [literals_pb2.KeyValuePair(key=k, value=v) for k, v in config_dict.items()] if config_dict else None
