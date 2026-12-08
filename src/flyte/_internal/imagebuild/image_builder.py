@@ -354,11 +354,11 @@ class ImageBuildEngine:
             return await ImageBuildEngine._check_image(image, None)  # no builder needed
         spec = ImageBuildEngine._builder_spec(builder)
         queue = (queue or current_upload_queue()) if ImageBuildEngine._queue_scoped(spec) else None
-        return await ImageBuildEngine._image_exists(image, queue, _BuilderRef.key(spec))
+        return await ImageBuildEngine._image_exists(image, image._get_hash_digest(), queue, _BuilderRef.key(spec))
 
     @staticmethod
     @alru_cache
-    async def _image_exists(image: Image, queue: str | None, spec: str | _BuilderRef) -> Optional[str]:
+    async def _image_exists(image: Image, digest: str, queue: str | None, spec: str | _BuilderRef) -> Optional[str]:
         from flyte._upload_queue import upload_queue
 
         # The lookup routes by the context queue, and its persistent cache entry is per queue.
@@ -448,13 +448,16 @@ class ImageBuildEngine:
         builds = force or dry_run or cls._needs_check(image)
         effective_queue = (queue or current_upload_queue()) if builds and cls._queue_scoped(spec) else None
         with upload_queue(effective_queue) if effective_queue else nullcontext():
-            return await cls._build(image, _BuilderRef.key(spec), dry_run, force, wait, effective_queue)
+            # The digest hashes the files the layers copy, which Image equality does not compare.
+            digest = image._get_hash_digest()
+            return await cls._build(image, digest, _BuilderRef.key(spec), dry_run, force, wait, effective_queue)
 
     @classmethod
     @alru_cache
     async def _build(
         cls,
         image: Image,
+        digest: str,
         builder_key: str | _BuilderRef,
         dry_run: bool,
         force: bool,
