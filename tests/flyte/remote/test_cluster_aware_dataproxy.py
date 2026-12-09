@@ -624,7 +624,7 @@ async def test_api_key_session_builds_per_cluster_client_at_cluster_endpoint():
     """End-to-end: an API-key session's per-cluster client is addressed at the cluster SelectCluster named.
 
     The API key carries the control-plane endpoint. The per-cluster rebuild passes both the
-    cluster endpoint and the key, and the REAL ``create_session_config`` runs for both
+    cluster endpoint and the key, and the REAL `create_session_config` runs for both
     sessions, so the test fails if the key's endpoint overwrites the cluster's.
     """
     import base64
