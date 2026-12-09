@@ -122,6 +122,33 @@ class TestTokenCommand:
         assert kwargs["auth_type"] == "ExternalCommand"
         assert kwargs["command"] == TOKEN_COMMAND
 
+    def test_reusable_worker_whose_pod_still_has_the_injected_key(self, token_command):
+        """A deployment moving to short-lived tokens may still inject the key. The executor relays it
+        to the worker, which once took that as an explicit choice and used the key, while an ordinary
+        task pod on the same cluster ran the token command."""
+        token_command.setenv("_UNION_EAGER_API_KEY", "composite-key")
+        kwargs = _reusable_worker_controller_kwargs(
+            token_command, endpoint=EXECUTOR_DEFAULT_ENDPOINT, insecure=True, api_key="composite-key"
+        )
+        assert kwargs["auth_type"] == "ExternalCommand"
+        assert kwargs["command"] == TOKEN_COMMAND
+        assert kwargs["endpoint"] == PLATFORM_ENDPOINT
+        assert "api_key" not in kwargs
+
+    def test_reusable_worker_given_another_key_uses_it(self, token_command):
+        """A key that is not the injected one is the caller's choice, and still wins."""
+        token_command.setenv("_UNION_EAGER_API_KEY", "composite-key")
+        kwargs = _reusable_worker_controller_kwargs(token_command, api_key="callers-own-key")
+        assert kwargs["api_key"] == "callers-own-key"
+        assert "auth_type" not in kwargs
+
+    def test_reusable_worker_prefers_the_relayed_key_when_precedence_says_so(self, token_command):
+        token_command.setenv("_UNION_EAGER_API_KEY", "composite-key")
+        token_command.setenv("FLYTE_AUTH_PRECEDENCE", "api-key")
+        kwargs = _reusable_worker_controller_kwargs(token_command, api_key="composite-key")
+        assert kwargs["api_key"] == "composite-key"
+        assert "auth_type" not in kwargs
+
     @pytest.mark.asyncio
     async def test_rust_controller_falls_back_to_the_default_controller(self, token_command, fake_rust):
         """The Rust controller cannot run a token command. Before, it was built with no credentials and
@@ -152,10 +179,14 @@ class TestApiKey:
         assert "auth_type" not in kwargs
 
     def test_reusable_worker(self, pod):
+        """The executor relays the injected key and its own arguments; with no other credential source
+        on the pod they reach the controller untouched."""
         pod.setenv("_UNION_EAGER_API_KEY", "composite-key")
-        kwargs = _reusable_worker_controller_kwargs(pod, api_key="composite-key")
+        kwargs = _reusable_worker_controller_kwargs(pod, insecure=True, api_key="composite-key")
         assert kwargs["api_key"] == "composite-key"
+        assert kwargs["insecure"] is True
         assert "auth_type" not in kwargs
+        assert "endpoint" not in kwargs
 
     @pytest.mark.asyncio
     async def test_rust_controller(self, pod, fake_rust):
