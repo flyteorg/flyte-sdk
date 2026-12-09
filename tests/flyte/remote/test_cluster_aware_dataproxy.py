@@ -617,3 +617,62 @@ async def test_workload_token_session_uses_the_control_plane():
 
     cluster_service.select_cluster.assert_not_awaited()
     default_client.create_upload_location.assert_awaited_once_with(req)
+
+
+@pytest.mark.asyncio
+async def test_api_key_session_builds_per_cluster_client_at_cluster_endpoint():
+    """End-to-end: an API-key session's per-cluster client is addressed at the cluster SelectCluster named.
+
+    The API key carries the control-plane endpoint. The per-cluster rebuild passes both the
+    cluster endpoint and the key, and the REAL ``create_session_config`` runs for both
+    sessions, so the test fails if the key's endpoint overwrites the cluster's.
+    """
+    import base64
+
+    from flyte.remote._client.auth import _session as session_mod
+    from flyte.remote._client.auth._session import create_session_config
+
+    api_key = base64.b64encode(b"cp.example.com:example-app:not-a-real-secret:example-org").decode()
+
+    recorded_auth: list[tuple[str, str]] = []
+
+    def _record_auth_interceptors(*, endpoint, http_client=None, **kwargs):
+        recorded_auth.append((endpoint, kwargs.get("auth_type", "Pkce")))
+        return []
+
+    per_cluster_client = MagicMock()
+    per_cluster_client.create_upload_location = AsyncMock(
+        return_value=dataproxy_service_pb2.CreateUploadLocationResponse(signed_url="https://cluster/")
+    )
+
+    with (
+        patch.object(session_mod, "create_auth_interceptors", side_effect=_record_auth_interceptors),
+        patch.object(session_mod, "create_proxy_auth_interceptors", return_value=[]),
+        patch.object(session_mod, "get_async_session", return_value=MagicMock()),
+        patch(
+            "flyte.remote._client.controlplane.DataProxyServiceClient",
+            return_value=per_cluster_client,
+        ) as client_cls,
+    ):
+        main_cfg = await create_session_config(None, api_key, insecure=False)
+        assert main_cfg.endpoint == "https://cp.example.com"
+
+        cluster_service = MagicMock()
+        cluster_service.select_cluster = AsyncMock(
+            return_value=cluster_payload_pb2.SelectClusterResponse(cluster_endpoint="dns:///dp.example.com:443")
+        )
+        wrapper = ClusterAwareDataProxy(
+            cluster_service=cluster_service,
+            session_config=main_cfg,
+            default_client=MagicMock(),
+        )
+
+        await wrapper.create_upload_location(
+            dataproxy_service_pb2.CreateUploadLocationRequest(project="p", domain="d", org="o")
+        )
+
+    client_cls.assert_called_once()
+    assert client_cls.call_args.kwargs["address"] == "https://dp.example.com:443"
+    per_cluster_client.create_upload_location.assert_awaited_once()
+    # Both sessions authenticate with the key's ClientSecret credentials at the control plane.
+    assert recorded_auth == [("https://cp.example.com", "ClientSecret"), ("https://cp.example.com", "ClientSecret")]
