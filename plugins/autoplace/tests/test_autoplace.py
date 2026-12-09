@@ -79,7 +79,7 @@ def test_gke_accelerator_label_override_and_unmapped():
     assert pr.accelerator_label(gpu, "nvidia-h100-mega-80gb") == "nvidia-h100-mega-80gb"
     # Not in the SDK map: the backend normalizes it from config the SDK cannot see, so no label.
     assert (
-        pr.accelerator_label(PodSet(count=1, cpu="1", memory="1Gi", gpu_count=1, gpu_type="H200", gpu_class="GPU"))
+        pr.accelerator_label(PodSet(count=1, cpu="1", memory="1Gi", gpu_count=1, gpu_type="MI300X", gpu_class="GPU"))
         is None
     )
     assert pr.accelerator_label(PodSet(count=1, cpu="1", memory="1Gi"), "nvidia-l4") is None  # CPU-only: no label
