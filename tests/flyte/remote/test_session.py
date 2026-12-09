@@ -541,3 +541,80 @@ async def test_proxy_command_sends_proxy_authorization_header():
 
     assert await interceptor.intercept_unary(call_next, object(), ctx) == "ok"
     assert "authorization" not in sent[-1]
+
+
+def _make_api_key(endpoint: str, client_id: str = "example-app", client_secret: str = "not-a-real-secret") -> str:
+    """Encode a made-up API key in the layout `decode_api_key` reads: endpoint:client_id:client_secret:org.
+
+    `decode_api_key` splits on the first three colons, so the endpoint is a bare host.
+    """
+    import base64
+
+    return base64.b64encode(f"{endpoint}:{client_id}:{client_secret}:example-org".encode()).decode()
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_explicit_endpoint_wins_over_api_key_endpoint(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+    api_key = _make_api_key("cp.example.com")
+
+    result = await create_session_config("dns:///dp.example.com:443", api_key, insecure=False)
+
+    assert result.endpoint == "https://dp.example.com:443"
+    assert result.api_key == api_key
+    assert result.auth_kwargs["auth_type"] == "ClientSecret"
+    assert result.auth_kwargs["client_id"] == "example-app"
+    assert result.auth_kwargs["client_secret"] == "not-a-real-secret"
+    assert result.auth_kwargs["client_credentials_secret"] == "not-a-real-secret"
+    # The key's credentials are issued by the key's endpoint, so auth goes there.
+    mock_auth.assert_called_once()
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://cp.example.com"
+    assert mock_auth.call_args.kwargs["auth_type"] == "ClientSecret"
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_explicit_auth_endpoint_wins_over_api_key_endpoint(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+    api_key = _make_api_key("cp.example.com")
+
+    result = await create_session_config(
+        "dns:///dp.example.com:443", api_key, insecure=False, auth_endpoint="https://auth.example.com"
+    )
+
+    assert result.endpoint == "https://dp.example.com:443"
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://auth.example.com"
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_api_key_alone_supplies_endpoint(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+    api_key = _make_api_key("cp.example.com")
+
+    result = await create_session_config(None, api_key, insecure=False)
+
+    assert result.endpoint == "https://cp.example.com"
+    assert result.auth_kwargs["auth_type"] == "ClientSecret"
+    assert result.auth_kwargs["client_id"] == "example-app"
+    mock_auth.assert_called_once()
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://cp.example.com"
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_auth_endpoint_defaults_to_endpoint_without_api_key(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+
+    await create_session_config("dns:///dp.example.com:443", insecure=False)
+
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://dp.example.com:443"
