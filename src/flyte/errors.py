@@ -101,6 +101,32 @@ class OOMError(RuntimeUserError):
     """
 
 
+class EphemeralStorageLimitExceededError(RuntimeUserError):
+    """
+    This error is raised when the underlying task execution fails because the task wrote more to local disk than
+    an ephemeral storage limit allows, so its pod was evicted. The error message says which limit was exceeded:
+
+    - The limit of the pod or of a container, which is the `disk` value of the task's `flyte.Resources`. Raise
+      `disk`, for example with `task.override(resources=flyte.Resources(disk=...))`.
+    - The size limit of an `emptyDir` volume, which is set on the volume, for example in the task's pod template,
+      and does not follow `disk`. Raise that volume's size limit.
+
+    Running the task again unchanged fails the same way. Change the limit that was exceeded, or write less to
+    local disk.
+    """
+
+
+class NodePressureEvictionError(RuntimeUserError):
+    """
+    This error is raised when the underlying task execution fails because its pod was evicted from a node that ran
+    low on memory or disk while the task was using more of that resource than it requested.
+
+    A task that stays within its requests is not charged for the pressure on its node: that eviction is retried by
+    the platform as a system failure. To avoid this error, request what the task actually uses, by raising `memory`
+    or `disk` in the task's `flyte.Resources`.
+    """
+
+
 GPU_FAULT_CODES: tuple[str, ...] = (
     "GpuXidError",
     "GpuFallenOffBus",
