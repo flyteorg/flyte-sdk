@@ -151,6 +151,9 @@ class _Shell:
             out = await bwa_mem.override(resources=flyte.Resources(memory="32Gi"))(reads=reads)
         ```
         """
+        if "image" in kwargs:
+            # Calling a shell task runs it in the shell's own image, whatever its task's image is.
+            raise ValueError("Image cannot be overridden on a shell task: create one with `shell.create(image=...)`")
         new = copy.copy(self)
         # `override` is typed as returning a TaskTemplate; for a shell task it's a `_ShellContainerTask`.
         new._task = cast(_ShellContainerTask, self.as_task().override(**kwargs))

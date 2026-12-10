@@ -7,6 +7,7 @@ from kubernetes.client import V1Container, V1EnvVar, V1PodSpec
 
 import flyte
 from flyte import PodTemplate, RetryStrategy
+from flyte._internal.image_cache import ImageCache
 from flyte._internal.runtime.task_serde import get_proto_task, get_security_context, translate_task_to_wire
 from flyte._task import AsyncFunctionTaskTemplate
 from flyte._task_plugins import TaskPluginRegistry
@@ -382,6 +383,71 @@ def test_override_ref_task():
     assert new_td.pb2.spec.task_template.metadata.retries.retries == 5
     assert new_td.pb2.spec.task_template.metadata.timeout.seconds == 100
     assert new_td.pb2.spec.task_template.security_context == get_security_context(secrets)
+
+
+def _context_with_image_cache(image_lookup: dict[str, str]) -> SerializationContext:
+    return SerializationContext(
+        project="test-project",
+        domain="test-domain",
+        version="test-version",
+        org="test-org",
+        input_path="/tmp/inputs",
+        output_path="/tmp/outputs",
+        image_cache=ImageCache(image_lookup=image_lookup),
+        code_bundle=None,
+        root_dir=pathlib.Path.cwd(),
+    )
+
+
+def test_override_image_wins_over_the_environments_cached_image():
+    context = _context_with_image_cache({"hello_world": "registry.example.com/env:v1"})
+
+    task_spec = translate_task_to_wire(oomer.override(image="registry.example.com/other:v2"), context)
+
+    assert task_spec.task_template.container.image == "registry.example.com/other:v2"
+
+
+def test_override_image_accepts_an_image_from_base():
+    context = _context_with_image_cache({"hello_world": "registry.example.com/env:v1"})
+
+    new_task = oomer.override(image=flyte.Image.from_base("registry.example.com/other:v2"))
+
+    assert translate_task_to_wire(new_task, context).task_template.container.image == "registry.example.com/other:v2"
+
+
+def test_override_image_survives_further_overrides():
+    context = _context_with_image_cache({"hello_world": "registry.example.com/env:v1"})
+
+    new_task = oomer.override(image="registry.example.com/other:v2").override(retries=2)
+
+    assert translate_task_to_wire(new_task, context).task_template.container.image == "registry.example.com/other:v2"
+
+
+def test_override_image_reaches_the_pod_template():
+    context = _context_with_image_cache({"env_with_pod": "registry.example.com/env:v1"})
+
+    new_task = task_with_env_pod.override(image="registry.example.com/other:v2")
+
+    primary = translate_task_to_wire(new_task, context).task_template.k8s_pod.pod_spec["containers"][0]
+    assert primary["image"] == "registry.example.com/other:v2"
+
+
+def test_task_without_image_override_keeps_the_environments_cached_image():
+    context = _context_with_image_cache({"hello_world": "registry.example.com/env:v1"})
+
+    task_spec = translate_task_to_wire(oomer.override(retries=2), context)
+
+    assert task_spec.task_template.container.image == "registry.example.com/env:v1"
+
+
+def test_override_image_refuses_an_image_that_needs_a_build():
+    with pytest.raises(ValueError, match="needs no build"):
+        oomer.override(image=flyte.Image.from_debian_base().with_pip_packages("requests"))
+
+
+def test_override_image_refuses_a_reusable_task():
+    with pytest.raises(ValueError, match="Cannot override image when reusable is set"):
+        oomer_with_reuse.override(image="registry.example.com/other:v2")
 
 
 @dataclass
