@@ -340,6 +340,9 @@ async def _deploy_task(
                         task_id=task_id,
                         spec=spec,
                         triggers=deployable_triggers,
+                        # The queue the code bundle was uploaded for: the server records its cluster
+                        # pool, so a run placed where the bundle can't be read is rejected up front.
+                        queue=queue or task.queue or "",
                     )
                 )
                 status.success(f"Deployed task {task.name} (version {task_id.version})")
