@@ -1,10 +1,15 @@
 import contextlib
 import datetime
+import sys
 from unittest.mock import MagicMock, patch
 
 import pyqwest
 import pytest
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
 
+from flyte.remote._client.auth._authenticators import base as auth_base
+from flyte.remote._client.auth._interceptors.auth import AuthUnaryInterceptor
 from flyte.remote._client.auth._session import (
     SessionConfig,
     _bootstrap_ssl_from_server,
@@ -13,6 +18,7 @@ from flyte.remote._client.auth._session import (
     _supports_system_certs,
     create_session_config,
 )
+from flyte.remote._client.auth.errors import AuthenticationError
 
 
 def _make_valid_cert_pem() -> bytes:
@@ -515,6 +521,113 @@ async def test_retry_interceptors_wrap_auth_interceptors(mock_get_session, mock_
     ]
     assert len(retry_idx) == 2
     assert all(i < auth_idx for i in retry_idx)
+
+
+class _FakeKeyring:
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, key: str) -> str | None:
+        return self.entries.get((service, key))
+
+    def set_password(self, service: str, key: str, value: str) -> None:
+        self.entries[(service, key)] = value
+
+    def delete_password(self, service: str, key: str) -> None:
+        self.entries.pop((service, key), None)
+
+
+@pytest.mark.asyncio
+async def test_proxy_command_sends_proxy_authorization_header():
+    mock_backend = MagicMock()
+    # test_keyring_store.py reloads _keyring during the suite, leaving auth_base.KeyringStore
+    # bound to the original module's globals, so patch that dict directly.
+    with patch.dict(
+        getattr(auth_base.KeyringStore.store, "__globals__"),
+        {"_get_keyring_backend": mock_backend},
+    ):
+        cfg = await create_session_config(
+            "dns:///localhost:8090",
+            insecure=True,
+            ca_cert_file_path="/tmp/ca.pem",
+            proxy_command=["echo", "proxy-token"],
+            command=None,
+        )
+        interceptor = next(i for i in cfg.interceptors if isinstance(i, AuthUnaryInterceptor))
+        ctx = MagicMock(request_headers={})
+        sent: list[dict[str, str]] = []
+
+        async def call_next(request: object, ctx: MagicMock) -> str:
+            sent.append(dict(ctx.request_headers))
+            if ctx.request_headers.get("proxy-authorization") != "Bearer proxy-token":
+                raise ConnectError(Code.UNAUTHENTICATED, "proxy auth required")
+            return "ok"
+
+        assert await interceptor.intercept_unary(call_next, object(), ctx) == "ok"
+        assert "authorization" not in sent[-1]
+        mock_backend.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_proxy_command_preserves_login_keyring_entry():
+    fake_keyring = _FakeKeyring()
+    endpoint = "https://example.com:443"
+
+    with patch.dict(
+        getattr(auth_base.KeyringStore.store, "__globals__"),
+        {"_get_keyring_backend": MagicMock(return_value=fake_keyring)},
+    ):
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="login-token", refresh_token="login-refresh")
+        )
+        cfg = await create_session_config(
+            "dns:///example.com:443",
+            insecure=False,
+            auth_type="Pkce",
+            proxy_command=["echo", "proxy-token"],
+        )
+        proxy_interceptor, login_interceptor = [i for i in cfg.interceptors if isinstance(i, AuthUnaryInterceptor)]
+
+        proxy_ctx = MagicMock(request_headers={})
+        sent: list[dict[str, str]] = []
+
+        async def call_next(request: object, ctx: MagicMock) -> str:
+            sent.append(dict(ctx.request_headers))
+            if ctx.request_headers.get("proxy-authorization") != "Bearer proxy-token":
+                raise ConnectError(Code.UNAUTHENTICATED, "proxy auth required")
+            return "ok"
+
+        assert await proxy_interceptor.intercept_unary(call_next, object(), proxy_ctx) == "ok"
+        assert "proxy-authorization" not in sent[0]
+        assert sent[-1]["proxy-authorization"] == "Bearer proxy-token"
+
+        cached = auth_base.KeyringStore.retrieve(endpoint)
+        assert cached is not None
+        assert cached.access_token == "login-token"
+        assert cached.refresh_token == "login-refresh"
+
+        login_ctx = MagicMock(request_headers={})
+
+        async def capture_login(request: object, ctx: MagicMock) -> dict[str, str]:
+            return dict(ctx.request_headers)
+
+        login_headers = await login_interceptor.intercept_unary(capture_login, object(), login_ctx)
+        assert login_headers == {"authorization": "Bearer login-token"}
+
+        failing_cfg = await create_session_config(
+            "dns:///example.com:443",
+            insecure=False,
+            auth_type="Pkce",
+            proxy_command=[sys.executable, "-c", "raise SystemExit(1)"],
+        )
+        failing_proxy = next(i for i in failing_cfg.interceptors if isinstance(i, AuthUnaryInterceptor))
+        with pytest.raises(AuthenticationError):
+            await failing_proxy.authenticator.refresh_credentials()
+
+        cached_after_failure = auth_base.KeyringStore.retrieve(endpoint)
+        assert cached_after_failure is not None
+        assert cached_after_failure.access_token == "login-token"
+        assert cached_after_failure.refresh_token == "login-refresh"
 
 
 def _make_api_key(endpoint: str, client_id: str = "example-app", client_secret: str = "not-a-real-secret") -> str:
