@@ -722,8 +722,10 @@ async def init_in_cluster(
     names; the ones derived from the config keys (`FLYTE_ADMIN_AUTHTYPE`, `FLYTE_ADMIN_COMMAND`,
     `FLYTE_ADMIN_PROXYCOMMAND`) remain accepted.
 
-    Note: the opt-in Rust controller (`_F_USE_RUST_CONTROLLER=1`) reads the injected api key
-    directly and does not support these env vars.
+    Note: the opt-in Rust controller (`_F_USE_RUST_CONTROLLER=1`) supports the injected api key,
+    workload identity and `FLYTE_AUTH_TYPE=ExternalCommand`. With any other auth type, with
+    `FLYTE_AUTH_PROXY_COMMAND`, or with a `flyte_controller_base` too old for a token command, the
+    pod runs the default controller instead and logs a warning.
 
     Args:
         org: Optional org override; defaults to the `_U_ORG_NAME` env var.

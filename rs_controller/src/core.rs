@@ -40,7 +40,7 @@ use crate::{
     action::{Action, ActionType},
     auth::{
         AuthConfig, AuthLayer, Authenticator, ClientCredentialsAuthenticator,
-        WorkloadTokenAuthenticator,
+        ExternalCommandAuthenticator, WorkloadTokenAuthenticator,
     },
     error::{org_limit_message, ControllerError, InformerError},
     informer::{Informer, InformerCache},
@@ -267,6 +267,21 @@ impl CoreBaseController {
             endpoint, workers
         );
         let authenticator = WorkloadTokenAuthenticator::from_env()?.into();
+        Self::new_authenticated(endpoint, authenticator, workers)
+    }
+
+    /// Authenticate with an access token printed by `command` (the program and its arguments),
+    /// for task pods that are issued no api key (`FLYTE_AUTH_TYPE=ExternalCommand`).
+    pub fn new_with_external_command(
+        endpoint: String,
+        command: Vec<String>,
+        workers: usize,
+    ) -> Result<Arc<Self>, ControllerError> {
+        info!(
+            "Creating CoreBaseController for {} with a token command and {} workers",
+            endpoint, workers
+        );
+        let authenticator = ExternalCommandAuthenticator::new(command)?.into();
         Self::new_authenticated(endpoint, authenticator, workers)
     }
 

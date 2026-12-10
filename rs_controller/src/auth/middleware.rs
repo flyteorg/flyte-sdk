@@ -114,8 +114,8 @@ where
 
             // Check for 401/Unauthenticated and refresh credentials for next time
             if let Ok(ref response) = result {
-                if response.status() == http::StatusCode::UNAUTHORIZED {
-                    warn!("Got 401, refreshing credentials for next request");
+                if is_unauthenticated(response.status(), response.headers()) {
+                    warn!("Request was refused as unauthenticated, refreshing credentials for next request");
 
                     // Refresh credentials in background so next request will have fresh creds
                     if let Err(e) = authenticator.refresh_credentials(channel.clone()).await {
@@ -126,5 +126,64 @@ where
 
             result
         })
+    }
+}
+
+/// gRPC status code 16, UNAUTHENTICATED.
+const GRPC_UNAUTHENTICATED: &str = "16";
+
+/// Whether the control plane refused the request's credentials: an HTTP 401, or a gRPC response
+/// with no body whose status is in its headers. A proxy in front of the control plane answers a
+/// gRPC request the second way, with HTTP 200.
+fn is_unauthenticated(status: http::StatusCode, headers: &http::HeaderMap) -> bool {
+    status == http::StatusCode::UNAUTHORIZED
+        || headers
+            .get("grpc-status")
+            .is_some_and(|code| code.as_bytes() == GRPC_UNAUTHENTICATED.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(grpc_status: Option<&str>) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        if let Some(code) = grpc_status {
+            headers.insert("grpc-status", code.parse().unwrap());
+        }
+        headers
+    }
+
+    #[test]
+    fn an_http_401_is_unauthenticated() {
+        assert!(is_unauthenticated(
+            http::StatusCode::UNAUTHORIZED,
+            &headers(None)
+        ));
+    }
+
+    #[test]
+    fn a_grpc_unauthenticated_status_in_the_headers_is_unauthenticated() {
+        assert!(is_unauthenticated(
+            http::StatusCode::OK,
+            &headers(Some("16"))
+        ));
+    }
+
+    #[test]
+    fn other_responses_are_not() {
+        assert!(!is_unauthenticated(http::StatusCode::OK, &headers(None)));
+        assert!(!is_unauthenticated(
+            http::StatusCode::OK,
+            &headers(Some("0"))
+        ));
+        assert!(!is_unauthenticated(
+            http::StatusCode::OK,
+            &headers(Some("7"))
+        ));
+        assert!(!is_unauthenticated(
+            http::StatusCode::FORBIDDEN,
+            &headers(None)
+        ));
     }
 }

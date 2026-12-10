@@ -43,14 +43,36 @@ struct BaseController(Arc<CoreBaseController>);
 #[pymethods]
 impl BaseController {
     #[new]
-    #[pyo3(signature = (*, endpoint=None, workers=None, workload_token=false))]
+    #[pyo3(signature = (*, endpoint=None, workers=None, workload_token=false, auth_command=None))]
     fn new(
         endpoint: Option<String>,
         workers: Option<usize>,
         workload_token: bool,
+        auth_command: Option<Vec<String>>,
     ) -> PyResult<Self> {
         let workers = workers.unwrap_or(20);
+        if workload_token && auth_command.is_some() {
+            return Err(exceptions::PyValueError::new_err(
+                "workload_token and auth_command are two ways to authenticate; pass one",
+            ));
+        }
         let core_base = match endpoint {
+            Some(ep) if auth_command.is_some() => {
+                info!(
+                    "Creating controller wrapper with endpoint {:?}, a token command and {} workers",
+                    ep, workers
+                );
+                CoreBaseController::new_with_external_command(
+                    ep,
+                    auth_command.unwrap_or_default(),
+                    workers,
+                )?
+            }
+            None if auth_command.is_some() => {
+                return Err(exceptions::PyValueError::new_err(
+                    "auth_command auth needs an endpoint",
+                ));
+            }
             Some(ep) if workload_token => {
                 info!(
                     "Creating controller wrapper with endpoint {:?}, a workload token and {} workers",
