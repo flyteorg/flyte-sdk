@@ -475,3 +475,71 @@ def test_override_plugin_config_cannot_detect_field_set_to_its_own_default():
     overridden = replace(oomer, debuggable=True).override(plugin_config=_DummyConfig(n=1))
 
     assert overridden.debuggable is False  # _DummyTask's default
+
+
+def _serialization_context() -> SerializationContext:
+    return SerializationContext(
+        project="test-project",
+        domain="test-domain",
+        version="test-version",
+        org="test-org",
+        input_path="/tmp/inputs",
+        output_path="/tmp/outputs",
+        image_cache=None,
+        code_bundle=None,
+        root_dir=pathlib.Path.cwd(),
+    )
+
+
+def test_override_retries_with_on_system_error():
+    """`on_system_error` set through override reaches the task and its proto."""
+    overridden = oomer.override(retries=RetryStrategy(count=2, on_system_error=1))
+
+    assert overridden.retries.on_system_error == RetryStrategy(count=1)
+    assert oomer.retries == RetryStrategy(count=0)
+
+    retries = get_proto_task(overridden, _serialization_context()).metadata.retries
+    assert retries.retries == 2
+    assert retries.on_system_error.retries == 1
+
+
+def test_override_retries_zero_count_with_on_system_error_is_applied():
+    """A strategy with `count=0` still carries `on_system_error`, so it must not be read as "no override"."""
+    task = oomer.override(retries=3)
+
+    overridden = task.override(retries=RetryStrategy(count=0, on_system_error=0))
+
+    assert overridden.retries == RetryStrategy(count=0, on_system_error=0)
+
+
+def test_override_other_fields_keeps_on_system_error():
+    task = oomer.override(retries=RetryStrategy(count=2, on_system_error=1))
+
+    overridden = task.override(resources=flyte.Resources(cpu=2, memory="1Gi"))
+
+    assert overridden.retries == RetryStrategy(count=2, on_system_error=1)
+
+
+def test_override_ref_task_retries_with_on_system_error():
+    """A remote task's retry strategy is replaced as a whole, `on_system_error` included."""
+    task = oomer.override(retries=RetryStrategy(count=4, on_system_error=5))
+    task_template = get_proto_task(task, _serialization_context())
+    td = TaskDetails(
+        pb2=task_definition_pb2.TaskDetails(spec=task_definition_pb2.TaskSpec(task_template=task_template))
+    )
+
+    with_policy = td.override(retries=RetryStrategy(count=0, on_system_error=0))
+    retries = with_policy.pb2.spec.task_template.metadata.retries
+    assert retries.retries == 0
+    assert retries.HasField("on_system_error")
+    assert retries.on_system_error.retries == 0
+
+    without_policy = td.override(retries=RetryStrategy(count=1))
+    retries = without_policy.pb2.spec.task_template.metadata.retries
+    assert retries.retries == 1
+    assert not retries.HasField("on_system_error")
+
+    untouched = td.override(short_name="renamed")
+    retries = untouched.pb2.spec.task_template.metadata.retries
+    assert retries.retries == 4
+    assert retries.on_system_error.retries == 5
