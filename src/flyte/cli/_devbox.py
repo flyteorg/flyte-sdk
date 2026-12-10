@@ -286,7 +286,7 @@ def _kubeconfig_merge_error(exc: BaseException) -> click.ClickException:
     message = (
         "Failed to merge the devbox kubeconfig into your default kubeconfig "
         "(`kubectl config view --flatten`). The devbox cluster is running; "
-        "re-run `flyte start devbox` once kubectl can read both files."
+        "re-run `flyte start devbox` once kubectl runs and can read both files."
     )
     return click.ClickException(f"{message}\n{details}" if details else message)
 
@@ -339,8 +339,13 @@ def _merge_kubeconfig(kubeconfig_path: Path, container_name: str) -> None:
                 text=True,
             )
             result = _flatten_kubeconfig(default_kubeconfig, kubeconfig_path)
-        except (PermissionError, subprocess.CalledProcessError) as retry_err:
+        except (OSError, subprocess.CalledProcessError) as retry_err:
             raise _kubeconfig_merge_error(retry_err) from retry_err
+    except OSError as e:
+        # kubectl was found on PATH but could not be executed: a broken install, a binary on a
+        # failing or disconnected filesystem (EIO, FLYTE-SDK-AS), a missing interpreter for a
+        # wrapper script. All of it is the user's machine, none of it the devbox.
+        raise _kubeconfig_merge_error(e) from e
 
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=".yaml") as tmp:
         tmp.write(result.stdout)

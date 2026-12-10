@@ -177,6 +177,48 @@ class TestMergeKubeconfigRetry:
 
             assert "error loading config file" in str(exc_info.value)
 
+    def test_kubectl_exec_oserror_surfaces_as_click_exception(self, tmp_path):
+        """FLYTE-SDK-AS: kubectl is on PATH but cannot be executed (EIO from a failing
+        filesystem). That is the user's machine, not an SDK crash, and it is not a
+        permissions problem a chown could fix -- so no retry, just a readable CLI error."""
+        kubeconfig = tmp_path / "kubeconfig"
+        kubeconfig.write_text("")
+
+        with (
+            patch("flyte.cli._devbox._flatten_kubeconfig") as mock_flatten,
+            patch("flyte.cli._devbox.subprocess.run") as mock_run,
+            patch("flyte.cli._devbox.Path.home", return_value=tmp_path),
+        ):
+            mock_flatten.side_effect = OSError(5, "Input/output error", "kubectl")
+
+            with pytest.raises(click.ClickException) as exc_info:
+                _merge_kubeconfig(kubeconfig, "flyte-devbox")
+
+            assert "Input/output error" in str(exc_info.value)
+            assert isinstance(exc_info.value.__cause__, OSError)
+            assert mock_flatten.call_count == 1
+            mock_run.assert_not_called()
+
+    def test_retry_oserror_surfaces_as_click_exception(self, tmp_path):
+        """An exec failure on the post-chown retry is wrapped the same way."""
+        kubeconfig = tmp_path / "kubeconfig"
+        kubeconfig.write_text("")
+
+        with (
+            patch("flyte.cli._devbox._flatten_kubeconfig") as mock_flatten,
+            patch("flyte.cli._devbox.subprocess.run"),
+            patch("flyte.cli._devbox.Path.home", return_value=tmp_path),
+        ):
+            mock_flatten.side_effect = [
+                subprocess.CalledProcessError(1, ["kubectl"]),
+                OSError(5, "Input/output error", "kubectl"),
+            ]
+
+            with pytest.raises(click.ClickException) as exc_info:
+                _merge_kubeconfig(kubeconfig, "flyte-devbox")
+
+            assert "Input/output error" in str(exc_info.value)
+
     def test_chown_failure_surfaces_as_click_exception(self, tmp_path):
         """A failing `docker exec ... chown` must not escape as a raw CalledProcessError."""
         kubeconfig = tmp_path / "kubeconfig"
