@@ -8,8 +8,8 @@ import pytest
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 
+from flyte.remote._client.auth._authenticators import base as auth_base
 from flyte.remote._client.auth._interceptors.auth import AuthUnaryInterceptor
-from flyte.remote._client.auth._keyring import Credentials, KeyringStore
 from flyte.remote._client.auth._session import (
     SessionConfig,
     _bootstrap_ssl_from_server,
@@ -539,7 +539,13 @@ class _FakeKeyring:
 
 @pytest.mark.asyncio
 async def test_proxy_command_sends_proxy_authorization_header():
-    with patch("flyte.remote._client.auth._keyring._get_keyring_backend") as mock_backend:
+    mock_backend = MagicMock()
+    # test_keyring_store.py reloads _keyring during the suite, leaving auth_base.KeyringStore
+    # bound to the original module's globals, so patch that dict directly.
+    with patch.dict(
+        getattr(auth_base.KeyringStore.store, "__globals__"),
+        {"_get_keyring_backend": mock_backend},
+    ):
         cfg = await create_session_config(
             "dns:///localhost:8090",
             insecure=True,
@@ -567,9 +573,12 @@ async def test_proxy_command_preserves_login_keyring_entry():
     fake_keyring = _FakeKeyring()
     endpoint = "https://example.com:443"
 
-    with patch("flyte.remote._client.auth._keyring._get_keyring_backend", return_value=fake_keyring):
-        KeyringStore.store(
-            Credentials(for_endpoint=endpoint, access_token="login-token", refresh_token="login-refresh")
+    with patch.dict(
+        getattr(auth_base.KeyringStore.store, "__globals__"),
+        {"_get_keyring_backend": MagicMock(return_value=fake_keyring)},
+    ):
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="login-token", refresh_token="login-refresh")
         )
         cfg = await create_session_config(
             "dns:///example.com:443",
@@ -592,7 +601,7 @@ async def test_proxy_command_preserves_login_keyring_entry():
         assert "proxy-authorization" not in sent[0]
         assert sent[-1]["proxy-authorization"] == "Bearer proxy-token"
 
-        cached = KeyringStore.retrieve(endpoint)
+        cached = auth_base.KeyringStore.retrieve(endpoint)
         assert cached is not None
         assert cached.access_token == "login-token"
         assert cached.refresh_token == "login-refresh"
@@ -615,7 +624,7 @@ async def test_proxy_command_preserves_login_keyring_entry():
         with pytest.raises(AuthenticationError):
             await failing_proxy.authenticator.refresh_credentials()
 
-        cached_after_failure = KeyringStore.retrieve(endpoint)
+        cached_after_failure = auth_base.KeyringStore.retrieve(endpoint)
         assert cached_after_failure is not None
         assert cached_after_failure.access_token == "login-token"
         assert cached_after_failure.refresh_token == "login-refresh"
