@@ -2,6 +2,7 @@ mod authenticator;
 mod client_credentials;
 mod config;
 mod errors;
+mod external_command;
 mod middleware;
 mod token_client;
 mod workload_token;
@@ -10,6 +11,7 @@ pub use authenticator::Authenticator;
 pub use client_credentials::{ClientCredentialsAuthenticator, Credentials};
 pub use config::AuthConfig;
 pub use errors::{AuthConfigError, TokenError};
+pub use external_command::ExternalCommandAuthenticator;
 pub use middleware::{AuthLayer, AuthService};
 pub use token_client::{get_token, GrantType};
 pub use workload_token::{

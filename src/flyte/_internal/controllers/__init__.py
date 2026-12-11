@@ -140,6 +140,38 @@ def get_controller() -> Controller:
     raise RuntimeError("Controller is not initialized. Please call create_controller() first.")
 
 
+def _rust_controller_can_authenticate(kwargs: dict[str, Any]) -> bool:
+    """Whether the Rust controller supports the pod's way of authenticating, warning when it does not.
+
+    It supports the injected api key, a workload token and a token command (`ExternalCommand`). With
+    anything else it would have no credentials and a malformed endpoint, so the caller uses the
+    default controller, which supports them all.
+    """
+    from flyte._logging import logger
+
+    auth_type = kwargs.get("auth_type")
+    if auth_type not in (None, "WorkloadToken", "ExternalCommand"):
+        logger.warning(
+            f"The Rust controller does not support auth type '{auth_type}'; using the default controller instead."
+        )
+        return False
+    if kwargs.get("proxy_command"):
+        logger.warning(
+            "The Rust controller does not support a proxy token command (FLYTE_AUTH_PROXY_COMMAND); "
+            "using the default controller instead."
+        )
+        return False
+    if auth_type is not None and (kwargs.get("insecure_skip_verify") or kwargs.get("ca_cert_file_path")):
+        # Without an api key the controller talks to the endpoint the platform names, and the Rust
+        # controller verifies its certificate against the system roots only.
+        logger.warning(
+            "The Rust controller cannot skip certificate verification or trust a custom CA "
+            "(_U_INSECURE_SKIP_VERIFY, ca_cert_file_path); using the default controller instead."
+        )
+        return False
+    return True
+
+
 def create_controller(
     ct: ControllerType,
     **kwargs,
@@ -148,16 +180,7 @@ def create_controller(
     Create a new instance of the controller, based on the kind and the given configuration.
     """
     controller: Controller
-    if ct == "rust" and kwargs.get("auth_type") not in (None, "WorkloadToken"):
-        # The Rust controller authenticates with the injected api key or a workload token. With any
-        # other auth type it would have no credentials and a malformed endpoint, so use the default
-        # controller, which supports them all.
-        from flyte._logging import logger
-
-        logger.warning(
-            f"The Rust controller does not support auth type '{kwargs.get('auth_type')}'; "
-            f"using the default controller instead."
-        )
+    if ct == "rust" and not _rust_controller_can_authenticate(kwargs):
         ct = "remote"
     match ct:
         case "local":
@@ -186,19 +209,38 @@ def create_controller(
             endpoint = kwargs.get("endpoint")
             # Task pods with workload identity authenticate with their own service-account token.
             workload_token = kwargs.get("auth_type") == "WorkloadToken"
+            # Task pods given a token command (short-lived tokens, no api key) run it for a token.
+            auth_command = kwargs.get("command") if kwargs.get("auth_type") == "ExternalCommand" else None
             # Rust requires scheme prefix (http:// or https://)
             if endpoint and not endpoint.startswith(("http://", "https://")):
-                if workload_token and endpoint.startswith("dns:///"):
-                    # The platform names the control plane as dns:///<host>: TLS unless the
-                    # pod was told it is insecure, as the Python client decides.
+                if workload_token or auth_command:
+                    # The platform names the control plane as dns:///<host> or as a bare host: TLS
+                    # unless the pod was told it is insecure, as the Python client decides.
                     scheme = "http" if kwargs.get("insecure") else "https"
                     endpoint = f"{scheme}://{endpoint.removeprefix('dns:///')}"
                 else:
                     # Default to http:// for local endpoints (a bare host:port).
                     endpoint = f"http://{endpoint}"
-            controller = RemoteController(
-                endpoint=endpoint, workers=10, max_system_retries=5, workload_token=workload_token
-            )
+            if auth_command:
+                try:
+                    controller = RemoteController(
+                        endpoint=endpoint, workers=10, max_system_retries=5, auth_command=auth_command
+                    )
+                except TypeError:
+                    # An installed flyte_controller_base that predates token commands rejects the
+                    # argument, before it connects to anything.
+                    from flyte._internal.controllers.remote import create_remote_controller
+                    from flyte._logging import logger
+
+                    logger.warning(
+                        "The installed flyte_controller_base does not support a token command "
+                        "(auth type 'ExternalCommand'); using the default controller instead."
+                    )
+                    controller = create_remote_controller(**kwargs)
+            else:
+                controller = RemoteController(
+                    endpoint=endpoint, workers=10, max_system_retries=5, workload_token=workload_token
+                )
         case _:
             raise ValueError(f"{ct} is not a valid controller type.")
 

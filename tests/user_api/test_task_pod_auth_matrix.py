@@ -150,22 +150,102 @@ class TestTokenCommand:
         assert "auth_type" not in kwargs
 
     @pytest.mark.asyncio
-    async def test_rust_controller_falls_back_to_the_default_controller(self, token_command, fake_rust):
-        """The Rust controller cannot run a token command. Before, it was built with no credentials and
-        a malformed endpoint (`http://dns:///...`) and failed on its first call. A pod opted into it now
-        runs the default controller, which gets the token command."""
+    async def test_rust_controller(self, token_command, fake_rust):
+        """The Rust controller is given the token command and the platform's endpoint over TLS. It was
+        once built with no credentials and a malformed endpoint (`http://dns:///...`)."""
         from flyte._internal.controllers import create_controller
 
+        create_controller("rust", **await _task_pod_controller_kwargs())
+
+        kwargs = fake_rust.call_args.kwargs
+        assert kwargs["auth_command"] == TOKEN_COMMAND
+        assert kwargs["endpoint"] == "https://acme.union.ai:443"
+        assert "workload_token" not in kwargs
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_on_a_plaintext_platform(self, token_command, fake_rust):
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("_U_INSECURE", "true")
+        create_controller("rust", **await _task_pod_controller_kwargs())
+
+        assert fake_rust.call_args.kwargs["endpoint"] == "http://acme.union.ai:443"
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_with_the_platform_named_as_a_bare_host(self, token_command, fake_rust):
+        """A self-hosted control plane names itself without `dns:///`. It is still reached over TLS:
+        over plaintext its ingress answers every call with a redirect."""
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("_U_EP_OVERRIDE", "controlplane-nginx-controller.controlplane.svc.cluster.local")
+        create_controller("rust", **await _task_pod_controller_kwargs())
+
+        assert (
+            fake_rust.call_args.kwargs["endpoint"]
+            == "https://controlplane-nginx-controller.controlplane.svc.cluster.local"
+        )
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_falls_back_when_the_certificate_cannot_be_verified(self, token_command, fake_rust):
+        """The Rust controller verifies the control plane's certificate against the system roots only."""
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("_U_INSECURE_SKIP_VERIFY", "true")
         kwargs = await _task_pod_controller_kwargs()
         with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
             controller = create_controller("rust", **kwargs)
 
         fake_rust.assert_not_called()
         assert controller is create_default.return_value
-        default_kwargs = create_default.call_args.kwargs
-        assert default_kwargs["auth_type"] == "ExternalCommand"
-        assert default_kwargs["command"] == TOKEN_COMMAND
-        assert default_kwargs["endpoint"] == PLATFORM_ENDPOINT
+        assert create_default.call_args.kwargs["insecure_skip_verify"] is True
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_too_old_for_a_token_command_falls_back(self, token_command, fake_rust):
+        """A flyte_controller_base that predates token commands rejects the argument. The pod then runs
+        the default controller, which gets the token command."""
+        from flyte._internal.controllers import create_controller
+
+        def older_base(**kwargs):
+            if "auth_command" in kwargs:
+                raise TypeError("BaseController.__new__() got an unexpected keyword argument 'auth_command'")
+            return MagicMock()
+
+        fake_rust.side_effect = older_base
+        kwargs = await _task_pod_controller_kwargs()
+        with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
+            controller = create_controller("rust", **kwargs)
+
+        assert controller is create_default.return_value
+        assert create_default.call_args.kwargs["auth_type"] == "ExternalCommand"
+        assert create_default.call_args.kwargs["command"] == TOKEN_COMMAND
+        assert create_default.call_args.kwargs["endpoint"] == PLATFORM_ENDPOINT
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_with_a_proxy_token_command_falls_back(self, token_command, fake_rust):
+        """The Rust controller cannot authenticate to a proxy in front of the control plane."""
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("FLYTE_AUTH_PROXY_COMMAND", "mint-proxy-token")
+        kwargs = await _task_pod_controller_kwargs()
+        with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
+            controller = create_controller("rust", **kwargs)
+
+        fake_rust.assert_not_called()
+        assert controller is create_default.return_value
+
+
+class TestOtherAuthTypes:
+    """An auth type the Rust controller has no implementation of."""
+
+    def test_rust_controller_falls_back_to_the_default_controller(self, pod, fake_rust):
+        from flyte._internal.controllers import create_controller
+
+        with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
+            controller = create_controller("rust", endpoint=PLATFORM_ENDPOINT, auth_type="ClientSecret")
+
+        fake_rust.assert_not_called()
+        assert controller is create_default.return_value
+        assert create_default.call_args.kwargs["auth_type"] == "ClientSecret"
 
 
 class TestApiKey:
