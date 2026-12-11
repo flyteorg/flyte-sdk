@@ -517,8 +517,8 @@ async def upload_dir(dir_path: Path, verify: bool = True, prefix: str | None = N
     """
     Uploads a directory to a remote location and returns the remote URI.
 
-    Each file keeps its path relative to ``dir_path``, so ``dir_path/a/x.txt`` is stored at
-    ``<prefix>/a/x.txt``.
+    Each file keeps its path relative to `dir_path``, so `dir_path/a/x.txt` is stored at
+    `<prefix>/a/x.txt`.
 
     Args:
         dir_path: The directory path to upload.
