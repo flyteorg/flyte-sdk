@@ -278,6 +278,22 @@ class TestApiKey:
         assert fake_rust.call_args.kwargs["workload_token"] is False
         assert fake_rust.call_args.kwargs["endpoint"] is None
 
+    @pytest.mark.asyncio
+    async def test_rust_controller_falls_back_when_the_certificate_cannot_be_verified(self, pod, fake_rust):
+        """The key's endpoint is the same control plane, with the same certificate. The Rust controller
+        once failed the pod at startup there (`InvalidCertificate(UnknownIssuer)`)."""
+        from flyte._internal.controllers import create_controller
+
+        pod.setenv("_UNION_EAGER_API_KEY", "composite-key")
+        pod.setenv("_U_INSECURE_SKIP_VERIFY", "true")
+        kwargs = await _task_pod_controller_kwargs()
+        with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
+            controller = create_controller("rust", **kwargs)
+
+        fake_rust.assert_not_called()
+        assert controller is create_default.return_value
+        assert create_default.call_args.kwargs["api_key"] == "composite-key"
+
 
 class TestWorkloadIdentity:
     """The pod's own projected service-account token."""

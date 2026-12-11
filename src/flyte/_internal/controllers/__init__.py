@@ -161,9 +161,9 @@ def _rust_controller_can_authenticate(kwargs: dict[str, Any]) -> bool:
             "using the default controller instead."
         )
         return False
-    if auth_type is not None and (kwargs.get("insecure_skip_verify") or kwargs.get("ca_cert_file_path")):
-        # Without an api key the controller talks to the endpoint the platform names, and the Rust
-        # controller verifies its certificate against the system roots only.
+    if kwargs.get("insecure_skip_verify") or kwargs.get("ca_cert_file_path"):
+        # The Rust controller verifies the control plane's certificate against the system roots
+        # only, whichever credential it uses: an api key's endpoint is the same control plane.
         logger.warning(
             "The Rust controller cannot skip certificate verification or trust a custom CA "
             "(_U_INSECURE_SKIP_VERIFY, ca_cert_file_path); using the default controller instead."
