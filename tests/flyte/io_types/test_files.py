@@ -571,6 +571,21 @@ def test_guess_content_type(name, expected):
     assert guess_content_type(name) == expected
 
 
+def test_guess_content_type_consistent():
+    """Office registers .csv as Excel in the Windows registry.
+    This makes sure guess_content_type is not affected by it."""
+    with patch("mimetypes.guess_type", return_value=("application/vnd.ms-excel", None)):
+        assert guess_content_type("data.csv") == "text/csv"
+
+
+def test_guess_content_type_falls_back_for_unknown_extension():
+    """Extensions missing from Python's built-in table (e.g. `.webp` before Python 3.13)
+    still get a type from the OS lookup. A made-up extension is used so the test
+    takes the fallback path on every Python version."""
+    with patch("mimetypes.guess_type", return_value=("application/x-flyte-test", None)):
+        assert guess_content_type("file.flytetest") == "application/x-flyte-test"
+
+
 @pytest.mark.asyncio
 async def test_lazy_uploader_sends_content_type():
     """Without a Content-Type the object is stored as binary/octet-stream and a browser
@@ -719,6 +734,25 @@ def test_download_sync_delegates_to_fs_get(tmp_path):
 
     mock_fs.get.assert_called_once_with("s3://bucket/large_file.bin", local_target)
     assert result == local_target
+
+
+@pytest.mark.parametrize("trailing_sep", [True, False])
+def test_download_sync_remote_to_directory(tmp_path, trailing_sep):
+    """download_sync into a directory should return the path of the file inside it, like download()."""
+    flyte.init()
+
+    mock_fs = MagicMock()
+    mock_fs.protocol = ("s3",)
+
+    remote_file = File(path="s3://bucket/large_file.bin")
+    local_target = str(tmp_path) + (os.sep if trailing_sep else "")
+    expected = str(tmp_path / "large_file.bin")
+
+    with patch("flyte.storage.get_underlying_filesystem", return_value=mock_fs):
+        result = remote_file.download_sync(local_target)
+
+    mock_fs.get.assert_called_once_with("s3://bucket/large_file.bin", expected)
+    assert result == expected
 
 
 def test_from_local_sync_with_hash_local_files():
