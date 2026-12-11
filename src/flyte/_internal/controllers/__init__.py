@@ -161,6 +161,14 @@ def _rust_controller_can_authenticate(kwargs: dict[str, Any]) -> bool:
             "using the default controller instead."
         )
         return False
+    if auth_type is not None and (kwargs.get("insecure_skip_verify") or kwargs.get("ca_cert_file_path")):
+        # Without an api key the controller talks to the endpoint the platform names, and the Rust
+        # controller verifies its certificate against the system roots only.
+        logger.warning(
+            "The Rust controller cannot skip certificate verification or trust a custom CA "
+            "(_U_INSECURE_SKIP_VERIFY, ca_cert_file_path); using the default controller instead."
+        )
+        return False
     return True
 
 
@@ -205,9 +213,9 @@ def create_controller(
             auth_command = kwargs.get("command") if kwargs.get("auth_type") == "ExternalCommand" else None
             # Rust requires scheme prefix (http:// or https://)
             if endpoint and not endpoint.startswith(("http://", "https://")):
-                if (workload_token or auth_command) and endpoint.startswith("dns:///"):
-                    # The platform names the control plane as dns:///<host>: TLS unless the
-                    # pod was told it is insecure, as the Python client decides.
+                if workload_token or auth_command:
+                    # The platform names the control plane as dns:///<host> or as a bare host: TLS
+                    # unless the pod was told it is insecure, as the Python client decides.
                     scheme = "http" if kwargs.get("insecure") else "https"
                     endpoint = f"{scheme}://{endpoint.removeprefix('dns:///')}"
                 else:

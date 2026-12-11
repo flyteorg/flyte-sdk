@@ -172,6 +172,34 @@ class TestTokenCommand:
         assert fake_rust.call_args.kwargs["endpoint"] == "http://acme.union.ai:443"
 
     @pytest.mark.asyncio
+    async def test_rust_controller_with_the_platform_named_as_a_bare_host(self, token_command, fake_rust):
+        """A self-hosted control plane names itself without `dns:///`. It is still reached over TLS:
+        over plaintext its ingress answers every call with a redirect."""
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("_U_EP_OVERRIDE", "controlplane-nginx-controller.controlplane.svc.cluster.local")
+        create_controller("rust", **await _task_pod_controller_kwargs())
+
+        assert (
+            fake_rust.call_args.kwargs["endpoint"]
+            == "https://controlplane-nginx-controller.controlplane.svc.cluster.local"
+        )
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_falls_back_when_the_certificate_cannot_be_verified(self, token_command, fake_rust):
+        """The Rust controller verifies the control plane's certificate against the system roots only."""
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("_U_INSECURE_SKIP_VERIFY", "true")
+        kwargs = await _task_pod_controller_kwargs()
+        with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
+            controller = create_controller("rust", **kwargs)
+
+        fake_rust.assert_not_called()
+        assert controller is create_default.return_value
+        assert create_default.call_args.kwargs["insecure_skip_verify"] is True
+
+    @pytest.mark.asyncio
     async def test_rust_controller_too_old_for_a_token_command_falls_back(self, token_command, fake_rust):
         """A flyte_controller_base that predates token commands rejects the argument. The pod then runs
         the default controller, which gets the token command."""
