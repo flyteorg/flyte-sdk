@@ -161,15 +161,31 @@ def _rust_controller_can_authenticate(kwargs: dict[str, Any]) -> bool:
             "using the default controller instead."
         )
         return False
-    if kwargs.get("insecure_skip_verify") or kwargs.get("ca_cert_file_path"):
-        # The Rust controller verifies the control plane's certificate against the system roots
-        # only, whichever credential it uses: an api key's endpoint is the same control plane.
-        logger.warning(
-            "The Rust controller cannot skip certificate verification or trust a custom CA "
-            "(_U_INSECURE_SKIP_VERIFY, ca_cert_file_path); using the default controller instead."
-        )
-        return False
     return True
+
+
+def _rust_controller_trusted_certs(kwargs: dict[str, Any], endpoint: str | None) -> bytes | None:
+    """The PEM certificates the Rust controller trusts in place of the system roots, or None for those.
+
+    Resolved as the Python client resolves them (`_resolve_tls_ca_cert`), so the two controllers
+    connect to the control plane the same way: told not to verify, the pod trusts the certificate
+    chain the control plane presents; given a CA file, it trusts that.
+    """
+    if kwargs.get("insecure"):
+        return None
+    if kwargs.get("insecure_skip_verify"):
+        from flyte.remote._client.auth._session import _bootstrap_ssl_from_server
+
+        if endpoint is None:
+            # With an api key the Rust controller connects to the endpoint inside the key.
+            from flyte.remote._client.auth._auth_utils import decode_api_key
+
+            endpoint = decode_api_key(kwargs["api_key"])[0]
+        return _bootstrap_ssl_from_server(endpoint)
+    if ca_cert_file_path := kwargs.get("ca_cert_file_path"):
+        with open(ca_cert_file_path, "rb") as f:
+            return f.read()
+    return None
 
 
 def create_controller(
@@ -236,26 +252,39 @@ def create_controller(
                 else:
                     # Default to http:// for local endpoints (a bare host:port).
                     endpoint = f"http://{endpoint}"
-            if auth_command:
-                try:
-                    controller = RemoteController(
-                        endpoint=endpoint, workers=10, max_system_retries=5, auth_command=auth_command
-                    )
-                except TypeError:
-                    # An installed flyte_controller_base that predates token commands rejects the
-                    # argument, before it connects to anything.
-                    from flyte._internal.controllers.remote import create_remote_controller
-                    from flyte._logging import logger
-
-                    logger.warning(
-                        "The installed flyte_controller_base does not support a token command "
-                        "(auth type 'ExternalCommand'); using the default controller instead."
-                    )
-                    controller = create_remote_controller(**kwargs)
-            else:
+            # Trust what the Python client would: the control plane's own chain when told not to
+            # verify it, or the given CA file.
+            ca_cert_pem = _rust_controller_trusted_certs(kwargs, endpoint)
+            try:
                 controller = RemoteController(
-                    endpoint=endpoint, workers=10, max_system_retries=5, workload_token=workload_token
+                    endpoint=endpoint,
+                    workers=10,
+                    max_system_retries=5,
+                    workload_token=workload_token,
+                    auth_command=auth_command,
+                    ca_cert_pem=ca_cert_pem,
                 )
+            except TypeError:
+                if not (auth_command or ca_cert_pem):
+                    raise
+                # An installed flyte_controller_base that predates token commands or custom
+                # certificates rejects the argument, before it connects to anything.
+                from flyte._internal.controllers.remote import create_remote_controller
+                from flyte._logging import logger
+
+                unsupported = " and ".join(
+                    name
+                    for name, used in (
+                        ("a token command (auth type 'ExternalCommand')", auth_command),
+                        ("custom certificates (_U_INSECURE_SKIP_VERIFY, ca_cert_file_path)", ca_cert_pem),
+                    )
+                    if used
+                )
+                logger.warning(
+                    f"The installed flyte_controller_base does not support {unsupported}; "
+                    "using the default controller instead."
+                )
+                controller = create_remote_controller(**kwargs)
         case _:
             raise ValueError(f"{ct} is not a valid controller type.")
 

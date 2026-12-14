@@ -6,6 +6,7 @@ pub mod auth;
 pub mod core;
 pub mod error;
 mod informer;
+pub mod tls;
 
 // Python bindings - thin wrappers around core types
 use std::sync::Arc;
@@ -43,14 +44,18 @@ struct BaseController(Arc<CoreBaseController>);
 #[pymethods]
 impl BaseController {
     #[new]
-    #[pyo3(signature = (*, endpoint=None, workers=None, workload_token=false, auth_command=None))]
+    #[pyo3(signature = (*, endpoint=None, workers=None, workload_token=false, auth_command=None, ca_cert_pem=None))]
     fn new(
         endpoint: Option<String>,
         workers: Option<usize>,
         workload_token: bool,
         auth_command: Option<Vec<String>>,
+        ca_cert_pem: Option<Vec<u8>>,
     ) -> PyResult<Self> {
         let workers = workers.unwrap_or(20);
+        // Trust exactly these certificates in place of the system roots (a private CA, or the
+        // control plane's own chain when the pod is told not to verify it).
+        tls::set_trusted_ca_pem(ca_cert_pem).map_err(exceptions::PyValueError::new_err)?;
         if workload_token && auth_command.is_some() {
             return Err(exceptions::PyValueError::new_err(
                 "workload_token and auth_command are two ways to authenticate; pass one",
