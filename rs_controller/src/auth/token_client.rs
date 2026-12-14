@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use base64::{engine::general_purpose, Engine as _};
-use reqwest;
 use serde::{Deserialize, Serialize};
 use tracing::debug;
 
@@ -47,7 +46,7 @@ pub async fn get_token(
     audience: Option<&str>,
     grant_type: GrantType,
 ) -> Result<TokenResponse, TokenError> {
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client()?;
 
     let authorization_header = get_basic_authorization_header(client_id, client_secret);
 

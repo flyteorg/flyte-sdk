@@ -172,16 +172,21 @@ class RemoteController(BaseController):
         max_system_retries: int = 10,  # TODO: pass in Rust controller (hard-coded MAX_RETRIES = 5 in core.rs)
         workload_token: bool = False,
         auth_command: list[str] | None = None,
+        ca_cert_pem: bytes | None = None,
     ):
         # No endpoint means must have the api key env var. With workload_token, the endpoint is authenticated
         # with the pod's own service-account token (_U_WORKLOAD, _U_WORKLOAD_TOKEN_FILE). With auth_command,
         # it is authenticated with the token that command prints (FLYTE_AUTH_TYPE=ExternalCommand).
+        # With ca_cert_pem, exactly those certificates are trusted in place of the system roots.
         # Each is passed only when set, so an older flyte_controller_base without the argument keeps working.
+        optional: dict[str, Any] = {}
         if workload_token:
-            return super().__new__(cls, endpoint=endpoint, workers=workers, workload_token=True)
-        if auth_command:
-            return super().__new__(cls, endpoint=endpoint, workers=workers, auth_command=list(auth_command))
-        return super().__new__(cls, endpoint=endpoint, workers=workers)
+            optional["workload_token"] = True
+        elif auth_command:
+            optional["auth_command"] = list(auth_command)
+        if ca_cert_pem:
+            optional["ca_cert_pem"] = ca_cert_pem
+        return super().__new__(cls, endpoint=endpoint, workers=workers, **optional)
 
     def __init__(
         self,
@@ -190,6 +195,7 @@ class RemoteController(BaseController):
         max_system_retries: int = 10,  # TODO: pass in Rust controller (hard-coded MAX_RETRIES = 5 in core.rs)
         workload_token: bool = False,
         auth_command: list[str] | None = None,
+        ca_cert_pem: bytes | None = None,
     ):
         default_parent_concurrency = int(os.getenv("_F_P_CNC", "1000"))
         self._default_parent_concurrency = default_parent_concurrency
