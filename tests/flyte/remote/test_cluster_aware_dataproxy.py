@@ -620,6 +620,38 @@ async def test_workload_token_session_uses_the_control_plane():
 
 
 @pytest.mark.asyncio
+async def test_credentials_are_asked_of_the_control_plane():
+    """Storage and registry credentials come from the control plane, never routed to a cluster: a
+    task on a federated store reaches them through this wrapper."""
+    wrapper, cluster_service, default_client = _make_wrapper(cluster_endpoint="dns:///cluster:443")
+    default_client.get_storage_credentials = AsyncMock(
+        return_value=dataproxy_service_pb2.GetStorageCredentialsResponse()
+    )
+    default_client.get_registry_credentials = AsyncMock(
+        return_value=dataproxy_service_pb2.GetRegistryCredentialsResponse()
+    )
+    scope = identifier_pb2.ProjectIdentifier(organization="o", name="p", domain="d")
+
+    storage = dataproxy_service_pb2.GetStorageCredentialsRequest(
+        scope=scope,
+        metadata_store=dataproxy_service_pb2.MetadataStore(run_name="r1", action_name="a0"),
+        access=dataproxy_service_pb2.CREDENTIAL_ACCESS_READ_WRITE,
+    )
+    await wrapper.get_storage_credentials(storage)
+    default_client.get_storage_credentials.assert_awaited_once_with(storage)
+
+    registry = dataproxy_service_pb2.GetRegistryCredentialsRequest(
+        scope=scope,
+        registry=dataproxy_service_pb2.ImageRegistry(host="us-docker.pkg.dev"),
+        access=dataproxy_service_pb2.CREDENTIAL_ACCESS_READ,
+    )
+    await wrapper.get_registry_credentials(registry)
+    default_client.get_registry_credentials.assert_awaited_once_with(registry)
+
+    cluster_service.select_cluster.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_api_key_session_builds_per_cluster_client_at_cluster_endpoint():
     """End-to-end: an API-key session's per-cluster client is addressed at the cluster SelectCluster named.
 
