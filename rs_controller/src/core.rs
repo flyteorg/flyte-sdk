@@ -71,6 +71,7 @@ fn keepalive(endpoint: Endpoint, interval: Duration, timeout: Duration) -> Endpo
 // Helper to create TLS-configured channel
 // Trusts the system roots, or the certificates given to `tls::set_trusted_ca_pem`.
 pub async fn create_tls_channel(url: &'static str) -> Result<Channel, ControllerError> {
+    crate::tls::set_control_plane(url);
     let endpoint = with_keepalive(
         Endpoint::from_static(url)
             .tls_config(crate::tls::client_tls_config())
