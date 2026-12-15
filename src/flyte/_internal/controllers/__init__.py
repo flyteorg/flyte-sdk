@@ -213,7 +213,10 @@ def create_controller(
             auth_command = kwargs.get("command") if kwargs.get("auth_type") == "ExternalCommand" else None
             # Rust requires scheme prefix (http:// or https://)
             if endpoint and not endpoint.startswith(("http://", "https://")):
-                if workload_token or auth_command:
+                # A task pod is always told whether its control plane is plaintext (`insecure`, from
+                # `init_in_cluster`). A caller that says nothing keeps the older rule below.
+                told_tls = kwargs.get("insecure") is False
+                if (workload_token or auth_command) and (endpoint.startswith("dns:///") or told_tls):
                     # The platform names the control plane as dns:///<host> or as a bare host: TLS
                     # unless the pod was told it is insecure, as the Python client decides.
                     scheme = "http" if kwargs.get("insecure") else "https"
