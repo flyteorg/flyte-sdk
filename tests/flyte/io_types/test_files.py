@@ -736,6 +736,25 @@ def test_download_sync_delegates_to_fs_get(tmp_path):
     assert result == local_target
 
 
+@pytest.mark.parametrize("trailing_sep", [True, False])
+def test_download_sync_remote_to_directory(tmp_path, trailing_sep):
+    """download_sync into a directory should return the path of the file inside it, like download()."""
+    flyte.init()
+
+    mock_fs = MagicMock()
+    mock_fs.protocol = ("s3",)
+
+    remote_file = File(path="s3://bucket/large_file.bin")
+    local_target = str(tmp_path) + (os.sep if trailing_sep else "")
+    expected = str(tmp_path / "large_file.bin")
+
+    with patch("flyte.storage.get_underlying_filesystem", return_value=mock_fs):
+        result = remote_file.download_sync(local_target)
+
+    mock_fs.get.assert_called_once_with("s3://bucket/large_file.bin", expected)
+    assert result == expected
+
+
 def test_from_local_sync_with_hash_local_files():
     """from_local_sync with hash should compute hash via chunked HashingWriter on local files."""
     flyte.init()

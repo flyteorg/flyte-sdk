@@ -326,7 +326,8 @@ class TaskEnvironment(Environment):
                 task.
             retries: Number of user retries (`int`) or a `RetryStrategy` object.
                 `RetryStrategy` accepts an optional `backoff=Backoff(base, factor, cap)` to
-                pace retries exponentially. Defaults to `0` (no retries).
+                pace retries exponentially and `on_system_error` to lower the number of retries
+                the platform makes for its own failures. Defaults to `0` (no retries).
             docs: Optional The documentation for the task, if not provided the function docstring will be used.
             timeout: Task timeout. Accepts a `timedelta`, an integer number of seconds,
                 or a `Timeout` object carrying any combination of `max_runtime`,
