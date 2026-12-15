@@ -53,8 +53,8 @@ impl BaseController {
         ca_cert_pem: Option<Vec<u8>>,
     ) -> PyResult<Self> {
         let workers = workers.unwrap_or(20);
-        // Trust exactly these certificates in place of the system roots (a private CA, or the
-        // control plane's own chain when the pod is told not to verify it).
+        // Trust these certificates for the control plane in place of the system roots (a private
+        // CA, or the control plane's own chain when the pod is told not to verify it).
         tls::set_trusted_ca_pem(ca_cert_pem).map_err(exceptions::PyValueError::new_err)?;
         if workload_token && auth_command.is_some() {
             return Err(exceptions::PyValueError::new_err(

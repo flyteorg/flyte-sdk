@@ -2,8 +2,9 @@
 //!
 //! By default it trusts the system roots. A deployment whose control plane presents a certificate
 //! they cannot verify (a private CA, or a self-signed certificate the pod is told to accept) passes
-//! the certificates to trust instead, as the Python client does: then exactly those are trusted,
-//! for the gRPC channel and for the token exchange alike.
+//! the certificates to trust instead, as the Python client does. The gRPC channel, which only ever
+//! talks to the control plane, then trusts exactly those. The token exchange trusts them as well
+//! as the built-in roots, because its endpoint may be a separate identity provider.
 
 use std::sync::RwLock;
 
@@ -39,12 +40,15 @@ pub fn client_tls_config() -> ClientTlsConfig {
     }
 }
 
-/// An HTTP client for the token exchange, trusting what the gRPC channel trusts.
+/// An HTTP client for the token exchange. It trusts the given certificates in addition to the
+/// built-in roots, not in place of them: the token endpoint is whatever the control plane's
+/// OAuth2 metadata names, and is often an identity provider on a public certificate rather than
+/// the control plane itself.
 pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
     let Some(pem) = trusted_ca_pem() else {
         return Ok(reqwest::Client::new());
     };
-    let mut builder = reqwest::Client::builder().tls_built_in_root_certs(false);
+    let mut builder = reqwest::Client::builder();
     for cert in reqwest::Certificate::from_pem_bundle(&pem)? {
         builder = builder.add_root_certificate(cert);
     }
