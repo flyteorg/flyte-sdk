@@ -46,7 +46,7 @@ pub async fn get_token(
     audience: Option<&str>,
     grant_type: GrantType,
 ) -> Result<TokenResponse, TokenError> {
-    let client = crate::tls::http_client()?;
+    let client = crate::tls::http_client(token_endpoint)?;
 
     let authorization_header = get_basic_authorization_header(client_id, client_secret);
 
