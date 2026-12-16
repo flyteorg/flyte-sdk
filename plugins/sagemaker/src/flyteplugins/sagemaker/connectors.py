@@ -13,7 +13,7 @@ from flyte import storage
 from flyte.connectors import AsyncConnector, ConnectorRegistry, Resource, ResourceMeta
 from flyteidl2.connector.connector_pb2 import TaskExecutionMetadata
 from flyteidl2.core import execution_pb2
-from flyteidl2.core.execution_pb2 import TaskExecution
+from flyteidl2.core.execution_pb2 import TaskExecution, TaskLog
 from flyteidl2.core.tasks_pb2 import TaskTemplate
 from google.protobuf.json_format import MessageToDict
 
@@ -247,6 +247,8 @@ class JobDefinition:
     output_builder: Callable[[Dict[str, Any]], Dict[str, Any]]
     secondary_status_key: Optional[str] = None
     completed_state: str = "Completed"
+    console_name: str = ""
+    console_path: str = ""
 
 
 _PASCAL_STATES = {
@@ -289,6 +291,8 @@ TRAINING = JobDefinition(
     _PASCAL_STATES,
     _training_outputs,
     "SecondaryStatus",
+    console_name="SageMaker Training Console",
+    console_path="jobs",
 )
 PROCESSING = JobDefinition(
     PROCESSING_TASK_TYPE,
@@ -299,6 +303,8 @@ PROCESSING = JobDefinition(
     "ProcessingJobStatus",
     _PASCAL_STATES,
     _processing_outputs,
+    console_name="SageMaker Processing Console",
+    console_path="processing-jobs",
 )
 TRANSFORM = JobDefinition(
     TRANSFORM_TASK_TYPE,
@@ -309,6 +315,8 @@ TRANSFORM = JobDefinition(
     "TransformJobStatus",
     _PASCAL_STATES,
     _transform_outputs,
+    console_name="SageMaker Transform Console",
+    console_path="transform-jobs",
 )
 HYPERPARAMETER = JobDefinition(
     HYPERPARAMETER_TUNING_TASK_TYPE,
@@ -441,7 +449,22 @@ class SageMakerManagedJobConnector(BotoCaller, AsyncConnector[SageMakerJobMetada
         if state == self.definition.completed_state:
             result = await self._build_outputs(response, resource_meta)
             outputs = {resource_meta.output_key: result} if resource_meta.output_key else {}
-        return Resource(phase=phase, message=message, outputs=outputs)
+        log_links = None
+        if self.definition.console_path:
+            name = resource_meta.config["name"]
+            region = resource_meta.region
+            log_links = [
+                TaskLog(
+                    name=self.definition.console_name,
+                    uri=(
+                        f"https://{region}.console.aws.amazon.com/sagemaker/home"
+                        f"?region={region}#/{self.definition.console_path}/{name}"
+                    ),
+                    ready=True,
+                    link_type=TaskLog.DASHBOARD,
+                )
+            ]
+        return Resource(phase=phase, message=message, log_links=log_links, outputs=outputs)
 
     async def _build_outputs(
         self,

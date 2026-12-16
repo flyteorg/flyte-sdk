@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 from conftest import aws_client, template
-from flyteidl2.core.execution_pb2 import TaskExecution
+from flyteidl2.core.execution_pb2 import TaskExecution, TaskLog
 
 from flyteplugins.sagemaker import SageMakerJobMetadata, SageMakerProcessingJobConnector
 
@@ -38,6 +38,11 @@ async def test_create_get_delete_happy_path(monkeypatch):
         {"OutputName": "s3", "S3Uri": "s3://bucket/output"},
         {"OutputName": "feature", "FeatureGroupName": "group"},
     ]
+    log = resource.log_links[0]
+    assert log.name == "SageMaker Processing Console"
+    assert log.uri.endswith(f"#/processing-jobs/{metadata.job_name}")
+    assert log.ready
+    assert log.link_type == TaskLog.DASHBOARD
     await connector.delete(metadata)
     client.stop_processing_job.assert_called_once()
 

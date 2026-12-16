@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 from botocore.exceptions import ClientError
 from conftest import aws_client, template
-from flyteidl2.core.execution_pb2 import TaskExecution
+from flyteidl2.core.execution_pb2 import TaskExecution, TaskLog
 
 from flyteplugins.sagemaker import SageMakerJobMetadata, SageMakerTrainingJobConnector
 
@@ -42,6 +42,11 @@ async def test_create_get_delete_happy_path(monkeypatch):
     assert resource.phase == TaskExecution.SUCCEEDED
     assert resource.outputs["result"]["ModelArtifacts"]["S3ModelArtifacts"].endswith("model.tar.gz")
     assert resource.outputs["result"]["FinalMetricDataList"][0]["Timestamp"].startswith("2026-01-01")
+    log = resource.log_links[0]
+    assert log.name == "SageMaker Training Console"
+    assert log.uri.endswith(f"#/jobs/{metadata.job_name}")
+    assert log.ready
+    assert log.link_type == TaskLog.DASHBOARD
     await connector.delete(metadata)
     client.stop_training_job.assert_called_once()
 

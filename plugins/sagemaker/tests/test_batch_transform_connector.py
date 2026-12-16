@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import pytest
 from botocore.exceptions import ClientError
 from conftest import aws_client, template
-from flyteidl2.core.execution_pb2 import TaskExecution
+from flyteidl2.core.execution_pb2 import TaskExecution, TaskLog
 
 from flyteplugins.sagemaker import SageMakerJobMetadata, SageMakerTransformJobConnector
 
@@ -31,6 +31,11 @@ async def test_create_get_delete_happy_path(monkeypatch):
     result = await connector.get(metadata)
     assert result.outputs["result"]["TransformOutput"]["S3OutputPath"] == "s3://bucket/predictions"
     assert result.outputs["result"]["TransformEndTime"].startswith("2026-01-01")
+    log = result.log_links[0]
+    assert log.name == "SageMaker Transform Console"
+    assert log.uri.endswith(f"#/transform-jobs/{metadata.job_name}")
+    assert log.ready
+    assert log.link_type == TaskLog.DASHBOARD
     await connector.delete(metadata)
 
 
