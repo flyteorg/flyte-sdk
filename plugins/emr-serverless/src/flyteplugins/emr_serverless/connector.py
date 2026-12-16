@@ -560,7 +560,7 @@ class EMRServerlessConnector(AsyncConnector[EMRServerlessJobMetadata]):
             ),
             name="EMR Serverless Console",
             ready=True,
-            link_type=TaskLog.EXTERNAL,
+            link_type=TaskLog.DASHBOARD,
         )
         return Resource(
             phase=phase,

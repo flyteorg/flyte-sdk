@@ -482,7 +482,7 @@ class TestGetAndDelete:
         result = await connector.get(meta)
         assert result.phase == TaskExecution.SUCCEEDED
         assert result.outputs == {}
-        assert result.log_links[0].link_type == TaskLog.EXTERNAL
+        assert result.log_links[0].link_type == TaskLog.DASHBOARD
         aws.start_job_run.assert_awaited_once_with(application_id="app123", **request)
 
     async def test_deferred_image_sync_updates_then_restarts(
