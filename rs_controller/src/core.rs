@@ -945,6 +945,12 @@ impl CoreBaseController {
         if let Some(msg) = org_limit_message(&e) {
             // The org is at a limit (e.g. max_actions_per_run): no retry can clear it.
             Err(ControllerError::OrgLimitExceeded(msg))
+        } else if let Some(reason) = crate::auth::credentials_unavailable(&e) {
+            // The pod could get no credentials to send (its token command failed). Launching
+            // again runs the same command; the task fails with the reason instead.
+            Err(ControllerError::RuntimeError(format!(
+                "AuthenticationError: {reason}"
+            )))
         } else if e.code() == tonic::Code::AlreadyExists {
             info!(
                 "Action {} already exists, continuing to monitor.",
@@ -1294,6 +1300,32 @@ mod map_enqueue_error_tests {
 
     use super::*;
     use crate::error::RpcStatus;
+
+    #[test]
+    fn a_failed_token_command_fails_the_launch_with_its_reason_and_is_not_retried() {
+        let refusal = tonic::Status::unauthenticated(format!(
+            "{}: The token command `mint-token` failed (exit status: 3): no identity available",
+            crate::auth::CREDENTIALS_UNAVAILABLE
+        ));
+        match CoreBaseController::map_enqueue_error("a1", refusal) {
+            Err(ControllerError::RuntimeError(msg)) => {
+                assert!(msg.starts_with("AuthenticationError: "), "{msg}");
+                assert!(msg.contains("`mint-token`"), "{msg}");
+                assert!(msg.contains("no identity available"), "{msg}");
+            }
+            other => panic!("expected a non-retryable error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_refusal_from_the_control_plane_is_still_retried() {
+        // A token the control plane refused: the next attempt mints another.
+        let refused = tonic::Status::unauthenticated("token is expired");
+        assert!(matches!(
+            CoreBaseController::map_enqueue_error("a1", refused),
+            Err(ControllerError::SlowDownError(_))
+        ));
+    }
 
     #[test]
     fn enqueue_declares_it_handles_org_limit_refusals() {

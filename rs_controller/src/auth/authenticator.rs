@@ -29,6 +29,15 @@ impl Authenticator {
     }
 
     /// Force a refresh of credentials
+    /// Whether a request must not be sent when no credentials can be had.
+    ///
+    /// A token command is the pod's only credential and fails for a reason of its own (a missing
+    /// program, a non-zero exit). Sending the request anyway only earns a refusal that says
+    /// nothing of that reason, and that the caller retries as if it were transient.
+    pub fn fails_closed(&self) -> bool {
+        matches!(self, Authenticator::ExternalCommand(_))
+    }
+
     pub async fn refresh_credentials(&self, channel: Channel) -> Result<(), TokenError> {
         match self {
             Authenticator::ClientCredentials(a) => a.refresh_credentials(channel).await,

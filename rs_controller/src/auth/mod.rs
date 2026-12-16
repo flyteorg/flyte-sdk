@@ -12,7 +12,7 @@ pub use client_credentials::{ClientCredentialsAuthenticator, Credentials};
 pub use config::AuthConfig;
 pub use errors::{AuthConfigError, TokenError};
 pub use external_command::ExternalCommandAuthenticator;
-pub use middleware::{AuthLayer, AuthService};
+pub use middleware::{credentials_unavailable, AuthLayer, AuthService, CREDENTIALS_UNAVAILABLE};
 pub use token_client::{get_token, GrantType};
 pub use workload_token::{
     encode_workload_credential, WorkloadTokenAuthenticator, TOKEN_FILE_ENV_VAR, WORKLOAD_ENV_VAR,
