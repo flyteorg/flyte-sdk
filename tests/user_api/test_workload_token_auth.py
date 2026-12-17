@@ -373,6 +373,17 @@ class TestRustController:
         assert kwargs["endpoint"] == "http://flyte.flyte.svc:8090"
         assert kwargs["workload_token"] is True
 
+    def test_workload_token_bare_endpoint_of_a_tls_platform(self, fake_rust):
+        """A task pod is told its control plane is not plaintext (`insecure=False`). A control plane
+        named as a bare host is then reached over TLS: over plaintext its ingress answers every
+        call with a redirect."""
+        from flyte._internal.controllers import create_controller
+
+        create_controller(
+            "rust", endpoint="controlplane.controlplane.svc.cluster.local", insecure=False, auth_type="WorkloadToken"
+        )
+        assert fake_rust.call_args.kwargs["endpoint"] == "https://controlplane.controlplane.svc.cluster.local"
+
     def test_without_workload_token(self, fake_rust):
         from flyte._internal.controllers import create_controller
 
