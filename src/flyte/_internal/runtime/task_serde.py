@@ -363,16 +363,24 @@ def lookup_image_in_cache(serialize_context: SerializationContext, env_name: str
 
 
 def _get_urun_container(serialize_context: SerializationContext, task_template: TaskTemplate) -> tasks_pb2.Container:
+    img = task_template.image
+    if isinstance(img, str):
+        # `TaskTemplate.__post_init__` turns a string image into an `Image`, but `image` is a plain dataclass field
+        # declared to accept a URI, so one assigned after construction (`my_task.image = "repo/img@sha256:..."`)
+        # arrives here as a string. Resolve it the same way construction does, as `app_serde` does for apps.
+        from flyte._image import Image, _detect_python_version
+
+        if img == "auto":
+            img = Image.from_debian_base(python_version=_detect_python_version())
+        else:
+            img = Image.from_base(img)
+
     env_vars = {
         **(task_template.env_vars or {}),
-        **get_apple_silicon_execution_env(task_template.resources, task_template.image, task_template.env_vars),
+        **get_apple_silicon_execution_env(task_template.resources, img, task_template.env_vars),
     }
     env = [literals_pb2.KeyValuePair(key=k, value=v) for k, v in env_vars.items()] if env_vars else None
     resources = get_proto_resources(task_template.resources)
-
-    img = task_template.image
-    if isinstance(img, str):
-        raise flyte.errors.RuntimeSystemError("BadConfig", "Image is not a valid image")
 
     env_name = task_template.parent_env_name
     if env_name is None:
