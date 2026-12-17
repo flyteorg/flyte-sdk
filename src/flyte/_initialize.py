@@ -644,6 +644,28 @@ def _auth_precedence() -> list[str]:
     return preferred + [source for source in _AUTH_SOURCES if source not in preferred]
 
 
+def _injected_api_key() -> str | None:
+    """The api key the control plane injected into this pod, if any."""
+    return os.getenv("_UNION_EAGER_API_KEY") or os.getenv("EAGER_API_KEY") or None
+
+
+def _winning_auth_source(auth_overrides: dict[str, typing.Any]) -> str | None:
+    """Which env-resolved credential source this task pod uses: the first in `_auth_precedence` that
+    the pod has, or None when it has none. `auth_overrides` is `_auth_overrides_from_env()`."""
+    for source in _auth_precedence():
+        if source == "auth-env" and "auth_type" in auth_overrides:
+            return source
+        if source == "workload-identity":
+            # Checked inline, not through the authenticator's module, which this path must not import
+            # at startup (the names match workload_token.WORKLOAD_ENV_VAR / TOKEN_FILE_ENV_VAR).
+            workload_token_file = os.getenv("_U_WORKLOAD_TOKEN_FILE")
+            if os.getenv("_U_WORKLOAD") and workload_token_file and os.path.exists(workload_token_file):
+                return source
+        if source == "api-key" and _injected_api_key():
+            return source
+    return None
+
+
 @syncify
 async def init_in_cluster(
     org: str | None = None,
@@ -722,8 +744,6 @@ async def init_in_cluster(
     ENDPOINT_OVERRIDE = "_U_EP_OVERRIDE"
     INSECURE_SKIP_VERIFY_OVERRIDE = "_U_INSECURE_SKIP_VERIFY"
     INSECURE_OVERRIDE = "_U_INSECURE"
-    _UNION_EAGER_API_KEY_ENV_VAR = "_UNION_EAGER_API_KEY"
-    EAGER_API_KEY = "EAGER_API_KEY"
 
     # When the cluster mounts a credentials config file (typical for the
     # file-mounted client-secret deploy path), prefer it over the legacy
@@ -776,26 +796,16 @@ async def init_in_cluster(
     auth_overrides = _auth_overrides_from_env()
     api_key_supplied = api_key is not None
     if not api_key_supplied:
-        # The first source this pod has wins; the rest are not consulted.
-        for source in _auth_precedence():
-            if source == "auth-env" and "auth_type" in auth_overrides:
-                break
-            if source == "workload-identity":
-                # Checked inline, not through the authenticator's module, which this path must not import
-                # at startup (the names match workload_token.WORKLOAD_ENV_VAR / TOKEN_FILE_ENV_VAR).
-                workload_token_file = os.getenv("_U_WORKLOAD_TOKEN_FILE")
-                if os.getenv("_U_WORKLOAD") and workload_token_file and os.path.exists(workload_token_file):
-                    # Workload identity: authenticate as the run's creator with the pod's own projected
-                    # service-account token, and ignore any injected api key.
-                    if "auth_type" in auth_overrides:
-                        # The token command belongs to the auth type this replaces.
-                        auth_overrides.pop("command", None)
-                    auth_overrides["auth_type"] = "WorkloadToken"
-                    break
-            if source == "api-key":
-                api_key = os.getenv(_UNION_EAGER_API_KEY_ENV_VAR) or os.getenv(EAGER_API_KEY)
-                if api_key:
-                    break
+        source = _winning_auth_source(auth_overrides)
+        if source == "workload-identity":
+            # Workload identity: authenticate as the run's creator with the pod's own projected
+            # service-account token, and ignore any injected api key.
+            if "auth_type" in auth_overrides:
+                # The token command belongs to the auth type this replaces.
+                auth_overrides.pop("command", None)
+            auth_overrides["auth_type"] = "WorkloadToken"
+        elif source == "api-key":
+            api_key = _injected_api_key()
 
     remote_kwargs: dict[str, typing.Any] = {"insecure": insecure}
     if api_key:
