@@ -94,7 +94,8 @@ class DeviceCodeAuthenticator(Authenticator):
 
                 return Credentials(
                     access_token=access_token,
-                    refresh_token=refresh_token,
+                    # A server that doesn't rotate refresh tokens leaves the current one valid (RFC 6749 section 6).
+                    refresh_token=refresh_token or self._creds.refresh_token,
                     expires_in=expires_in,
                     for_endpoint=self._endpoint,
                 )
