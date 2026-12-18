@@ -472,7 +472,7 @@ class TaskDetails(ToJSONMixin):
         *,
         short_name: Optional[str] = None,
         resources: Optional[flyte.Resources] = None,
-        retries: Union[int, flyte.RetryStrategy] = 0,
+        retries: Union[int, flyte.RetryStrategy, None] = None,
         timeout: Optional[flyte.TimeoutType] = None,
         env_vars: Optional[Dict[str, str]] = None,
         secrets: Optional[flyte.SecretRequest] = None,
@@ -490,7 +490,7 @@ class TaskDetails(ToJSONMixin):
         Args:
             short_name: Optional short name for the task.
             resources: Optional resource requirements.
-            retries: Number of retries or retry strategy.
+            retries: Number of retries or retry strategy. Leave unset to keep the deployed policy; `0` clears it.
             timeout: Execution timeout.
             env_vars: Environment variables to set.
             secrets: Secret requests for the task.
@@ -575,7 +575,7 @@ class TaskDetails(ToJSONMixin):
         if produces_artifacts is not None:
             md.produces_artifacts = produces_artifacts
 
-        if retries:
+        if retries is not None:
             if isinstance(retries, int):
                 retries = flyte.RetryStrategy(count=retries)
             md.retries.CopyFrom(get_proto_retry_strategy(retries))

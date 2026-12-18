@@ -370,6 +370,13 @@ class TestTaskDetailsOverrideResources:
         assert out.pb2.spec.task_template.metadata.retries.retries == 3
         assert td.override(retries=flyte.RetryStrategy(count=3)).pb2 == out.pb2
 
+    def test_retries_zero_clears_deployed_budget(self):
+        td = self._container_task_details()
+        td.pb2.spec.task_template.metadata.retries.retries = 3
+        assert td.override(short_name="x").pb2.spec.task_template.metadata.retries.retries == 3
+        assert td.override(retries=0).pb2.spec.task_template.metadata.retries.retries == 0
+        assert td.override(retries=flyte.RetryStrategy(count=0)).pb2.spec.task_template.metadata.retries.retries == 0
+
     def test_cpu_only_override_clears_stale_accelerator(self):
         td = self._container_task_details()
         gpu = td.override(resources=flyte.Resources(cpu="4", memory="16Gi", gpu="L40s:1"))
