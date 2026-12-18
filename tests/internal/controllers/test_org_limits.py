@@ -112,6 +112,16 @@ def test_resource_exhausted_with_detail_says_to_wait(org_limit_detail):
     )
 
 
+def test_resource_exhausted_rps_limit_says_to_retry_not_wait_for_runs(org_limit_detail):
+    detail = org_limit_detail(limit="create_run_rps", ceiling=5, current=5, requested=1, upgrade_url=_URL)
+    err = resource_exhausted(ConnectError(Code.RESOURCE_EXHAUSTED, "at create_run_rps", details=[detail]))
+
+    assert str(err) == (
+        "Org limit create_run_rps (5) reached: 5 in use, 1 more requested. "
+        f"Requests are arriving too fast; retry shortly, or contact sales to raise it: {_URL}"
+    )
+
+
 def test_resource_exhausted_without_detail_keeps_the_server_message():
     err = resource_exhausted(ConnectError(Code.RESOURCE_EXHAUSTED, "slow down"), prefix="Failed: ")
 

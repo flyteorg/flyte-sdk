@@ -607,6 +607,41 @@ class TestRetryUnaryInterceptor:
         assert call_next.call_count == 1
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("limit", ["inventory_rps", "create_run_rps", "runtime_rps"])
+    async def test_retries_org_rps_refusal(self, org_limit_detail, limit):
+        interceptor = RetryUnaryInterceptor(max_attempts=3, initial_backoff=0.001)
+        err = ConnectError(Code.RESOURCE_EXHAUSTED, "rate limited", details=[org_limit_detail(limit=limit)])
+        call_next = AsyncMock(side_effect=[err, "ok"])
+        ctx, _ = _make_ctx_mock()
+
+        assert await interceptor.intercept_unary(call_next, "req", ctx) == "ok"
+        assert call_next.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_org_rps_refusal_surfaces_after_attempts_exhausted(self, org_limit_detail):
+        interceptor = RetryUnaryInterceptor(max_attempts=3, initial_backoff=0.001)
+        err = ConnectError(Code.RESOURCE_EXHAUSTED, "rate limited", details=[org_limit_detail(limit="create_run_rps")])
+        call_next = AsyncMock(side_effect=err)
+        ctx, _ = _make_ctx_mock()
+
+        with pytest.raises(ConnectError):
+            await interceptor.intercept_unary(call_next, "req", ctx)
+        assert call_next.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_does_not_retry_other_org_limit_resource_exhausted(self, org_limit_detail):
+        interceptor = RetryUnaryInterceptor(max_attempts=3, initial_backoff=0.001)
+        err = ConnectError(
+            Code.RESOURCE_EXHAUSTED, "too many runs", details=[org_limit_detail(limit="max_concurrent_runs")]
+        )
+        call_next = AsyncMock(side_effect=err)
+        ctx, _ = _make_ctx_mock()
+
+        with pytest.raises(ConnectError):
+            await interceptor.intercept_unary(call_next, "req", ctx)
+        assert call_next.call_count == 1
+
+    @pytest.mark.asyncio
     async def test_retries_on_internal(self):
         interceptor = RetryUnaryInterceptor(max_attempts=3, initial_backoff=0.001)
         call_next = AsyncMock(
@@ -742,6 +777,41 @@ class TestRetryServerStreamInterceptor:
             results.append(item)
         assert results == ["first", "first"]
         assert call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_retries_stream_on_org_rps_refusal(self, org_limit_detail):
+        interceptor = RetryServerStreamInterceptor(max_attempts=3, initial_backoff=0.001)
+        call_count = 0
+
+        async def call_next(req, ctx):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                raise ConnectError(Code.RESOURCE_EXHAUSTED, "rate", details=[org_limit_detail(limit="runtime_rps")])
+            yield "ok"
+
+        ctx, _ = _make_ctx_mock()
+        results = [item async for item in interceptor.intercept_server_stream(call_next, "req", ctx)]
+        assert results == ["ok"]
+        assert call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("limit", ["max_concurrent_runs", None])
+    async def test_does_not_retry_stream_on_other_resource_exhausted(self, org_limit_detail, limit):
+        interceptor = RetryServerStreamInterceptor(max_attempts=3, initial_backoff=0.001)
+        call_count = 0
+        details = [org_limit_detail(limit=limit)] if limit else []
+
+        async def call_next(req, ctx):
+            nonlocal call_count
+            call_count += 1
+            raise ConnectError(Code.RESOURCE_EXHAUSTED, "exhausted", details=details)
+            yield
+
+        ctx, _ = _make_ctx_mock()
+        with pytest.raises(ConnectError):
+            [item async for item in interceptor.intercept_server_stream(call_next, "req", ctx)]
+        assert call_count == 1
 
 
 class TestRetryTransientAuthErrors:

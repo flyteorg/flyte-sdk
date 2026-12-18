@@ -11,6 +11,22 @@ from flyte._logging import logger
 RETRYABLE_CODES = frozenset({Code.UNAVAILABLE, Code.INTERNAL})
 
 
+def _is_org_rps_refusal(e: ConnectError) -> bool:
+    """Whether e is the gateway refusing a call because the org is over a per-second request-rate limit
+    (inventory_rps, create_run_rps, runtime_rps). The token bucket refills within about a second, so retrying works.
+    RESOURCE_EXHAUSTED for any other limit (max_concurrent_runs, ...) means "wait for runs to drain" and must surface.
+
+    With the interceptors' defaults (4 attempts, waits of about 0.5s, 1s and 2s, each jittered by +/-50%) a refused
+    caller keeps trying for about 3.5s, a few refills of the bucket; the jitter spreads concurrent callers out.
+    """
+    if e.code != Code.RESOURCE_EXHAUSTED:
+        return False
+    from flyte._internal.controllers.remote._org_limits import _org_limit
+
+    limit = _org_limit(e)
+    return limit is not None and limit.limit.endswith("_rps")
+
+
 def _is_retryable(e: Exception) -> bool:
     """Whether an error raised through the interceptor chain is transient and worth retrying.
 
@@ -20,7 +36,7 @@ def _is_retryable(e: Exception) -> bool:
     from ..errors import AuthenticationTransientError
 
     if isinstance(e, ConnectError):
-        return e.code in RETRYABLE_CODES
+        return e.code in RETRYABLE_CODES or _is_org_rps_refusal(e)
     return isinstance(e, AuthenticationTransientError)
 
 

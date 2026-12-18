@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.11"
 
 [options]
@@ -7,15 +7,15 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P5D"
 
 [options.exclude-newer-package]
-certifi = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-flyte = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-flyte-controller-base = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-flyteidl2 = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-flyteplugins-union = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-pydantic-monty = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-pydantic-monty-client = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
-pydantic-monty-runtime = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 ty = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+flyteplugins-union = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+pydantic-monty-runtime = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+pydantic-monty-client = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+flyteidl2 = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+flyte-controller-base = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+certifi = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+pydantic-monty = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
+flyte = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 
 [[package]]
 name = "flyte-controller-base"
@@ -26,11 +26,11 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "flyteidl2", specifier = "==2.0.56" }]
+requires-dist = [{ name = "flyteidl2", specifier = "==2.0.59" }]
 
 [[package]]
 name = "flyteidl2"
-version = "2.0.56"
+version = "2.0.59"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "googleapis-common-protos" },
@@ -39,7 +39,7 @@ dependencies = [
     { name = "protovalidate" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ea/a6/57855255f3db0a8fca3f7b545a1d23ec3034319f4cdae8e73d0962eea890/flyteidl2-2.0.56-py3-none-any.whl", hash = "sha256:c49a781c2b394e89701029571081e1cd9597e99fd5edc4ae8c3d999f783f47b8", size = 394642, upload-time = "2026-11-18T08:43:14.336Z" },
+    { url = "https://files.pythonhosted.org/packages/23/8e/eb044efa6f1d84f96a79fdfc5cfc7f06002f0ff6ed77b255ddfd3d7bbf66/flyteidl2-2.0.59-py3-none-any.whl", hash = "sha256:4bf6830380c8f8b2abc50ed77d7515200641f578a6a84bc17dd26409e3d7923c", size = 399586, upload-time = "2026-12-08T21:08:48.962Z" },
 ]
 
 [[package]]
