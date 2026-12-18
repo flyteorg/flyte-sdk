@@ -649,3 +649,77 @@ def test_clone_with_drops_draft_model():
     assert baseline.draft_model_path == ""
     assert [p.name for p in baseline.parameters] == ["model_path"]
     assert "--speculative-algorithm" not in baseline.args
+
+
+# Tests for where and how the weights are downloaded
+
+
+def test_downloads_keep_256_reads_in_flight():
+    app = SGLangAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    assert app.env_vars["FLYTE_IO_MAX_CONCURRENCY"] == "256"
+
+
+def test_download_concurrency_can_be_overridden():
+    app = SGLangAppEnvironment(
+        name="test-app",
+        model_path="s3://bucket/model",
+        model_id="test-model",
+        env_vars={"FLYTE_IO_MAX_CONCURRENCY": "64"},
+    )
+    assert app.env_vars["FLYTE_IO_MAX_CONCURRENCY"] == "64"
+
+
+def test_model_dir_sets_the_download_and_load_directory():
+    app = SGLangAppEnvironment(
+        name="test-app",
+        model_path="s3://bucket/model",
+        model_id="test-model",
+        stream_model=False,
+        model_dir="/dev/shm/model",
+    )
+    assert app.parameters[0].mount == "/dev/shm/model"
+    assert app.env_vars["FLYTE_MODEL_LOADER_LOCAL_MODEL_PATH"] == "/dev/shm/model"
+    args = app.container_args(SerializationContext(version="v1"))
+    assert args[args.index("--model-path") + 1] == "/dev/shm/model"
+
+
+def test_model_dir_is_ignored_for_hugging_face_models():
+    app = SGLangAppEnvironment(
+        name="test-app", model_hf_path="Qwen/Qwen3-0.6B", model_id="test-model", model_dir="/dev/shm/model"
+    )
+    args = app.container_args(SerializationContext(version="v1"))
+    assert args[args.index("--model-path") + 1] == "Qwen/Qwen3-0.6B"
+
+
+def test_clone_with_model_dir():
+    app = SGLangAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    clone = app.clone_with("clone", model_dir="/dev/shm/model")
+    assert clone.model_dir == "/dev/shm/model"
+    assert clone.env_vars["FLYTE_MODEL_LOADER_LOCAL_MODEL_PATH"] == "/dev/shm/model"
+
+
+def test_string_model_path_is_downloaded_as_a_directory():
+    """fserve only downloads parameters typed as a file or directory, and a string has no type."""
+    from flyte.app._parameter import SerializableParameter
+
+    app = SGLangAppEnvironment(
+        name="test-app",
+        model_path="s3://bucket/model",
+        draft_model_path="s3://bucket/draft",
+        speculative_config={"algorithm": "EAGLE3"},
+        model_id="test-model",
+        stream_model=False,
+    )
+    for param in app.parameters:
+        serialized = SerializableParameter.from_parameter(param)
+        assert serialized.type == "directory"
+        assert serialized.download is True
+
+
+def test_streamed_model_path_stays_a_string():
+    from flyte.app._parameter import SerializableParameter
+
+    app = SGLangAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    serialized = SerializableParameter.from_parameter(app.parameters[0])
+    assert serialized.type == "string"
+    assert serialized.download is False

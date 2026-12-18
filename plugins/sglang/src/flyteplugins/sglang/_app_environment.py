@@ -15,6 +15,7 @@ from flyte.models import SerializationContext
 from flyteplugins.sglang._constants import (
     CUDA_HOME,
     CUDA_TOOLKIT_PACKAGE,
+    DOWNLOAD_MAX_CONCURRENCY,
     SGLANG_MIN_VERSION_STR,
     SGLANG_ROUTER_VERSION,
 )
@@ -96,7 +97,16 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
             storage to the GPU (Flyte loader integration). Ignored for `model_hf_path`-only apps,
             which use SGLang's normal Hugging Face download path. If False with `model_path`,
             the model is downloaded to the local filesystem first, then loaded. Also ignored when
-            a draft model is configured, or when `router` is True -- see below.
+            a draft model is configured, or when `router` is True -- see below. With tensor
+            parallelism, streaming needs a checkpoint pre-sharded per rank (the prefetch's
+            `shard_config`). For one that isn't, the whole checkpoint is downloaded once and
+            every rank loads it from `model_dir`. Downloads keep 256 reads in flight; set
+            `FLYTE_IO_MAX_CONCURRENCY` in `env_vars` to change that.
+        model_dir: Local directory the weights are downloaded to, when they are downloaded rather
+            than streamed. Defaults to a directory under /tmp, on the container's disk. Point it
+            at a memory-backed volume (an `emptyDir` with `medium: Memory`, mounted through
+            `pod_template`) for a faster load, sized for the whole checkpoint, which counts
+            toward the pod's memory. Not used with `model_hf_path`.
         draft_model_path: Remote path to the draft model (speculator) used for speculative
             decoding, or a `RunOutput`/`ArtifactValue` resolved at deploy time. The weights are
             downloaded alongside the target model and passed as `--speculative-draft-model-path`.
@@ -124,18 +134,20 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
     model_hf_path: str = ""
     model_id: str = ""
     stream_model: bool = True
-    draft_model_path: str | RunOutput | ArtifactValue = ""
-    draft_model_hf_path: str = ""
-    speculative_config: Optional[dict[str, Any]] = None
-    router: bool = False
-    image: str | Image | Literal["auto"] = DEFAULT_SGLANG_IMAGE
     # Under /tmp, and that is not cosmetic: ``fserve`` materializes each mounted Parameter
     # through ``_ensure_dest_writable``, which needs the *image's* user to be able to create the
     # parent directory. The released Flyte base image runs non-root, so a mount at the
     # filesystem root -- or under /root -- fails with "Permission denied" before the engine ever
     # starts. /tmp is writable for any user and lives on the same overlay filesystem the weights
     # are already budgeted against by ``disk=``.
-    _model_mount_path: str = field(default="/tmp/flyte/model", init=False)
+    model_dir: str = "/tmp/flyte/model"
+    draft_model_path: str | RunOutput | ArtifactValue = ""
+    draft_model_hf_path: str = ""
+    speculative_config: Optional[dict[str, Any]] = None
+    router: bool = False
+    image: str | Image | Literal["auto"] = DEFAULT_SGLANG_IMAGE
+    _model_mount_path: str = field(default="", init=False)
+    # Under /tmp for the same reason as ``model_dir``.
     _draft_model_mount_path: str = field(default="/tmp/flyte/draft-model", init=False)
 
     def __post_init__(self):
@@ -164,6 +176,8 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
 
         if self.model_hf_path:
             self._model_mount_path = self.model_hf_path
+        else:
+            self._model_mount_path = self.model_dir
 
         if self.args:
             raise ValueError("args cannot be set for SGLangAppEnvironment. Use `extra_args` to add extra arguments.")
@@ -237,8 +251,15 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
             input_kwargs["download"] = True
             input_kwargs["mount"] = self._model_mount_path
 
+        # A plain string path has no type of its own, and fserve only downloads parameters typed
+        # as a file or directory, so without this the weights were never downloaded.
+        def as_dir(value: Any) -> dict[str, Any]:
+            return {"type": "directory"} if isinstance(value, str) else {}
+
         parameters: list[Parameter] = []
         if self.model_path:
+            if input_kwargs["download"]:
+                input_kwargs.update(as_dir(self.model_path))
             parameters.append(Parameter(name="model_path", value=self.model_path, **input_kwargs))
         if self.draft_model_path:
             parameters.append(
@@ -247,12 +268,16 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
                     value=self.draft_model_path,
                     download=True,
                     mount=self._draft_model_mount_path,
+                    **as_dir(self.draft_model_path),
                 )
             )
         if parameters:
             self.parameters = parameters
 
         self.env_vars["FLYTE_MODEL_LOADER_LOCAL_MODEL_PATH"] = self._model_mount_path
+        # Downloads of the weights, by fserve or by the loader's fallback, use the storage reader,
+        # whose default of 32 reads in flight is several times slower from a remote object store.
+        self.env_vars.setdefault("FLYTE_IO_MAX_CONCURRENCY", str(DOWNLOAD_MAX_CONCURRENCY))
         self.links = [flyte.app.Link(path="/docs", title="SGLang OpenAPI Docs", is_relative=True), *self.links]
 
         if self.image is None or self.image == "auto":
@@ -345,6 +370,7 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
         speculative_config = kwargs.pop("speculative_config", None)
         model_id = kwargs.pop("model_id", None)
         stream_model = kwargs.pop("stream_model", None)
+        model_dir = kwargs.pop("model_dir", None)
         router = kwargs.pop("router", None)
 
         if kwargs:
@@ -386,6 +412,8 @@ class SGLangAppEnvironment(flyte.app.AppEnvironment):
             kwargs["model_id"] = model_id
         if stream_model is not None:
             kwargs["stream_model"] = stream_model
+        if model_dir is not None:
+            kwargs["model_dir"] = model_dir
         if router is not None:
             kwargs["router"] = router
         return replace(self, **kwargs)
