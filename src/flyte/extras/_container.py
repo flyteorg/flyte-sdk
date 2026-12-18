@@ -444,7 +444,12 @@ class ContainerTask(TaskTemplate):
         if self.local_logs:
             logger.debug(f"Container command for task {self.name!r}: {commands!r}")
 
-        container = client.containers.run(uri, command=commands, **run_kwargs)
+        # Rendering maps command + arguments 1:1, so the first len(command) entries are the command.
+        n_cmd = len(self._cmd or [])
+        if n_cmd:
+            run_kwargs["entrypoint"] = commands[:n_cmd]
+
+        container = client.containers.run(uri, command=commands[n_cmd:], **run_kwargs)
 
         # Wait for the container to finish the task
         # TODO: Add a 'timeout' parameter to control the max wait time for the container to finish the task.
@@ -486,5 +491,8 @@ class ContainerTask(TaskTemplate):
             config.file_input_layout = tasks_pb2.DataLoadingConfig.NAMED_DIR
         return config
 
+    def container_command(self, serialize_context: SerializationContext) -> List[str]:
+        return list(self._cmd)
+
     def container_args(self, serialize_context: SerializationContext) -> List[str]:
-        return self._cmd + (self._args or [])
+        return list(self._args or [])
