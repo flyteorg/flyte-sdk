@@ -264,7 +264,10 @@ class PydanticWrappingTransformer(TypeTransformer[T]):
     def get_literal_type(self, t: Type[T]) -> LiteralType:
         """Get the literal type by delegating to PydanticTransformer."""
         model_class = self._create_wrapper_model(t)
-        return self._pydantic_transformer.get_literal_type(model_class)
+        lt = self._pydantic_transformer.get_literal_type(model_class)
+        if hasattr(t, "_fields") and lt.HasField("metadata"):
+            lt.metadata["x-field-order"] = list(t._fields)  # type: ignore[attr-defined]
+        return lt
 
     async def to_literal(self, python_val: T, python_type: Type[T], expected: LiteralType) -> Literal:
         """Convert a Python value to a Flyte Literal by delegating to PydanticTransformer."""
@@ -519,8 +522,15 @@ class NamedTupleTransformer(PydanticWrappingTransformer[tuple]):
 
         # Object-based schema (NamedTupleWrapper format)
         properties = schema.get("properties", {})
-        # Ensure all properties are included while preserving declaration order
-        property_order = list(properties.keys())
+        # Preserve declaration order via x-field-order metadata if present, falling back to properties.keys()
+        x_field_order = schema.get("x-field-order")
+        if isinstance(x_field_order, list):
+            property_order = [f for f in x_field_order if f in properties]
+            for p in properties:
+                if p not in property_order:
+                    property_order.append(p)
+        else:
+            property_order = list(properties.keys())
 
         field_types: typing.List[typing.Tuple[str, Type]] = []
         for prop_name in property_order:

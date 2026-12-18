@@ -1316,3 +1316,33 @@ class TestTransformers:
         }
         reconstructed_no_defaults = transformer._create_namedtuple_from_schema(schema_no_defaults, "Simple")
         assert reconstructed_no_defaults._fields == ("a", "b")
+
+    def test_namedtuple_preserves_field_order_across_protobuf_roundtrip(self):
+        """Test that x-field-order preserves declaration order even when schema properties are reordered."""
+        from flyteidl2.core.types_pb2 import LiteralType
+
+        class NonAlphaConfig(NamedTuple):
+            z_required: int
+            a_default: str = "fallback"
+
+        transformer = NamedTupleTransformer()
+        lt = transformer.get_literal_type(NonAlphaConfig)
+
+        # Round-trip through protobuf bytes
+        lt_roundtrip = LiteralType()
+        lt_roundtrip.ParseFromString(lt.SerializeToString())
+
+        # Also simulate property-map reordering in the decoded schema
+        schema = transformer._get_schema_metadata(lt_roundtrip)
+        assert schema is not None
+        assert schema["x-field-order"] == ["z_required", "a_default"]
+        reordered_schema = dict(schema)
+        reordered_schema["properties"] = {
+            "a_default": schema["properties"]["a_default"],
+            "z_required": schema["properties"]["z_required"],
+        }
+
+        reconstructed = transformer._create_namedtuple_from_schema(reordered_schema, "NonAlphaConfig")
+        assert reconstructed._fields == ("z_required", "a_default")
+        assert reconstructed(42) == (42, "fallback")
+        assert reconstructed(42, "custom") == (42, "custom")
