@@ -555,11 +555,15 @@ async def test_download_local_file_to_other_path_still_copies(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_download_file_uri(tmp_path):
-    """File initialized with a file:// URI should download and download_sync correctly."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_localhost", [False, True])
+async def test_download_file_uri(tmp_path, use_localhost):
+    """File initialized with a file:// URI (with or without localhost authority) should download correctly."""
     local_file = tmp_path / "hello.txt"
     local_file.write_text("hello file uri")
     file_uri = local_file.as_uri()
+    if use_localhost:
+        file_uri = file_uri.replace("file:///", "file://localhost/", 1)
     f = File(path=file_uri)
 
     # Without target path: should resolve to existing local path without copying
