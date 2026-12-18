@@ -265,8 +265,9 @@ class PydanticWrappingTransformer(TypeTransformer[T]):
         """Get the literal type by delegating to PydanticTransformer."""
         model_class = self._create_wrapper_model(t)
         lt = self._pydantic_transformer.get_literal_type(model_class)
-        if hasattr(t, "_fields") and lt.HasField("metadata"):
-            lt.metadata["x-field-order"] = list(t._fields)  # type: ignore[attr-defined]
+        fields = getattr(t, "_fields", None)
+        if fields and lt.HasField("metadata"):
+            lt.metadata["x-field-order"] = list(fields)
         return lt
 
     async def to_literal(self, python_val: T, python_type: Type[T], expected: LiteralType) -> Literal:
