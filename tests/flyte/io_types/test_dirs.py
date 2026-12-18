@@ -639,6 +639,39 @@ async def test_dir_lazy_uploader_preserves_hash(tmp_dir_structure):
         _run_mode_var.set(None)
 
 
+@pytest.mark.asyncio
+async def test_dir_lazy_uploader_preserves_directory_layout(tmp_dir_structure, monkeypatch):
+    """Uploading a local Dir outside a task keeps nested paths, so same-name files in different folders survive."""
+    import flyte.remote._data as data
+
+    # A second file1.txt in another folder must not overwrite nested1/file1.txt.
+    pathlib.Path(tmp_dir_structure, "sibling", "file1.txt").write_text("file1 in sibling")
+
+    uploads = []
+
+    async def fake_upload_single_file(cfg, fp, verify=True, basedir=None, fname=None, **kwargs):
+        name = fname or fp.name
+        uploads.append(f"{basedir}/{name}")
+        return "md5", f"s3://bucket/{basedir}/{name}"
+
+    monkeypatch.setattr(data, "_upload_single_file", fake_upload_single_file)
+    monkeypatch.setattr(data, "ensure_client", lambda: None)
+    monkeypatch.setattr(data, "get_init_config", lambda: None)
+
+    flyte.init()
+    dir_obj = await Dir.from_local(tmp_dir_structure)
+    _, uri = await dir_obj.lazy_uploader()
+
+    prefix = uri.removeprefix("s3://bucket/")
+    assert sorted(uploads) == [
+        f"{prefix}/nested1/file1.txt",
+        f"{prefix}/nested1/nested2/file2.txt",
+        f"{prefix}/root.txt",
+        f"{prefix}/sibling/file1.txt",
+        f"{prefix}/sibling/sibling_file.txt",
+    ]
+
+
 @pytest.mark.sandbox
 @pytest.mark.asyncio
 async def test_list_dir_mock_s3(tmp_path, tmp_dir_structure, ctx_with_test_local_s3_stack_raw_data_path):
