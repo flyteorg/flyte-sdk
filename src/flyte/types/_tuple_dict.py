@@ -633,7 +633,7 @@ class TypedDictTransformer(PydanticWrappingTransformer[dict]):
         field_definitions: Dict[str, Any] = {}
 
         # Dynamically create a Pydantic model
-        from pydantic import create_model
+        from pydantic import Field, create_model
 
         model_name = f"{self._WRAPPER_PREFIX}{t.__name__}"
 
@@ -661,8 +661,8 @@ class TypedDictTransformer(PydanticWrappingTransformer[dict]):
             pydantic_type = self._convert_field_type_for_pydantic(inner_type, _model_cache)
 
             if is_not_required:
-                # Optional fields get a default of None
-                field_definitions[field_name] = (typing.Optional[pydantic_type], None)  # ty: ignore[invalid-type-form]
+                # Omittable fields default to None without making the value type nullable
+                field_definitions[field_name] = (pydantic_type, Field(default=None))
             else:
                 field_definitions[field_name] = (pydantic_type, ...)
 

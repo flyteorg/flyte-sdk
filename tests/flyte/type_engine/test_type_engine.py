@@ -2651,6 +2651,25 @@ async def test_typeddict_total_false():
     assert res_child_ok == {"base_id": 100}
     assert "child_opt" not in res_child_ok
 
+    # 8. total=False makes key omittable without making non-nullable value nullable
+    from pydantic import ValidationError
+
+    class Patch(TypedDict, total=False):
+        count: int
+
+    class NullablePatch(TypedDict, total=False):
+        count: int | None
+
+    lt_patch = TypeEngine.to_literal_type(Patch)
+    lit_empty_patch = await TypeEngine.to_literal({}, Patch, lt_patch)
+    assert await TypeEngine.to_python_value(lit_empty_patch, Patch) == {}
+    with pytest.raises((ValidationError, TypeTransformerFailedError)):
+        await TypeEngine.to_literal({"count": None}, Patch, lt_patch)
+
+    lt_nullable_patch = TypeEngine.to_literal_type(NullablePatch)
+    lit_null_patch = await TypeEngine.to_literal({"count": None}, NullablePatch, lt_nullable_patch)
+    assert await TypeEngine.to_python_value(lit_null_patch, NullablePatch) == {"count": None}
+
 
 # ---------------------------------------------------------------------------
 # PydanticTransformer.guess_python_type tests
