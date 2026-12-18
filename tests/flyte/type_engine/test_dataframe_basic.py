@@ -556,7 +556,8 @@ def test_flyte_run_with_pd_dataframe_to_flyte_dataframe(sample_dataframe):
 
 
 @pytest.mark.asyncio
-async def test_dataframe_handlers_file_uri(tmp_path, sample_dataframe):
+@pytest.mark.parametrize("prefix", ["ds", "ds with space"])
+async def test_dataframe_handlers_file_uri(tmp_path, sample_dataframe, prefix):
     """Test that all basic dataframe encoders and decoders work with file:// URIs."""
     pa = pytest.importorskip("pyarrow")
     from flyteidl2.core.literals_pb2 import StructuredDatasetMetadata
@@ -573,7 +574,7 @@ async def test_dataframe_handlers_file_uri(tmp_path, sample_dataframe):
     )
 
     # 1. PandasToParquet encode with file:// URI
-    p_uri = (tmp_path / "parquet_ds").as_uri()
+    p_uri = (tmp_path / f"parquet {prefix}").as_uri()
     df = DataFrame.wrap_df(val=sample_dataframe, uri=p_uri)
     encoder = PandasToParquetEncodingHandler()
     sd = await encoder.encode(df, types_pb2.StructuredDatasetType(format=PARQUET))
@@ -589,15 +590,18 @@ async def test_dataframe_handlers_file_uri(tmp_path, sample_dataframe):
     table_read = await arrow_decoder.decode(sd, StructuredDatasetMetadata())
     assert table_read.num_rows == len(sample_dataframe)
 
-    # 4. ArrowToParquet encode with file:// URI
-    a_uri = (tmp_path / "arrow_ds").as_uri()
-    df_arrow = DataFrame.wrap_df(val=pa.Table.from_pandas(sample_dataframe), uri=a_uri)
+    # 4. ArrowToParquet encode + ParquetToArrow round-trip with file:// URI
+    a_uri = (tmp_path / f"arrow {prefix}").as_uri()
+    arrow_table = pa.Table.from_pandas(sample_dataframe)
+    df_arrow = DataFrame.wrap_df(val=arrow_table, uri=a_uri)
     arrow_encoder = ArrowToParquetEncodingHandler()
     sd_arrow = await arrow_encoder.encode(df_arrow, types_pb2.StructuredDatasetType(format=PARQUET))
     assert sd_arrow.uri == a_uri
+    arrow_roundtrip = await arrow_decoder.decode(sd_arrow, StructuredDatasetMetadata())
+    assert arrow_roundtrip.equals(arrow_table)
 
     # 5. PandasToCSV encode with file:// URI
-    csv_uri = (tmp_path / "csv_ds").as_uri()
+    csv_uri = (tmp_path / f"csv {prefix}").as_uri()
     df_csv = DataFrame.wrap_df(val=sample_dataframe, uri=csv_uri)
     csv_encoder = PandasToCSVEncodingHandler()
     sd_csv = await csv_encoder.encode(df_csv, types_pb2.StructuredDatasetType(format=CSV))

@@ -95,6 +95,8 @@ class CSVToPandasDecodingHandler(DataFrameDecoder):
         csv_file = uri
         if not uri.endswith(".csv"):
             csv_file = storage.join(uri, "data.csv")
+        if not storage.is_remote(csv_file):
+            csv_file = _to_local_path(csv_file)
 
         if current_task_metadata.structured_dataset_type and current_task_metadata.structured_dataset_type.columns:
             columns = [c.name for c in current_task_metadata.structured_dataset_type.columns]
@@ -200,10 +202,13 @@ class ArrowToParquetEncodingHandler(DataFrameEncoder):
             uri = typing.cast(str, dataframe.uri)
 
         if not storage.is_remote(uri):
-            Path(_to_local_path(uri)).mkdir(parents=True, exist_ok=True)
-        path = storage.join(uri, f"{0:05}")
-        filesystem = storage.get_underlying_filesystem(path=path)
-        pq.write_table(dataframe.val, strip_protocol(path), filesystem=filesystem)
+            local_dir = Path(_to_local_path(uri))
+            local_dir.mkdir(parents=True, exist_ok=True)
+            pq.write_table(dataframe.val, str(local_dir / f"{0:05}"))
+        else:
+            path = storage.join(uri, f"{0:05}")
+            filesystem = storage.get_underlying_filesystem(path=path)
+            pq.write_table(dataframe.val, strip_protocol(path), filesystem=filesystem)
         return literals_pb2.StructuredDataset(
             uri=uri,
             metadata=literals_pb2.StructuredDatasetMetadata(structured_dataset_type=structured_dataset_type),
