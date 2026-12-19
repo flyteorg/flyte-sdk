@@ -213,9 +213,12 @@ class TaskEnvironment(Environment):
             description: Override the description.
             interruptible: Override the interruptible setting.
             kwargs: Additional `TaskEnvironment`-specific overrides
-                (e.g., `cache`, `reusable`, `plugin_config`).
+                (`cache`, `reusable`, `plugin_config`, `queue`, `pod_template`).
         """
         cache = kwargs.pop("cache", None)
+        plugin_config = kwargs.pop("plugin_config", None)
+        queue = kwargs.pop("queue", None)
+        pod_template = kwargs.pop("pod_template", None)
         reusable = None
         reusable_set = False
         if "reusable" in kwargs:
@@ -234,6 +237,12 @@ class TaskEnvironment(Environment):
             kwargs["resources"] = resources
         if cache is not None:
             kwargs["cache"] = cache
+        if plugin_config is not None:
+            kwargs["plugin_config"] = plugin_config
+        if queue is not None:
+            kwargs["queue"] = queue
+        if pod_template is not None:
+            kwargs["pod_template"] = pod_template
         if env_vars is not None:
             kwargs["env_vars"] = env_vars
         if reusable_set:
