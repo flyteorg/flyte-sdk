@@ -201,16 +201,13 @@ async def _deploy_task(
     import flyte.report
 
     from ._internal.runtime.convert import convert_upload_default_inputs
-    from ._internal.runtime.task_serde import lookup_image_in_cache, translate_task_to_wire
+    from ._internal.runtime.task_serde import task_image_uri, translate_task_to_wire
     from ._internal.runtime.trigger_serde import offload_trigger_inputs, to_task_trigger
 
     assert serialization_context.root_dir is not None
     task = _with_local_sys_paths(task, serialization_context.root_dir)
     assert task.parent_env_name is not None
-    if isinstance(task.image, Image):
-        image_uri: str | None = lookup_image_in_cache(serialization_context, task.parent_env_name, task.image)
-    else:
-        image_uri = task.image
+    image_uri = task_image_uri(serialization_context, task) if isinstance(task.image, Image) else task.image
 
     try:
         if dryrun:
