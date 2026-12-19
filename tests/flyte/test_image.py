@@ -410,6 +410,23 @@ def test_with_uv_project_optional_uvlock():
         assert img2._layers[-1].uvlock == uv_lock_file
 
 
+@pytest.mark.parametrize(
+    "extra_index_urls",
+    ["https://pkgs.example.com/simple", ["https://pkgs.example.com/simple"], ("https://pkgs.example.com/simple",)],
+)
+def test_with_uv_project_extra_index_urls_forms(tmp_path, extra_index_urls):
+    pyproject_file = tmp_path / "pyproject.toml"
+    pyproject_file.write_text("[project]\nname = 'test-project'\nversion='0.1.0'")
+
+    img = Image.from_debian_base(registry="localhost", name="test-image").with_uv_project(
+        pyproject_file=pyproject_file, extra_index_urls=extra_index_urls
+    )
+
+    layer = img._layers[-1]
+    assert layer.extra_index_urls == ("https://pkgs.example.com/simple",)
+    assert layer.get_pip_install_args() == ["--extra-index-url https://pkgs.example.com/simple"]
+
+
 def test_uv_project_optional_uvlock():
     """Test that UVProject works correctly with optional uvlock."""
     import tempfile
