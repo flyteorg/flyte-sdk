@@ -29,6 +29,16 @@ def _primitive_to_string(primitive: literals_pb2.Primitive) -> Any:
             raise ValueError(f"Unknown primitive type {primitive}")
 
 
+def _msgpack_json_default(obj: Any) -> Any:
+    """
+    Renders msgpack values that JSON has no type for, such as `bytes` fields, so displaying a
+    value never fails where decoding it succeeds.
+    """
+    if isinstance(obj, (bytes, bytearray)):
+        return base64.b64encode(obj).decode("ascii")
+    return str(obj)
+
+
 def _scalar_to_string(scalar: literals_pb2.Scalar) -> Any:
     """
     This method is used to convert a scalar to a string representation.
@@ -48,7 +58,9 @@ def _scalar_to_string(scalar: literals_pb2.Scalar) -> Any:
             return scalar.blob.uri
         case "binary":
             if scalar.binary.tag == "msgpack":
-                return json.dumps(msgpack.unpackb(scalar.binary.value))
+                # Decode like the type engine does: `dict[int, ...]` values are packed with int keys.
+                value = msgpack.unpackb(scalar.binary.value, strict_map_key=False)
+                return json.dumps(value, default=_msgpack_json_default)
             return base64.b64encode(scalar.binary.value)
         case "generic":
             return MessageToDict(scalar.generic)
