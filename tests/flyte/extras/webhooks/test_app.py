@@ -25,6 +25,11 @@ def test_healthz(client):
     assert client.get("/healthz").json() == {"status": "healthy"}
 
 
+def test_a_clone_keeps_one_set_of_default_links(app):
+    clone = app.clone_with(name="core-test-2").clone_with(name="core-test-3")
+    assert [link.title for link in clone.links] == ["Setup Dashboard", "FastAPI OpenAPI Docs"]
+
+
 def test_a_verified_delivery_is_normalized(client, secrets):
     body = body_of(thing_payload())
     data = client.post("/webhook/stub", content=body, headers=stub_headers(body)).json()
