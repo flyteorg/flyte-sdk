@@ -35,6 +35,23 @@ class TestStorage:
         assert "retry_config" in result
         assert "anonymous" not in result
 
+    @pytest.mark.parametrize("config_cls,protocol", [(S3, "s3"), (GCS, "gs")])
+    def test_auto_parses_retries_and_backoff_env(self, monkeypatch, config_cls, protocol):
+        from flyte.storage._storage import _obstore_filesystem_class
+
+        monkeypatch.setenv("FLYTE_STORAGE_RETRIES", "5")
+        monkeypatch.setenv("FLYTE_STORAGE_BACKOFF_SECONDS", "2.5")
+
+        config = config_cls.auto()
+        assert config.retries == 5
+        assert config.backoff == datetime.timedelta(seconds=2.5)
+
+        kwargs = config.get_fsspec_kwargs(anonymous=True)
+        assert kwargs["retry_config"]["max_retries"] == 5
+        assert kwargs["retry_config"]["backoff"]["init_backoff"] == datetime.timedelta(seconds=2.5)
+        # Building the obstore store used to raise TypeError on the raw env strings.
+        _obstore_filesystem_class(protocol)(**kwargs)._construct_store("bucket")
+
 
 class TestS3Config:
     def test_get_fsspec_kwargs_default(self):
