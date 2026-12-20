@@ -55,6 +55,9 @@ class YamlConfigEntry(object):
 
         The first name that is set wins. A lower-precedence name set to a different value is
         reported rather than silently discarded.
+
+        Without a `transform`, a `bool` entry is parsed with `str2bool`: an environment variable
+        is always a string, and `"false"` or `"0"` must not read as true.
         """
         set_names = [(name, os.environ[name]) for name in self.env_names() if name in os.environ]
         if not set_names:
@@ -66,6 +69,10 @@ class YamlConfigEntry(object):
                     f"{env} and {other_env} configure the same setting but are set to different "
                     f"values; using {env}. Unset {other_env} to remove the ambiguity."
                 )
+        if transform is None and self.config_value_type is bool:
+            from flyte._utils.helpers import str2bool
+
+            return str2bool(v)
         return transform(v) if transform else v
 
     def read_from_file(
