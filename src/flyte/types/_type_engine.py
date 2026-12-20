@@ -652,8 +652,10 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         # working since UnionTransformer delegates here and catches TypeTransformerFailedError.
         if isinstance(python_val, dict):
             try:
+                # Enum fields are stored and published in the schema by member name, so accept names here too.
+                data = _walk_enum_fields(python_val, python_type, to_names=False)
                 python_val = python_type.model_validate(
-                    _strip_computed_fields(python_type, python_val), strict=False, context={"deserialize": True}
+                    _strip_computed_fields(python_type, data), strict=False, context={"deserialize": True}
                 )
             except Exception as e:
                 raise TypeTransformerFailedError(f"Failed to coerce dict into {python_type}: {e}") from e

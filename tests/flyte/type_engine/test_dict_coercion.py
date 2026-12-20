@@ -6,8 +6,9 @@ model's defaults; only missing *required* fields error. See PydanticTransformer.
 DataclassTransformer.to_literal in flyte/types/_type_engine.py.
 """
 
+import enum
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import pytest
 from pydantic import BaseModel
@@ -74,6 +75,32 @@ async def test_dict_to_basemodel_missing_required_raises():
     lit = TypeEngine.to_literal_type(MyModel)
     with pytest.raises(TypeTransformerFailedError):
         await TypeEngine.to_literal({"y": 1.0}, MyModel, lit)
+
+
+class Color(enum.Enum):
+    RED = "red"
+    GREEN = "green"
+
+
+class Palette(BaseModel):
+    main: Color
+    others: List[Color] = []
+    by_key: Dict[str, Color] = {}
+
+
+@pytest.mark.asyncio
+async def test_dict_to_basemodel_accepts_enum_names():
+    # Enum fields are stored and published in the JSON schema by member name, so a dict that
+    # follows the schema (or is copied from a stored output) must be accepted.
+    lit = TypeEngine.to_literal_type(Palette)
+    assert lit.metadata["$defs"]["Color"]["enum"] == ["RED", "GREEN"]
+    expected = Palette(main=Color.GREEN, others=[Color.RED], by_key={"k": Color.GREEN})
+    from_model = await TypeEngine.to_literal(expected, Palette, lit)
+
+    by_name = await TypeEngine.to_literal({"main": "GREEN", "others": ["RED"], "by_key": {"k": "GREEN"}}, Palette, lit)
+    by_value = await TypeEngine.to_literal({"main": "green", "others": ["red"], "by_key": {"k": "green"}}, Palette, lit)
+    assert by_name == by_value == from_model
+    assert await TypeEngine.to_python_value(by_name, Palette) == expected
 
 
 # ---------------------------------------------------------------------------
