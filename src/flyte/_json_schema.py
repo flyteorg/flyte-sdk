@@ -101,7 +101,7 @@ def _simple_to_json_schema(lt: types_pb2.LiteralType) -> Dict[str, Any]:
 def _struct_to_json_schema(lt: types_pb2.LiteralType) -> Dict[str, Any]:
     """Convert a STRUCT LiteralType to JSON schema."""
     if lt.HasField("metadata"):
-        schema = MessageToDict(lt.metadata)
+        schema = _normalize_numbers(MessageToDict(lt.metadata))
         if schema:
             # Annotated[dict, Field(description=...)] leaves only the field metadata here
             schema.setdefault("type", "object")
