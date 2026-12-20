@@ -3,6 +3,8 @@ import rich_click as click
 import flyte.remote as remote
 
 from . import _common as common
+from ._create import SECRET_TYPES
+from ._option import MutuallyExclusiveOption
 
 
 @click.group(name="update")
@@ -149,3 +151,89 @@ def app(
         console.print(f"App [{color}]{name}[/{color}] {state}d successfully")
     else:
         console.print(f"App [{color}]{name}[/{color}] {state} initiated")
+
+
+@update.command("secret", cls=common.CommandBase)
+@click.argument("name", type=str)
+@click.option(
+    "--value",
+    help="New secret value. Prompted for if neither this nor `--from-file` is given.",
+    cls=MutuallyExclusiveOption,
+    mutually_exclusive=["from_file"],
+)
+@click.option(
+    "--from-file",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Path to the file with the new binary secret.",
+    cls=MutuallyExclusiveOption,
+    mutually_exclusive=["value"],
+)
+@click.option(
+    "--type",
+    type=click.Choice(SECRET_TYPES),
+    default=None,
+    help="Type of the existing secret. Defaults to the type the backend reports.",
+)
+@click.pass_obj
+def secret(
+    cfg: common.CLIConfig,
+    name: str,
+    value: str | None,
+    from_file: str | None,
+    type: "remote.SecretTypes | None",
+    project: str | None,
+    domain: str | None,
+):
+    """
+    Replace the value of an existing secret. Fails with "Secret not found" if it doesn't exist.
+
+    \b
+    Example usage:
+
+    ```bash
+    flyte update secret my_secret
+    flyte update secret my_secret --value my_new_value
+    flyte update secret my_secret --from-file /path/to/secret_file
+    flyte update secret my_secret --project my_project --domain development
+    flyte update secret my_secret --type image_pull --from-file config.json
+    ```
+    """
+    import json
+
+    from connectrpc.code import Code
+    from connectrpc.errors import ConnectError
+
+    cfg.init(project or "", domain or "")
+    console = common.get_console()
+
+    try:
+        existing_type = remote.Secret.get(name).type
+    except ConnectError as e:
+        if e.code != Code.NOT_FOUND:
+            raise
+        raise click.UsageError(
+            f"Secret not found: '{name}'. Check --project/--domain, or create it with `flyte create secret`."
+        ) from e
+
+    secret_type = type or existing_type
+    if secret_type == "image_pull" and (project or domain):
+        raise click.UsageError("Project and domain must not be set when updating an image pull secret.")
+
+    new_value: bytes
+    if from_file is not None:
+        with open(from_file, "rb") as f:
+            new_value = f.read()
+    else:
+        if value is None:
+            value = click.prompt("Enter secret value", hide_input=True)
+        new_value = value.encode("utf-8")
+
+    if secret_type == "image_pull":
+        try:
+            json.loads(new_value)
+        except ValueError as e:
+            raise click.UsageError("The value of an image pull secret must be a Docker config JSON.") from e
+
+    with console.status(f"Updating secret {name}..."):
+        remote.Secret.update(name=name, value=new_value, type=secret_type)
+    console.print(f"Successfully updated secret {name}.")
