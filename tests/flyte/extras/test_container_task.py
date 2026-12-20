@@ -268,6 +268,22 @@ def test_render_command_lowercases_bool_template_inputs():
     assert commands == ["true", "false"]
 
 
+@pytest.mark.asyncio
+async def test_get_output_trims_trailing_newline_from_scalar_outputs(tmp_path):
+    # `echo value > /var/outputs/x` leaves a trailing newline; CoPilot trims it remotely.
+    task = ContainerTask(
+        name="test_scalar_outputs",
+        image="alpine:latest",
+        command=["true"],
+        outputs={"ok": bool, "name": str, "count": int},
+    )
+    (tmp_path / "ok").write_text("false\n")
+    (tmp_path / "name").write_text("hello\n")
+    (tmp_path / "count").write_text("3\n")
+
+    assert await task._get_output(tmp_path) == (False, "hello", 3)
+
+
 def _discovery_version(task) -> str:
     from flyte._internal.runtime.task_serde import get_proto_task
     from flyte.models import SerializationContext
