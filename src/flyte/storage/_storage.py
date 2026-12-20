@@ -672,7 +672,8 @@ async def get_stream(path: str, chunk_size=10 * 2**20, **kwargs) -> AsyncGenerat
         if "buffer_size" not in kwargs:
             kwargs["buffer_size"] = chunk_size
         file_handle = typing.cast("AsyncReadableFile", await _open_obstore_bypass(path, "rb", **kwargs))
-        while chunk := await file_handle.read():
+        # read() without a size returns everything up to EOF, so pass chunk_size to keep streaming.
+        while chunk := await file_handle.read(chunk_size):
             yield bytes(chunk)
         return
 
@@ -682,13 +683,13 @@ async def get_stream(path: str, chunk_size=10 * 2**20, **kwargs) -> AsyncGenerat
 
     if isinstance(fs, AsyncFileSystem):
         file_handle = await fs.open_async(path, "rb", **kwargs)
-        while chunk := await file_handle.read():
+        while chunk := await file_handle.read(chunk_size):
             yield chunk
         await file_handle.close()
         return
 
     file_handle = fs.open(path, "rb", **kwargs)
-    while chunk := file_handle.read():
+    while chunk := file_handle.read(chunk_size):
         yield chunk
     file_handle.close()
 
