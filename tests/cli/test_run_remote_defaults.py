@@ -430,3 +430,10 @@ def test_json_param_type_default_dict_strips_schema_without_field_defaults():
     result = param_type.convert(json.dumps({"message": "only message"}), None, None)
     assert result.message == "only message"
     assert result.font == "standard"
+
+
+@pytest.mark.parametrize("py_type", [dict[str, int], dict])
+def test_json_param_type_dict_input_replaces_default(py_type):
+    """A dict input value replaces the task default instead of being merged into it."""
+    param_type = JsonParamType(py_type, default_value={"a": 1})
+    assert param_type.convert(json.dumps({"b": 2}), None, None) == {"b": 2}
