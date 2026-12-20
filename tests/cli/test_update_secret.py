@@ -24,7 +24,7 @@ def cli_config():
 
 @pytest.fixture
 def secret_get():
-    with patch("flyte.remote.Secret.get", return_value=Mock(type="regular")) as m:
+    with patch("flyte.remote.Secret.get", return_value=Mock()) as m:
         yield m
 
 
@@ -35,22 +35,19 @@ def secret_update():
 
 
 @pytest.mark.parametrize(
-    ("args", "project", "domain", "secret_type"),
+    ("args", "project", "domain"),
     [
-        ([], "", "", "regular"),
-        (["-p", "proj", "-d", "development"], "proj", "development", "regular"),
-        (["--type", "regular"], "", "", "regular"),
-        (["--type", "image_pull"], "", "", "image_pull"),
+        ([], "", ""),
+        (["-p", "proj", "-d", "development"], "proj", "development"),
     ],
-    ids=["org-scope", "specific-scope", "default-secret-type", "image-pull-type"],
+    ids=["org-scope", "specific-scope"],
 )
-def test_update_secret_value(runner, cli_config, secret_get, secret_update, args, project, domain, secret_type):
-    secret_get.return_value = Mock(type=secret_type)
-    result = runner.invoke(main, ["update", "secret", *args, "my_secret", "--value", '{"auths": {}}'])
+def test_update_secret_value(runner, cli_config, secret_get, secret_update, args, project, domain):
+    result = runner.invoke(main, ["update", "secret", *args, "my_secret", "--value", "new"])
     assert result.exit_code == 0, result.stderr
     cli_config.init.assert_called_once_with(project, domain)
     secret_get.assert_called_once_with("my_secret")
-    secret_update.assert_called_once_with(name="my_secret", value=b'{"auths": {}}', type=secret_type)
+    secret_update.assert_called_once_with(name="my_secret", value=b"new")
     assert "Successfully updated secret my_secret" in result.output
 
 
@@ -59,13 +56,13 @@ def test_update_secret_from_file(runner, cli_config, secret_get, secret_update, 
     path.write_bytes(b"blank-secret")
     result = runner.invoke(main, ["update", "secret", "my_secret", "--from-file", str(path)])
     assert result.exit_code == 0, result.stderr
-    secret_update.assert_called_once_with(name="my_secret", value=b"blank-secret", type="regular")
+    secret_update.assert_called_once_with(name="my_secret", value=b"blank-secret")
 
 
 def test_update_secret_prompts_without_echo(runner, cli_config, secret_get, secret_update):
     result = runner.invoke(main, ["update", "secret", "my_secret"], input="typed-value\n")
     assert result.exit_code == 0, result.stderr
-    secret_update.assert_called_once_with(name="my_secret", value=b"typed-value", type="regular")
+    secret_update.assert_called_once_with(name="my_secret", value=b"typed-value")
     assert "typed-value" not in result.output
 
 
@@ -94,20 +91,4 @@ def test_update_secret_lookup_error_changes_nothing(
     assert result.exit_code == exit_code
     assert message in result.stderr
     assert "Enter secret value" not in result.output
-    secret_update.assert_not_called()
-
-
-@pytest.mark.parametrize(
-    ("args", "message"),
-    [
-        (["--value", "not-json"], "Docker config JSON"),
-        (["-d", "development", "--value", "{}"], "Project and domain must not be set"),
-    ],
-    ids=["invalid-json", "scoped"],
-)
-def test_update_image_pull_secret_is_refused(runner, cli_config, secret_get, secret_update, args, message):
-    secret_get.return_value = Mock(type="image_pull")
-    result = runner.invoke(main, ["update", "secret", "my_secret", *args])
-    assert result.exit_code == 2
-    assert message in result.stderr
     secret_update.assert_not_called()

@@ -3,7 +3,6 @@ import rich_click as click
 import flyte.remote as remote
 
 from . import _common as common
-from ._create import SECRET_TYPES
 from ._option import MutuallyExclusiveOption
 
 
@@ -168,24 +167,17 @@ def app(
     cls=MutuallyExclusiveOption,
     mutually_exclusive=["value"],
 )
-@click.option(
-    "--type",
-    type=click.Choice(SECRET_TYPES),
-    default=None,
-    help="Type of the existing secret. Defaults to the type the backend reports.",
-)
 @click.pass_obj
 def secret(
     cfg: common.CLIConfig,
     name: str,
     value: str | None,
     from_file: str | None,
-    type: "remote.SecretTypes | None",
     project: str | None,
     domain: str | None,
 ):
     """
-    Replace the value of an existing secret. Fails with "Secret not found" if it doesn't exist.
+    Replace the value of an existing regular secret. Fails with "Secret not found" if it doesn't exist.
 
     \b
     Example usage:
@@ -195,11 +187,8 @@ def secret(
     flyte update secret my_secret --value my_new_value
     flyte update secret my_secret --from-file /path/to/secret_file
     flyte update secret my_secret --project my_project --domain development
-    flyte update secret my_secret --type image_pull --from-file config.json
     ```
     """
-    import json
-
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
 
@@ -207,17 +196,13 @@ def secret(
     console = common.get_console()
 
     try:
-        existing_type = remote.Secret.get(name).type
+        remote.Secret.get(name)
     except ConnectError as e:
         if e.code != Code.NOT_FOUND:
             raise
         raise click.UsageError(
             f"Secret not found: '{name}'. Check --project/--domain, or create it with `flyte create secret`."
         ) from e
-
-    secret_type = type or existing_type
-    if secret_type == "image_pull" and (project or domain):
-        raise click.UsageError("Project and domain must not be set when updating an image pull secret.")
 
     new_value: bytes
     if from_file is not None:
@@ -228,12 +213,6 @@ def secret(
             value = click.prompt("Enter secret value", hide_input=True)
         new_value = value.encode("utf-8")
 
-    if secret_type == "image_pull":
-        try:
-            json.loads(new_value)
-        except ValueError as e:
-            raise click.UsageError("The value of an image pull secret must be a Docker config JSON.") from e
-
     with console.status(f"Updating secret {name}..."):
-        remote.Secret.update(name=name, value=new_value, type=secret_type)
+        remote.Secret.update(name=name, value=new_value)
     console.print(f"Successfully updated secret {name}.")
