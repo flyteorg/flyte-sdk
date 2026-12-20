@@ -720,6 +720,28 @@ def test_flyteignore_negation_preserved():
         assert not ignore.is_ignored(root / "sub" / "important.log")
 
 
+def test_flyteignore_nested_file_overrides_parent():
+    """Gitignore: a deeper .flyteignore overrides a parent one, so its negation re-includes a file."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        root = Path(tmpdir).resolve()
+
+        (root / "top.csv").write_text("x")
+        (root / "data" / "nested").mkdir(parents=True)
+        (root / "data" / "keep.csv").write_text("x")
+        (root / "data" / "drop.csv").write_text("x")
+        (root / "data" / "nested" / "keep.csv").write_text("x")
+
+        (root / ".flyteignore").write_text("*.csv\n")
+        (root / "data" / ".flyteignore").write_text("!keep.csv\n")
+        (root / "data" / "nested" / ".flyteignore").write_text("keep.csv\n")
+
+        ignore = FlyteIgnore(root)
+        assert ignore.is_ignored(root / "top.csv")
+        assert ignore.is_ignored(root / "data" / "drop.csv")
+        assert not ignore.is_ignored(root / "data" / "keep.csv"), "data/.flyteignore re-includes keep.csv"
+        assert ignore.is_ignored(root / "data" / "nested" / "keep.csv"), "the deepest .flyteignore wins"
+
+
 def test_flyteignore_in_default_ignores_excludes_tracked_file():
     """Integration: list_files_to_bundle must omit tracked files listed in .flyteignore."""
     with tempfile.TemporaryDirectory() as tmpdir:
