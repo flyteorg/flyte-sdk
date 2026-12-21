@@ -184,7 +184,7 @@ class Run(ToJSONMixin):
                 if i > limit:
                     return
                 yield cls(r)
-            if not token:
+            if i >= limit or not token:
                 break
 
     @syncify
