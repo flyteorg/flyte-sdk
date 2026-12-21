@@ -160,7 +160,8 @@ class TestTokenCommand:
         kwargs = fake_rust.call_args.kwargs
         assert kwargs["auth_command"] == TOKEN_COMMAND
         assert kwargs["endpoint"] == "https://acme.union.ai:443"
-        assert "workload_token" not in kwargs
+        assert not kwargs["workload_token"]
+        assert kwargs["ca_cert_pem"] is None
 
     @pytest.mark.asyncio
     async def test_rust_controller_on_a_plaintext_platform(self, token_command, fake_rust):
@@ -186,16 +187,57 @@ class TestTokenCommand:
         )
 
     @pytest.mark.asyncio
-    async def test_rust_controller_falls_back_when_the_certificate_cannot_be_verified(self, token_command, fake_rust):
-        """The Rust controller verifies the control plane's certificate against the system roots only."""
+    async def test_rust_controller_told_not_to_verify_trusts_the_chain_the_control_plane_presents(
+        self, token_command, fake_rust
+    ):
+        """As the Python client does. The Rust controller once trusted the system roots only, and
+        failed against a self-hosted control plane (`InvalidCertificate(UnknownIssuer)`)."""
         from flyte._internal.controllers import create_controller
 
         token_command.setenv("_U_INSECURE_SKIP_VERIFY", "true")
         kwargs = await _task_pod_controller_kwargs()
-        with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
+        with patch(
+            "flyte.remote._client.auth._session._bootstrap_ssl_from_server", return_value=b"presented chain"
+        ) as fetch_chain:
+            create_controller("rust", **kwargs)
+
+        fetch_chain.assert_called_once_with("https://acme.union.ai:443")
+        assert fake_rust.call_args.kwargs["ca_cert_pem"] == b"presented chain"
+        assert fake_rust.call_args.kwargs["auth_command"] == TOKEN_COMMAND
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_on_a_plaintext_platform_is_given_no_certificates(self, token_command, fake_rust):
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("_U_INSECURE", "true")
+        token_command.setenv("_U_INSECURE_SKIP_VERIFY", "true")
+        create_controller("rust", **await _task_pod_controller_kwargs())
+
+        assert fake_rust.call_args.kwargs["ca_cert_pem"] is None
+
+    def test_rust_controller_trusts_a_ca_file(self, tmp_path):
+        from flyte._internal.controllers import _rust_controller_trusted_certs
+
+        ca = tmp_path / "ca.pem"
+        ca.write_bytes(b"private ca")
+        assert _rust_controller_trusted_certs({"ca_cert_file_path": str(ca)}, "https://acme.union.ai") == b"private ca"
+        assert _rust_controller_trusted_certs({}, "https://acme.union.ai") is None
+
+    @pytest.mark.asyncio
+    async def test_rust_controller_too_old_for_custom_certificates_falls_back(self, token_command, fake_rust):
+        """A flyte_controller_base that predates custom certificates rejects the argument. The pod
+        then runs the default controller, which is told not to verify."""
+        from flyte._internal.controllers import create_controller
+
+        token_command.setenv("_U_INSECURE_SKIP_VERIFY", "true")
+        fake_rust.side_effect = TypeError("BaseController.__new__() got an unexpected keyword argument 'ca_cert_pem'")
+        kwargs = await _task_pod_controller_kwargs()
+        with (
+            patch("flyte.remote._client.auth._session._bootstrap_ssl_from_server", return_value=b"presented chain"),
+            patch("flyte._internal.controllers.remote.create_remote_controller") as create_default,
+        ):
             controller = create_controller("rust", **kwargs)
 
-        fake_rust.assert_not_called()
         assert controller is create_default.return_value
         assert create_default.call_args.kwargs["insecure_skip_verify"] is True
 
@@ -206,7 +248,7 @@ class TestTokenCommand:
         from flyte._internal.controllers import create_controller
 
         def older_base(**kwargs):
-            if "auth_command" in kwargs:
+            if kwargs.get("auth_command"):
                 raise TypeError("BaseController.__new__() got an unexpected keyword argument 'auth_command'")
             return MagicMock()
 
@@ -279,20 +321,25 @@ class TestApiKey:
         assert fake_rust.call_args.kwargs["endpoint"] is None
 
     @pytest.mark.asyncio
-    async def test_rust_controller_falls_back_when_the_certificate_cannot_be_verified(self, pod, fake_rust):
-        """The key's endpoint is the same control plane, with the same certificate. The Rust controller
-        once failed the pod at startup there (`InvalidCertificate(UnknownIssuer)`)."""
+    async def test_rust_controller_told_not_to_verify_trusts_the_chain_at_the_keys_endpoint(self, pod, fake_rust):
+        """With an api key the Rust controller connects to the endpoint inside the key, so that is
+        where the chain it trusts is read from."""
+        import base64
+
         from flyte._internal.controllers import create_controller
 
-        pod.setenv("_UNION_EAGER_API_KEY", "composite-key")
+        key = base64.b64encode(b"in-cluster.svc:client:secret:acme").decode()
+        pod.setenv("_UNION_EAGER_API_KEY", key)
         pod.setenv("_U_INSECURE_SKIP_VERIFY", "true")
         kwargs = await _task_pod_controller_kwargs()
-        with patch("flyte._internal.controllers.remote.create_remote_controller") as create_default:
-            controller = create_controller("rust", **kwargs)
+        with patch(
+            "flyte.remote._client.auth._session._bootstrap_ssl_from_server", return_value=b"presented chain"
+        ) as fetch_chain:
+            create_controller("rust", **kwargs)
 
-        fake_rust.assert_not_called()
-        assert controller is create_default.return_value
-        assert create_default.call_args.kwargs["api_key"] == "composite-key"
+        fetch_chain.assert_called_once_with("in-cluster.svc")
+        assert fake_rust.call_args.kwargs["endpoint"] is None
+        assert fake_rust.call_args.kwargs["ca_cert_pem"] == b"presented chain"
 
 
 class TestWorkloadIdentity:

@@ -32,7 +32,7 @@ use tokio::{
     sync::mpsc,
     time::{sleep, timeout},
 };
-use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tonic::transport::{Channel, Endpoint};
 use tower::ServiceBuilder;
 use tracing::{debug, error, info, warn};
 
@@ -69,11 +69,12 @@ fn keepalive(endpoint: Endpoint, interval: Duration, timeout: Duration) -> Endpo
 }
 
 // Helper to create TLS-configured channel
-// todo: support no verify https://github.com/flyteorg/flyte-sdk/pull/299/files
+// Trusts the system roots, or the certificates given to `tls::set_trusted_ca_pem`.
 pub async fn create_tls_channel(url: &'static str) -> Result<Channel, ControllerError> {
+    crate::tls::set_control_plane(url);
     let endpoint = with_keepalive(
         Endpoint::from_static(url)
-            .tls_config(ClientTlsConfig::new().with_native_roots())
+            .tls_config(crate::tls::client_tls_config())
             .map_err(|e| ControllerError::SystemError(format!("TLS config error: {}", e)))?,
     );
 
