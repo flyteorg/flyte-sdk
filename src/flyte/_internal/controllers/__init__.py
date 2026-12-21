@@ -211,6 +211,18 @@ def create_controller(
             workload_token = kwargs.get("auth_type") == "WorkloadToken"
             # Task pods given a token command (short-lived tokens, no api key) run it for a token.
             auth_command = kwargs.get("command") if kwargs.get("auth_type") == "ExternalCommand" else None
+            if not (kwargs.get("api_key") or workload_token or auth_command) and kwargs.get("insecure") is False:
+                # A task pod told its control plane is not plaintext, with no api key, no token command
+                # and no workload identity, has nothing to authenticate with. The controller would only
+                # find out at its first launch, with an error that does not say so.
+                from flyte.errors import RuntimeUserError
+
+                raise RuntimeUserError(
+                    "NoCredentials",
+                    "The Rust controller has no credentials: this pod has no injected API key, no token "
+                    "command (FLYTE_AUTH_TYPE=ExternalCommand with FLYTE_AUTH_COMMAND) and no workload "
+                    "identity. Give the task environment one of them.",
+                )
             # Rust requires scheme prefix (http:// or https://)
             if endpoint and not endpoint.startswith(("http://", "https://")):
                 # A task pod is always told whether its control plane is plaintext (`insecure`, from
