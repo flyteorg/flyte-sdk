@@ -356,6 +356,9 @@ class Controller:
                     break
                 except asyncio.TimeoutError:
                     current = await informer.get(action.name)
+                    if current is not None and current.is_started():
+                        # The server has it, and the worker is about to mark it done.
+                        break
                     unlaunched = current is not None and not current.is_started()
                     if unlaunched and time.monotonic() < _launch_deadline:
                         # Not launched yet, so the server has no record and a task that exits now loses
@@ -599,6 +602,14 @@ class Controller:
 
         if not action.is_started():
             await self._bg_launch(action)
+            # A trace has already run, so it's done once the server accepts it. Don't wait for the watch to echo
+            # it back: when another actions replica took the launch, the echo never comes.
+            if action.type == "trace" and action.is_started():
+                informer = await self._informers.get(
+                    run_name=action.run_name, parent_action_name=action.parent_action_name
+                )
+                if informer:
+                    await informer.fire_completion_event(action.name)
         elif action.is_terminal():
             informer = await self._informers.get(run_name=action.run_name, parent_action_name=action.parent_action_name)
             if informer:
