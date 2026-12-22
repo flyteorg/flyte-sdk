@@ -364,6 +364,7 @@ def lookup_image_in_cache(serialize_context: SerializationContext, env_name: str
 
 def _get_urun_container(serialize_context: SerializationContext, task_template: TaskTemplate) -> tasks_pb2.Container:
     img = task_template.image
+    explicit_uri: str | None = None
     if isinstance(img, str):
         # `TaskTemplate.__post_init__` turns a string image into an `Image`, but `image` is a plain dataclass field
         # declared to accept a URI, so one assigned after construction (`my_task.image = "repo/img@sha256:..."`)
@@ -373,6 +374,9 @@ def _get_urun_container(serialize_context: SerializationContext, task_template: 
         if img == "auto":
             img = Image.from_debian_base(python_version=_detect_python_version())
         else:
+            # The image cache is keyed by environment, so looking this up there would silently swap the URI
+            # the user picked for this task for its environment's image.
+            explicit_uri = img
             img = Image.from_base(img)
 
     env_vars = {
@@ -386,7 +390,7 @@ def _get_urun_container(serialize_context: SerializationContext, task_template: 
     if env_name is None:
         raise flyte.errors.RuntimeSystemError("BadConfig", f"Task {task_template.name} has no parent environment name")
 
-    img_uri = lookup_image_in_cache(serialize_context, env_name, img) if img else None
+    img_uri = explicit_uri or (lookup_image_in_cache(serialize_context, env_name, img) if img else None)
 
     config_dict = task_template.config(serialize_context)
     config = [literals_pb2.KeyValuePair(key=k, value=v) for k, v in config_dict.items()] if config_dict else None
