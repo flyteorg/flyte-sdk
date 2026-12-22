@@ -530,12 +530,17 @@ class JsonParamType(click.ParamType):
 
         # Only call issubclass if the type is a class (not a generic type)
         if isinstance(self._python_type, type) and issubclass(self._python_type, BaseModel):
-            from flyte.types._type_engine import _strip_computed_fields
+            from pydantic_core import to_jsonable_python
 
-            # JSON copied from a previous output still has the computed fields in it.
+            from flyte.types._type_engine import _strip_computed_fields, _walk_enum_fields
+
+            # JSON copied from a previous output still has the computed fields in it, and its enum fields hold
+            # member names.
+            if isinstance(parsed_value, dict):
+                parsed_value = _walk_enum_fields(parsed_value, self._python_type, to_names=False)
             parsed_value = _strip_computed_fields(self._python_type, parsed_value)
             return typing.cast(BaseModel, self._python_type).model_validate_json(
-                json.dumps(parsed_value), strict=False, context={"deserialize": True}
+                json.dumps(parsed_value, default=to_jsonable_python), strict=False, context={"deserialize": True}
             )
         elif dataclasses.is_dataclass(self._python_type):
             if isinstance(parsed_value, dict):
