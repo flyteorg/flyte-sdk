@@ -17,7 +17,7 @@ from flyteidl2.dataproxy import dataproxy_service_pb2
 from google.protobuf import duration_pb2
 
 from flyte._initialize import CommonInit, ensure_client, get_client, get_init_config, require_project_and_domain
-from flyte.errors import InitializationError, RuntimeSystemError
+from flyte.errors import InitializationError, RuntimeSystemError, RuntimeUserError
 from flyte.remote import _progress
 from flyte.syncify import syncify
 
@@ -453,7 +453,22 @@ async def _upload_single_file(
                     f"Details: {connect_err.message}",
                 ) from e
             elif connect_err.code == Code.UNAVAILABLE:
-                raise InitializationError("EndpointUnavailable", "user", "Service is unavailable.") from e
+                if str(e).startswith("SelectCluster failed"):
+                    from flyte._upload_queue import current_upload_queue
+
+                    queue = current_upload_queue()
+                    raise RuntimeUserError(
+                        "ClusterUnavailable",
+                        f"No cluster is available in {f'queue {queue!r}' if queue else 'the default queue'} "
+                        f"({target}). Details: {connect_err.message}\n"
+                        "Name a queue with `flyte run --queue <queue>` or `flyte.with_runcontext(queue=...)`, "
+                        "or set a default with `flyte edit settings` (run.default_queue).",
+                    ) from e
+                raise InitializationError(
+                    "EndpointUnavailable",
+                    "user",
+                    f"Upload failed for {fp} ({target}): service is unavailable. Details: {connect_err.message}",
+                ) from e
             else:
                 raise RuntimeSystemError(
                     connect_err.code.value, f"Upload failed for {fp} ({target}): {connect_err.message}"
