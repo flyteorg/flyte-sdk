@@ -282,6 +282,12 @@ class TaskTemplate(Generic[P, R, F]):
         """
         return None
 
+    def container_command(self, serialize_context: SerializationContext) -> List[str]:
+        """
+        Returns the container command for the task, replacing the image's `ENTRYPOINT`. Empty keeps it.
+        """
+        return []
+
     def container_args(self, serialize_context: SerializationContext) -> List[str]:
         """
         Returns the container args for the task. This is a set of key-value pairs that can be used to
