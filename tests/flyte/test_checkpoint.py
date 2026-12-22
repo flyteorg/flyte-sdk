@@ -153,6 +153,24 @@ def test_checkpoint_single_non_tar_object_roundtrip() -> None:
         assert p2.read_bytes() == b"next"
 
 
+@pytest.mark.parametrize(
+    "data",
+    [b"\x00" * 4096, b"\x00" * 512 + b"weights", b"\x00" * 100],
+    ids=["all-zero", "zero-block-prefix", "short-zero"],
+)
+def test_checkpoint_zero_prefixed_bytes_roundtrip(data: bytes) -> None:
+    """Raw bytes starting with a zero block look like an empty tar to `tarfile`; they must stay a payload."""
+    with tempfile.TemporaryDirectory() as td:
+        base = pathlib.Path(td)
+        out_blob = base / "out_raw"
+        Checkpoint(str(out_blob), None).save_sync(data)
+
+        cp = Checkpoint(str(base / "unused_out"), str(out_blob))
+        payload_path = cp.load_sync()
+        assert payload_path == cp.path / _PAYLOAD_BASENAME
+        assert payload_path.read_bytes() == data
+
+
 # --- load / save (async) ---
 
 
