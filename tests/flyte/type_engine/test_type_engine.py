@@ -179,6 +179,31 @@ async def test_float_transformer_still_rejects_bool():
         await FloatTransformer.to_literal(True, float, LiteralType(simple=SimpleType.FLOAT))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "python_type, value",
+    [
+        (float, 42),
+        (typing.Optional[float], 42),
+        (typing.List[float], [1, 2.5]),
+        (typing.Dict[str, float], {"a": 1}),
+    ],
+)
+async def test_type_engine_to_literal_coerces_int_for_float(python_type, value):
+    """``TypeEngine.to_literal`` asserts the type before converting, so the int coercion in
+    ``FloatTransformer.to_literal`` must not be blocked by ``assert_type``."""
+    lt = TypeEngine.to_literal_type(python_type)
+    lit = await TypeEngine.to_literal(value, python_type, lt)
+    pv = await TypeEngine.to_python_value(lit, python_type)
+    assert pv == value
+
+
+@pytest.mark.asyncio
+async def test_type_engine_to_literal_still_rejects_bool_for_float():
+    with pytest.raises(TypeTransformerFailedError):
+        await TypeEngine.to_literal(True, float, TypeEngine.to_literal_type(float))
+
+
 # def test_file_formats_getting_literal_type():
 #     transformer = TypeEngine.get_transformer(File)
 #
