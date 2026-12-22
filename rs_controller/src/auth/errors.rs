@@ -13,6 +13,9 @@ pub enum AuthConfigError {
 
     #[error("Workload token auth needs the {0} env var; is workload identity enabled?")]
     MissingEnvVar(&'static str),
+
+    #[error("External command auth needs a token command; is FLYTE_AUTH_COMMAND set?")]
+    EmptyTokenCommand,
 }
 
 #[derive(Error, Debug)]

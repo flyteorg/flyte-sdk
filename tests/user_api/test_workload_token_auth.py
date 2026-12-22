@@ -373,6 +373,17 @@ class TestRustController:
         assert kwargs["endpoint"] == "http://flyte.flyte.svc:8090"
         assert kwargs["workload_token"] is True
 
+    def test_workload_token_bare_endpoint_of_a_tls_platform(self, fake_rust):
+        """A task pod is told its control plane is not plaintext (`insecure=False`). A control plane
+        named as a bare host is then reached over TLS: over plaintext its ingress answers every
+        call with a redirect."""
+        from flyte._internal.controllers import create_controller
+
+        create_controller(
+            "rust", endpoint="controlplane.controlplane.svc.cluster.local", insecure=False, auth_type="WorkloadToken"
+        )
+        assert fake_rust.call_args.kwargs["endpoint"] == "https://controlplane.controlplane.svc.cluster.local"
+
     def test_without_workload_token(self, fake_rust):
         from flyte._internal.controllers import create_controller
 
@@ -380,6 +391,32 @@ class TestRustController:
         kwargs = fake_rust.call_args.kwargs
         assert kwargs["endpoint"] == "http://localhost:8090"
         assert kwargs["workload_token"] is False
+
+    def test_no_credentials_on_a_tls_platform(self, fake_rust):
+        """A pod with no api key, token command or workload identity, on a control plane it was
+        told is not plaintext, fails at once saying why: before, every launch failed with the
+        ingress's redirect to TLS, retried as a system error."""
+        from flyte._internal.controllers import create_controller
+        from flyte.errors import RuntimeUserError
+
+        with pytest.raises(RuntimeUserError, match="no credentials") as err:
+            create_controller("rust", endpoint="controlplane.internal.example.com", insecure=False)
+        assert err.value.code == "NoCredentials"
+        fake_rust.assert_not_called()
+
+    def test_api_key_alone_is_a_credential(self, fake_rust):
+        """The injected api key carries its own endpoint; the controller reads it from the pod."""
+        from flyte._internal.controllers import create_controller
+
+        create_controller("rust", api_key="a-key", insecure=False)
+        fake_rust.assert_called_once()
+
+    def test_a_caller_that_says_nothing_about_tls_is_unchanged(self, fake_rust):
+        """Only a pod told its platform uses TLS is refused; the older callers keep their behavior."""
+        from flyte._internal.controllers import create_controller
+
+        create_controller("rust", endpoint="flyte.flyte.svc:8090")
+        assert fake_rust.call_args.kwargs["endpoint"] == "http://flyte.flyte.svc:8090"
 
 
 def test_rusty_controller_takes_the_platform_endpoint_without_an_api_key(monkeypatch, tmp_path):
