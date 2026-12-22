@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     from ._code_bundle import CopyFiles
     from ._deployer import DeployedEnvironment, DeploymentContext
     from ._internal.image_cache import ImageCache, RunIdentifierData
+    from .orchestrator._task import OrchestratorTaskTemplate
 
 
 @rich.repr.auto
@@ -135,6 +136,31 @@ class DeployedTaskEnvironment:
 
 
 @rich.repr.auto
+@dataclass
+class DeployedOrchestrators:
+    """Standalone orchestrator tasks (`@flyte.orchestrator.task`) deployed together. They belong
+    to no environment, so they are reported under a pseudo environment of their own."""
+
+    deployed_entities: List[DeployedTask]
+
+    def get_name(self) -> str:
+        return ORCHESTRATORS_DEPLOYMENT_NAME
+
+    def summary_repr(self) -> str:
+        entities = ", ".join(e.summary_repr() for e in self.deployed_entities)
+        return f"Deployment(env=[{ORCHESTRATORS_DEPLOYMENT_NAME}], entities=[{entities}])"
+
+    def table_repr(self) -> List[List[Tuple[str, ...]]]:
+        return [e.table_repr() for e in self.deployed_entities]
+
+    def env_repr(self) -> List[Tuple[str, ...]]:
+        return [("environment", ORCHESTRATORS_DEPLOYMENT_NAME), ("image", "")]
+
+
+ORCHESTRATORS_DEPLOYMENT_NAME = "flyte.orchestrator"
+
+
+@rich.repr.auto
 @dataclass(frozen=True)
 class Deployment:
     envs: Dict[str, DeployedEnvironment]
@@ -205,12 +231,18 @@ async def _deploy_task(
     from ._internal.runtime.trigger_serde import offload_trigger_inputs, to_task_trigger
 
     assert serialization_context.root_dir is not None
-    task = _with_local_sys_paths(task, serialization_context.root_dir)
-    assert task.parent_env_name is not None
-    if isinstance(task.image, Image):
-        image_uri: str | None = lookup_image_in_cache(serialization_context, task.parent_env_name, task.image)
+    image_uri: str | None
+    if not task.runs_in_container:
+        # A standalone orchestrator: no image, no code bundle, no environment. Its source and
+        # the ids of the tasks it calls travel in the template (see `_deploy_orchestrators`).
+        image_uri = None
     else:
-        image_uri = task.image
+        task = _with_local_sys_paths(task, serialization_context.root_dir)
+        assert task.parent_env_name is not None
+        if isinstance(task.image, Image):
+            image_uri = lookup_image_in_cache(serialization_context, task.parent_env_name, task.image)
+        else:
+            image_uri = task.image
 
     try:
         if dryrun:
@@ -817,9 +849,85 @@ def plan_deploy(*envs: Environment, version: Optional[str] = None) -> List[Deplo
     return deployment_plans
 
 
+def _split_orchestrators(
+    entities: Tuple[Any, ...],
+) -> Tuple[List[Environment], List[OrchestratorTaskTemplate]]:
+    """Split what `deploy` was given into environments and standalone orchestrators, and add the
+    environment of every local task an orchestrator calls: a deployed orchestrator pins those
+    tasks by id, so they have to be deployed with it."""
+    from flyte.orchestrator._task import OrchestratorTaskTemplate
+
+    envs: List[Environment] = []
+    orchestrators: List[OrchestratorTaskTemplate] = []
+    for e in entities:
+        if isinstance(e, OrchestratorTaskTemplate):
+            if not any(o is e for o in orchestrators):
+                orchestrators.append(e)
+        elif isinstance(e, Environment):
+            if not any(x is e for x in envs):
+                envs.append(e)
+        else:
+            raise TypeError(f"Expected an Environment or a flyte.orchestrator.task, got {type(e)}")
+    for o in orchestrators:
+        for ref in o._external_refs["task_refs"].values():
+            parent = ref.parent_env() if isinstance(ref, TaskTemplate) and ref.parent_env else None
+            if parent is None:
+                continue  # a remote reference, resolved to the version it points at
+            if not any(x is parent for x in envs):
+                envs.append(parent)
+    return envs, orchestrators
+
+
+async def _deploy_orchestrators(
+    orchestrators: List[OrchestratorTaskTemplate],
+    deployments: List[Deployment],
+    *,
+    dryrun: bool,
+    version: Optional[str],
+    queue: Optional[str],
+) -> Deployment:
+    """Deploy standalone orchestrators after the environments of the tasks they call.
+
+    Each local task the orchestrator calls is pinned to the id it was just deployed with, so the
+    deployed template carries no task specs: the sandbox worker looks them up, as it does for a
+    remote reference. The orchestrator's own version is `version` when given, else derived from
+    its source and the versions of the tasks it calls (`OrchestratorTaskTemplate.source_version`).
+    """
+    import flyte.errors
+
+    deployed_specs: Dict[str, task_definition_pb2.TaskSpec] = {}
+    for d in deployments:
+        for denv in d.envs.values():
+            for entity in getattr(denv, "deployed_entities", []):
+                deployed_specs[entity.deployed_task.task_template.id.name] = entity.deployed_task
+
+    cfg = get_init_config()
+
+    async def deployed_spec(task: TaskTemplate) -> task_definition_pb2.TaskSpec:
+        spec = deployed_specs.get(task.name)
+        if spec is None:
+            raise flyte.errors.DeploymentError(f"Task {task.name} called by an orchestrator was not deployed")
+        return spec
+
+    async def deploy_one(o: OrchestratorTaskTemplate) -> DeployedTask:
+        await o.resolve_tasks(deployed_spec, inline_local_specs=False)
+        sctx = SerializationContext(
+            project=cfg.project,
+            domain=cfg.domain,
+            org=cfg.org,
+            version=version or o.source_version,
+            root_dir=cfg.root_dir,
+        )
+        status.step(f"Deploying orchestrator {o.name}")
+        return await _deploy_task(o, sctx, dryrun=dryrun, queue=queue)
+
+    deployed = await asyncio.gather(*(deploy_one(o) for o in orchestrators))
+    return Deployment({ORCHESTRATORS_DEPLOYMENT_NAME: DeployedOrchestrators(list(deployed))})
+
+
 @syncify
 async def deploy(
-    *envs: Environment,
+    *envs: Environment | OrchestratorTaskTemplate,
     dry_run: bool = False,
     version: str | None = None,
     interactive_mode: bool | None = None,
@@ -831,7 +939,11 @@ async def deploy(
     Deploy the given environment or list of environments.
 
     Args:
-        envs: Environment or list of environments to deploy.
+        envs: Environment or list of environments to deploy. Standalone orchestrator tasks
+            (`@flyte.orchestrator.task`) can be passed too: the environments of the local tasks
+            they call are deployed with them, and each orchestrator is deployed pinned to the
+            versions just deployed, so it can later be fetched with `flyte.remote.Task.get` and
+            launched without its source.
         dry_run: dry run mode, if True, the deployment will not be applied to the control plane.
         version: version of the deployment, if None, the version will be computed from the code bundle.
             TODO: Support for interactive_mode
@@ -860,7 +972,8 @@ async def deploy(
         dry_run = dry_run or dryrun
     if interactive_mode:
         raise NotImplementedError("Interactive mode not yet implemented for deployment")
-    deployment_plans = plan_deploy(*envs, version=version)
+    env_list, orchestrators = _split_orchestrators(envs)
+    deployment_plans = plan_deploy(*env_list, version=version) if env_list else []
     cfg = get_init_config()
     # Build every plan's images up front and share one merged cache across all of them. Independent
     # environments land in separate plans, but a task in one environment can call a task in another,
@@ -868,13 +981,22 @@ async def deploy(
     # container args. A per-plan cache leaves the sibling env missing from that lookup, which
     # silently falls back to the default image (flyteorg/flyte:...) instead of the env's real image
     # -- notably dropping a `flyte deploy --image <uri>` override on every env but the first.
-    image_cache = await _build_images_for_plans(deployment_plans, cfg.images, copy_style, queue=queue)
-    deployments = []
-    for deployment_plan in deployment_plans:
-        deployments.append(
-            apply(deployment_plan, copy_style=copy_style, dryrun=dry_run, image_cache=image_cache, queue=queue)
+    deployments: List[Deployment] = []
+    if deployment_plans:
+        image_cache = await _build_images_for_plans(deployment_plans, cfg.images, copy_style, queue=queue)
+        deployments = list(
+            await asyncio.gather(
+                *(
+                    apply(deployment_plan, copy_style=copy_style, dryrun=dry_run, image_cache=image_cache, queue=queue)
+                    for deployment_plan in deployment_plans
+                )
+            )
         )
-    return await asyncio.gather(*deployments)
+    if orchestrators:
+        deployments.append(
+            await _deploy_orchestrators(orchestrators, deployments, dryrun=dry_run, version=version, queue=queue)
+        )
+    return deployments
 
 
 @syncify

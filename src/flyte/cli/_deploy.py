@@ -200,10 +200,12 @@ class DeployEnvCommand(click.RichCommand):
                 queue=self.deploy_args.queue or None,
             )
 
+        # Deploying a standalone orchestrator also deploys the environments of the tasks it calls.
         common.print_output(
-            common.format("Environments", deployment[0].env_repr(), obj.output_format), obj.output_format
+            common.format("Environments", [env for d in deployment for env in d.env_repr()], obj.output_format),
+            obj.output_format,
         )
-        _print_entity_rows(deployment[0].table_repr(), "Entities", obj.output_format)
+        _print_entity_rows([e for d in deployment for e in d.table_repr()], "Entities", obj.output_format)
 
 
 class DeployEnvRecursiveCommand(click.Command):
@@ -222,6 +224,7 @@ class DeployEnvRecursiveCommand(click.Command):
     def invoke(self, ctx: click.Context):
         from flyte._environment import list_loaded_environments
         from flyte._utils import load_python_modules
+        from flyte.orchestrator._task import list_loaded_orchestrators
 
         # Take the config `initialize_config` hands back rather than reading `ctx.obj`: the
         # context has no config of its own when this command was reached without going through
@@ -251,13 +254,18 @@ class DeployEnvRecursiveCommand(click.Command):
         else:
             status.info(f"Loaded {len(loaded_modules)} modules")
 
-        # Get newly loaded environments
+        # Get newly loaded environments, and standalone orchestrators, which belong to none
         all_envs = list_loaded_environments()
-        if not all_envs:
+        orchestrators = list_loaded_orchestrators()
+        if not all_envs and not orchestrators:
             status.info("No environments found to deploy")
             return
         common.print_output(
-            common.format("Loaded Environments", [[("name", e.name)] for e in all_envs], obj.output_format),
+            common.format(
+                "Loaded Environments",
+                [[("name", e.name)] for e in all_envs] + [[("name", o.name)] for o in orchestrators],
+                obj.output_format,
+            ),
             obj.output_format,
         )
 
@@ -269,6 +277,7 @@ class DeployEnvRecursiveCommand(click.Command):
         with common.cli_status(obj.output_format, "Deploying...", no_progress=obj.no_progress):
             deployments = flyte.deploy(
                 *all_envs,
+                *orchestrators,
                 dry_run=self.deploy_args.dry_run,
                 copy_style=self.deploy_args.copy_style,
                 version=self.deploy_args.version,
@@ -293,7 +302,12 @@ class EnvPerFileGroup(common.ObjectsPerFileGroup):
         self.deploy_args = deploy_args
 
     def _filter_objects(self, module: ModuleType) -> Dict[str, Any]:
-        return {k: v for k, v in module.__dict__.items() if isinstance(v, flyte.Environment)}
+        from flyte.orchestrator._task import OrchestratorTaskTemplate
+
+        # Standalone orchestrators belong to no environment, so they are deployed on their own.
+        return {
+            k: v for k, v in module.__dict__.items() if isinstance(v, (flyte.Environment, OrchestratorTaskTemplate))
+        }
 
     def list_commands(self, ctx):
         common.initialize_config(
@@ -316,12 +330,12 @@ class EnvPerFileGroup(common.ObjectsPerFileGroup):
         return super().get_command(ctx, obj_name)
 
     def _get_command_for_obj(self, ctx: click.Context, obj_name: str, obj: Any) -> click.Command:
-        obj = cast(flyte.Environment, obj)
+        description = obj.description if isinstance(obj, flyte.Environment) else None
         return DeployEnvCommand(
             name=obj_name,
             env_name=obj_name,
             env=obj,
-            help=f"{obj.name}" + (f": {obj.description}" if obj.description else ""),
+            help=f"{obj.name}" + (f": {description}" if description else ""),
             deploy_args=self.deploy_args,
         )
 
