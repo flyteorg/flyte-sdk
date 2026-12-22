@@ -236,6 +236,9 @@ def get_async_proxy_authenticator(endpoint: str, *, proxy_command: typing.List[s
     Returns:
         An authenticator instance for proxy authentication
     """
+    # `kwargs` are the session's auth settings. With auth type ExternalCommand they hold the token
+    # command as `command`, which belongs to the control-plane authenticator, not to this one.
+    kwargs = {k: v for k, v in kwargs.items() if k != "command"}
     return AsyncCommandAuthenticator(
         endpoint=endpoint, command=proxy_command, header_key="proxy-authorization", **kwargs
     )
