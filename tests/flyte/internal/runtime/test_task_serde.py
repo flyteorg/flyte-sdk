@@ -1123,3 +1123,72 @@ def test_get_proto_task_no_timeout_strategy_when_only_max_runtime():
     proto_task = get_proto_task(t, context)
     assert proto_task.metadata.timeout.seconds == 60
     assert not proto_task.metadata.HasField("timeouts")
+
+
+def _plain_serialization_context(image_cache=None) -> SerializationContext:
+    return SerializationContext(
+        project="test-project",
+        domain="test-domain",
+        version="test-version",
+        org="test-org",
+        input_path="/tmp/inputs",
+        output_path="/tmp/outputs",
+        image_cache=image_cache,
+        code_bundle=None,
+        root_dir=pathlib.Path.cwd(),
+    )
+
+
+def test_urun_container_resolves_an_image_uri_assigned_after_construction():
+    """FLYTE-SDK-AZ: `image` is a plain field declared to take a URI, so `task.image = "<uri>"` after the
+    decorator ran left a string that serialization rejected as "Image is not a valid image"."""
+    env = flyte.TaskEnvironment(name="az_env", image="python:3.11")
+
+    @env.task
+    async def t1(a: int) -> int:
+        return a
+
+    uri = "registry.example.com/team/query-understanding@sha256:" + "a" * 64
+    t1.image = uri
+
+    container = _get_urun_container(_plain_serialization_context(), t1)
+
+    assert container.image == uri
+
+
+def test_urun_container_resolves_auto_assigned_after_construction():
+    env = flyte.TaskEnvironment(name="az_auto_env", image="python:3.11")
+
+    @env.task
+    async def t1(a: int) -> int:
+        return a
+
+    t1.image = "auto"
+
+    container = _get_urun_container(_plain_serialization_context(), t1)
+
+    assert container.image == flyte.Image.from_debian_base().uri
+
+
+def test_urun_container_prefers_an_assigned_image_uri_over_the_environment_image_in_the_cache():
+    """A deploy always caches the environment's image; it must not silently replace the URI set on the task."""
+    from flyte._internal.imagebuild.image_builder import ImageCache
+
+    env = flyte.TaskEnvironment(name="az_cached_env", image="python:3.11")
+
+    @env.task
+    async def t1(a: int) -> int:
+        return a
+
+    @env.task
+    async def t2(a: int) -> int:
+        return a
+
+    env_uri = "registry.example.com/team/env@sha256:" + "b" * 64
+    task_uri = "registry.example.com/team/task@sha256:" + "a" * 64
+    context = _plain_serialization_context(ImageCache(image_lookup={env.name: env_uri}))
+    t1.image = task_uri
+
+    assert _get_urun_container(context, t1).image == task_uri
+    # A task left alone still gets the image built for its environment.
+    assert _get_urun_container(context, t2).image == env_uri
