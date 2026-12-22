@@ -109,10 +109,11 @@ def _struct_to_json_schema(lt: types_pb2.LiteralType) -> Dict[str, Any]:
             schema.pop("additionalProperties", None)
             if title is not None:
                 schema["dataclass"] = title
-            if "required" not in schema:
-                properties = schema.get("properties", {})
-                if properties:
-                    schema["required"] = [name for name, prop in properties.items() if "default" not in prop]
+            # Pydantic and mashumaro list every required field and leave `required` out only when there is
+            # none. A field with a `default_factory` has no `default` in the schema, so it can't be told apart
+            # from a required field here.
+            if "required" not in schema and schema.get("properties"):
+                schema["required"] = []
             return schema
 
     return {"type": "object"}
