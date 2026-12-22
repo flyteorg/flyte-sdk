@@ -293,6 +293,9 @@ class DynamicBatcher(Generic[RecordT, ResultT]):
         self._aggregator_task: asyncio.Task | None = None
         self._consumer_task: asyncio.Task | None = None
         self._shutdown_event = asyncio.Event()
+        self._submits_in_flight = 0
+        self._no_submits_in_flight = asyncio.Event()
+        self._no_submits_in_flight.set()
 
     # -- Public API --------------------------------------------------------
 
@@ -329,11 +332,16 @@ class DynamicBatcher(Generic[RecordT, ResultT]):
     async def stop(self) -> None:
         """Graceful shutdown: process all enqueued work, then stop.
 
-        Blocks until every pending future is resolved.
+        Blocks until every pending future is resolved. Records submitted after
+        `stop` is called are rejected.
         """
         if not self._running:
             return
         self._shutdown_event.set()
+        # The aggregator exits at the sentinel, so a record queued behind it would never be
+        # processed. A submit that began before stop() may still be waiting for queue space;
+        # let it land first. The aggregator keeps draining the queue meanwhile.
+        await self._no_submits_in_flight.wait()
         await self._queue.put(None)  # sentinel for aggregator
         if self._aggregator_task:
             await self._aggregator_task
@@ -370,7 +378,7 @@ class DynamicBatcher(Generic[RecordT, ResultT]):
             returned by `process_fn`.
 
         Raises:
-            RuntimeError: If the batcher is not running.
+            RuntimeError: If the batcher is not running or is stopping.
 
         Note:
             If the internal queue is full this coroutine awaits until space
@@ -385,10 +393,19 @@ class DynamicBatcher(Generic[RecordT, ResultT]):
         """
         if not self._running:
             raise RuntimeError(f"{type(self).__name__} is not running. Call start() or use 'async with'.")
+        if self._shutdown_event.is_set():
+            raise RuntimeError(f"{type(self).__name__} is stopping and no longer accepts records.")
 
         cost = self._estimate_cost(record, estimated_cost)
         envelope: _Envelope[RecordT, ResultT] = _Envelope(record=record, estimated_cost=cost)
-        await self._queue.put(envelope)
+        self._submits_in_flight += 1
+        self._no_submits_in_flight.clear()
+        try:
+            await self._queue.put(envelope)
+        finally:
+            self._submits_in_flight -= 1
+            if self._submits_in_flight == 0:
+                self._no_submits_in_flight.set()
         self._stats.total_submitted += 1
         return envelope.future
 
