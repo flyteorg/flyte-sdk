@@ -990,6 +990,13 @@ class Image:
         if registry or name:
             return base_image.clone(registry=registry, name=name, registry_secret=registry_secret, extendable=True)
 
+        if registry_secret:
+            from flyte import Secret
+
+            # Keep the secret without clone(), which would mark the prebuilt default image as needing a build.
+            secret = Secret(key=registry_secret) if isinstance(registry_secret, str) else registry_secret
+            object.__setattr__(base_image, "_image_registry_secret", secret)
+
         return base_image
 
     @classmethod
