@@ -64,6 +64,13 @@ class TestMCPAppEnvironmentBasics:
         env = MCPAppEnvironment(name="generic-mcp", mcp=mcp)
         assert isinstance(env, flyte.app.AppEnvironment)
 
+    def test_clone_with_keeps_one_set_of_default_links(self):
+        from mcp.server.fastmcp import FastMCP
+
+        env = MCPAppEnvironment(name="generic-mcp", mcp=FastMCP(name="unit-test"))
+        clone = env.clone_with(name="generic-mcp-2").clone_with(name="generic-mcp-3")
+        assert [link.title for link in clone.links] == ["MCP Endpoint", "Health"]
+
 
 class TestStdioTransport:
     """``transport="stdio"`` builds no HTTP surface and runs on stdin/stdout."""

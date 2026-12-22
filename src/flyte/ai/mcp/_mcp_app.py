@@ -91,11 +91,12 @@ class MCPAppEnvironment(flyte.app.AppEnvironment):
 
         self._starlette_app = self._create_starlette_app()
 
-        self.links = [
+        default_links = [
             Link(path=self._mcp_endpoint_path, title="MCP Endpoint", is_relative=True),
             Link(path="/health", title="Health", is_relative=True),
-            *self.links,
         ]
+        # `clone_with` reruns this on links that already hold them.
+        self.links = [*(link for link in default_links if link not in self.links), *self.links]
 
         self._server = self._starlette_app_server
 
