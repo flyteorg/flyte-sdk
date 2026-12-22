@@ -267,7 +267,11 @@ class PydanticWrappingTransformer(TypeTransformer[T]):
     def get_literal_type(self, t: Type[T]) -> LiteralType:
         """Get the literal type by delegating to PydanticTransformer."""
         model_class = self._create_wrapper_model(t)
-        return self._pydantic_transformer.get_literal_type(model_class)
+        lt = self._pydantic_transformer.get_literal_type(model_class)
+        fields = getattr(t, "_fields", None)
+        if fields and lt.HasField("metadata"):
+            lt.metadata["x-field-order"] = list(fields)
+        return lt
 
     async def to_literal(self, python_val: T, python_type: Type[T], expected: LiteralType) -> Literal:
         """Convert a Python value to a Flyte Literal by delegating to PydanticTransformer."""
@@ -416,10 +420,14 @@ class NamedTupleTransformer(PydanticWrappingTransformer[tuple]):
 
         # Get field names and types from the NamedTuple
         annotations = getattr(t, "__annotations__", {})
+        field_defaults = getattr(t, "_field_defaults", {})
         field_definitions: Dict[str, Any] = {}
 
         for field_name, field_type in annotations.items():
-            field_definitions[field_name] = (field_type, ...)
+            if field_name in field_defaults:
+                field_definitions[field_name] = (field_type, field_defaults[field_name])
+            else:
+                field_definitions[field_name] = (field_type, ...)
 
         # Dynamically create a Pydantic model
         from pydantic import create_model
@@ -434,6 +442,8 @@ class NamedTupleTransformer(PydanticWrappingTransformer[tuple]):
         # NamedTuple instances have _asdict() method
         if hasattr(python_val, "_asdict"):
             data = cast(Any, python_val)._asdict()
+        elif isinstance(python_val, dict):
+            data = python_val
         else:
             # Fallback: use field names from the type
             field_names = cast(Any, python_type)._fields
@@ -516,8 +526,17 @@ class NamedTupleTransformer(PydanticWrappingTransformer[tuple]):
 
         # Object-based schema (NamedTupleWrapper format)
         properties = schema.get("properties", {})
-        # Use 'required' field to preserve property order if available
-        property_order = schema.get("required", list(properties.keys()))
+        # Preserve declaration order via x-field-order metadata if present;
+        # for older schemas without x-field-order, preserve `required` order first, then remaining properties.
+        x_field_order = schema.get("x-field-order")
+        if isinstance(x_field_order, list):
+            property_order = [f for f in x_field_order if f in properties]
+        else:
+            required = schema.get("required")
+            property_order = [f for f in required if f in properties] if isinstance(required, list) else []
+        for p in properties:
+            if p not in property_order:
+                property_order.append(p)
 
         field_types: typing.List[typing.Tuple[str, Type]] = []
         for prop_name in property_order:
@@ -526,7 +545,11 @@ class NamedTupleTransformer(PydanticWrappingTransformer[tuple]):
             field_types.append((prop_name, field_type))
 
         # Create a NamedTuple dynamically
-        return NamedTuple(name, field_types)  # type: ignore
+        nt = NamedTuple(name, field_types)  # type: ignore
+        defaults = [properties[p]["default"] for p in property_order if "default" in properties.get(p, {})]
+        if defaults:
+            nt.__new__.__defaults__ = tuple(defaults)
+        return nt
 
     def _create_namedtuple_from_array_schema(self, schema: dict, name: str, defs: dict) -> Type[tuple]:
         """Create a NamedTuple from an array-based JSON schema (Pydantic's NamedTuple format)."""
