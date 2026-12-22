@@ -555,7 +555,6 @@ async def test_download_local_file_to_other_path_still_copies(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
 @pytest.mark.parametrize("use_localhost", [False, True])
 async def test_download_file_uri(tmp_path, use_localhost):
     """File initialized with a file:// URI (with or without localhost authority) should download correctly."""
