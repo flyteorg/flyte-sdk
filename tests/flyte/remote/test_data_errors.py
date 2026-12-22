@@ -82,6 +82,43 @@ async def test_upload_generic_exception_includes_cause_message(tmp_path):
         assert exc_info.value.__cause__ is underlying
 
 
+@pytest.mark.asyncio
+async def test_upload_dir_keeps_subdirectory_paths(tmp_path):
+    """Files in subdirectories are uploaded under their path relative to the directory, so nested
+    layout is preserved and same-named files in different subdirectories don't collide."""
+    from flyte.remote._data import upload_dir
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b" / "c").mkdir(parents=True)
+    (tmp_path / "top.txt").write_text("top")
+    (tmp_path / "a" / "data.csv").write_text("from a")
+    (tmp_path / "b" / "c" / "data.csv").write_text("from b/c")
+
+    async def create_upload_location(req):
+        resp = MagicMock()
+        resp.signed_url = "https://signed.url/upload"
+        resp.native_url = f"s3://bucket/p/d/{req.filename_root}/{req.filename}"
+        resp.headers = {}
+        return resp
+
+    cfg = _make_cfg()
+    mock_client = _make_mock_client(create_upload_location)
+
+    with (
+        patch("flyte._initialize._get_init_config", return_value=cfg),
+        patch("flyte.remote._data.ensure_client"),
+        patch("flyte.remote._data.get_init_config", return_value=cfg),
+        patch("flyte.remote._data.get_client", return_value=mock_client),
+        patch("flyte.remote._data._upload_with_retry", new=AsyncMock()),
+    ):
+        uri = await upload_dir.aio(tmp_path, prefix="pfx")
+
+    assert uri == "s3://bucket/p/d/pfx"
+    requests = [c.args[0] for c in mock_client.dataproxy_service.create_upload_location.call_args_list]
+    assert {r.filename_root for r in requests} == {"pfx"}
+    assert sorted(r.filename for r in requests) == ["a/data.csv", "b/c/data.csv", "top.txt"]
+
+
 def test_set_upload_queue_names_queue_when_field_exists():
     """With flyteidl2 that has CreateUploadLocationRequest.queue (flyteorg/flyte#8216), the current
     upload queue is sent so a proxying control plane stores the upload in that queue's pool."""
