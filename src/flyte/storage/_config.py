@@ -73,8 +73,11 @@ class Storage(object):
 
         kwargs: typing.Dict[str, typing.Any] = {}
         kwargs = set_if_exists(kwargs, "enable_debug", enable_debug)
-        kwargs = set_if_exists(kwargs, "retries", retries)
-        kwargs = set_if_exists(kwargs, "backoff", backoff)
+        # obstore's retry_config needs an int and a timedelta; the raw env strings make it raise.
+        if retries:
+            kwargs["retries"] = int(retries)
+        if backoff:
+            kwargs["backoff"] = datetime.timedelta(seconds=float(backoff))
         return kwargs
 
     @classmethod
