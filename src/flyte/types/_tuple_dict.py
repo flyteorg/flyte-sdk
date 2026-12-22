@@ -523,15 +523,17 @@ class NamedTupleTransformer(PydanticWrappingTransformer[tuple]):
 
         # Object-based schema (NamedTupleWrapper format)
         properties = schema.get("properties", {})
-        # Preserve declaration order via x-field-order metadata if present, falling back to properties.keys()
+        # Preserve declaration order via x-field-order metadata if present;
+        # for older schemas without x-field-order, preserve `required` order first, then remaining properties.
         x_field_order = schema.get("x-field-order")
         if isinstance(x_field_order, list):
             property_order = [f for f in x_field_order if f in properties]
-            for p in properties:
-                if p not in property_order:
-                    property_order.append(p)
         else:
-            property_order = list(properties.keys())
+            required = schema.get("required")
+            property_order = [f for f in required if f in properties] if isinstance(required, list) else []
+        for p in properties:
+            if p not in property_order:
+                property_order.append(p)
 
         field_types: typing.List[typing.Tuple[str, Type]] = []
         for prop_name in property_order:
