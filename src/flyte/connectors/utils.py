@@ -1,6 +1,5 @@
 import importlib
 from concurrent import futures
-from importlib.metadata import entry_points
 from typing import List, cast
 
 import click
@@ -16,6 +15,7 @@ from rich.table import Table
 
 import flyte
 from flyte._logging import logger
+from flyte._utils.entry_points import entry_points
 from flyte.connectors._grpc import grpc
 
 
@@ -23,7 +23,12 @@ def is_terminal_phase(phase: TaskExecution.Phase) -> bool:
     """
     Return true if the phase is terminal.
     """
-    return phase in [TaskExecution.SUCCEEDED, TaskExecution.ABORTED, TaskExecution.FAILED]
+    return phase in [
+        TaskExecution.SUCCEEDED,
+        TaskExecution.ABORTED,
+        TaskExecution.FAILED,
+        TaskExecution.RETRYABLE_FAILED,
+    ]
 
 
 def convert_to_flyte_phase(state: str) -> TaskExecution.Phase:

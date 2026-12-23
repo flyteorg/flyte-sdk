@@ -10,20 +10,18 @@ import re
 import sys
 import typing
 import typing as t
-from typing import Any, get_args
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, get_args
 
 import rich_click as click
-import yaml
 from click import Context, Parameter
-from flyteidl2.core.interface_pb2 import Variable
-from flyteidl2.core.literals_pb2 import Literal
-from flyteidl2.core.types_pb2 import BlobType, LiteralType, SimpleType
-from google.protobuf.json_format import MessageToDict
-from mashumaro.codecs.json import JSONEncoder
 
 from flyte._logging import logger
-from flyte.io import Dir, File
-from flyte.types._pickle import FlytePickleTransformer
+
+if TYPE_CHECKING:
+    from flyteidl2.core.interface_pb2 import Variable
+    from flyteidl2.core.literals_pb2 import Literal
+    from flyteidl2.core.types_pb2 import LiteralType
 
 # ---------------------------------------------------
 
@@ -69,6 +67,7 @@ class DirParamType(click.ParamType):
         self, value: typing.Any, param: typing.Optional[click.Parameter], ctx: typing.Optional[click.Context]
     ) -> typing.Any:
         import flyte.remote as remote
+        from flyte.io import Dir
         from flyte.storage import is_remote
 
         # Check if we're in local mode (when run_args is available and local=True)
@@ -149,6 +148,7 @@ class FileParamType(click.ParamType):
         self, value: typing.Any, param: typing.Optional[click.Parameter], ctx: typing.Optional[click.Context]
     ) -> typing.Any:
         import flyte.remote as remote
+        from flyte.io import File
         from flyte.storage import is_remote
 
         # Check if we're in local mode (when run_args is available and local=True)
@@ -284,7 +284,17 @@ class DateTimeType(click.DateTime):
             if value == self._TODAY_FMT:
                 n = datetime.datetime.now()
                 return datetime.datetime(n.year, n.month, n.day)
-        return super().convert(value, param, ctx)
+        try:
+            return super().convert(value, param, ctx)
+        except click.BadParameter:
+            # The strptime formats miss common ISO 8601 forms such as "Z"/"+05:00" offsets,
+            # fractional seconds and "HH:MM" times.
+            if isinstance(value, str):
+                try:
+                    return datetime.datetime.fromisoformat(value.strip())
+                except ValueError:
+                    pass
+            raise
 
     def convert(
         self, value: typing.Any, param: typing.Optional[click.Parameter], ctx: typing.Optional[click.Context]
@@ -307,8 +317,6 @@ class DateTimeType(click.DateTime):
                 if parts[1] == "-":
                     return dt - delta
                 return dt + delta
-            else:
-                value = datetime.datetime.fromisoformat(value)
 
         return self._datetime_from_format(value, param, ctx)
 
@@ -429,6 +437,8 @@ class JsonParamType(click.ParamType):
                     # if the value is a yaml file, we'll try to load it as yaml
                     if value.endswith((".yaml", "yml")):
                         with open(value, "r") as f:
+                            import yaml
+
                             return yaml.safe_load(f)
                     with open(value, "r") as f:
                         return json.load(f)
@@ -520,6 +530,10 @@ class JsonParamType(click.ParamType):
 
         # Only call issubclass if the type is a class (not a generic type)
         if isinstance(self._python_type, type) and issubclass(self._python_type, BaseModel):
+            from flyte.types._type_engine import _strip_computed_fields
+
+            # JSON copied from a previous output still has the computed fields in it.
+            parsed_value = _strip_computed_fields(self._python_type, parsed_value)
             return typing.cast(BaseModel, self._python_type).model_validate_json(
                 json.dumps(parsed_value), strict=False, context={"deserialize": True}
             )
@@ -592,6 +606,8 @@ class JsonParamType(click.ParamType):
         """Convert a parsed JSON value to a NamedTuple."""
         from pydantic import create_model
 
+        from flyte.types._type_engine import _strip_computed_fields
+
         # Get field names and types from the NamedTuple
         annotations = getattr(namedtuple_type, "__annotations__", {})
         field_definitions: typing.Dict[str, typing.Any] = {}
@@ -602,7 +618,9 @@ class JsonParamType(click.ParamType):
 
         # Create a Pydantic model to validate and convert the data
         model_class = create_model(f"NamedTupleWrapper_{namedtuple_type.__name__}", **field_definitions)
-        model_instance = model_class.model_validate(parsed_value, strict=False, context={"deserialize": True})
+        model_instance = model_class.model_validate(
+            _strip_computed_fields(model_class, parsed_value), strict=False, context={"deserialize": True}
+        )
 
         # Convert back to NamedTuple
         field_names = typing.cast(Any, namedtuple_type)._fields
@@ -612,6 +630,8 @@ class JsonParamType(click.ParamType):
         """Convert a parsed JSON value to a TypedDict."""
         from pydantic import create_model
         from typing_extensions import NotRequired, Required, get_args, get_origin
+
+        from flyte.types._type_engine import _strip_computed_fields
 
         if not isinstance(parsed_value, dict):
             raise click.BadParameter(f"Expected dict for TypedDict type, got {type(parsed_value)}")
@@ -639,7 +659,9 @@ class JsonParamType(click.ParamType):
 
         # Create a Pydantic model to validate and convert the data
         model_class = create_model(f"TypedDictWrapper_{typeddict_type.__name__}", **field_definitions)
-        model_instance = model_class.model_validate(parsed_value, strict=False, context={"deserialize": True})
+        model_instance = model_class.model_validate(
+            _strip_computed_fields(model_class, parsed_value), strict=False, context={"deserialize": True}
+        )
 
         # Convert back to dict (TypedDict is just a dict with type hints)
         result = {}
@@ -692,29 +714,38 @@ class JsonParamType(click.ParamType):
         return value
 
 
-SIMPLE_TYPE_CONVERTER = {
-    SimpleType.FLOAT: click.FLOAT,
-    SimpleType.INTEGER: click.INT,
-    SimpleType.STRING: click.STRING,
-    SimpleType.BOOLEAN: click.BOOL,
-    SimpleType.DURATION: DurationParamType(),
-    SimpleType.DATETIME: DateTimeType(),
-}
+@lru_cache(maxsize=1)
+def _simple_type_converter() -> typing.Dict[int, click.ParamType]:
+    from flyteidl2.core.types_pb2 import SimpleType
+
+    return {
+        SimpleType.FLOAT: click.FLOAT,
+        SimpleType.INTEGER: click.INT,
+        SimpleType.STRING: click.STRING,
+        SimpleType.BOOLEAN: click.BOOL,
+        SimpleType.DURATION: DurationParamType(),
+        SimpleType.DATETIME: DateTimeType(),
+    }
 
 
 def literal_type_to_click_type(
-    lt: LiteralType, python_type: typing.Type, default_value: typing.Any = None
+    lt: "LiteralType", python_type: typing.Type, default_value: typing.Any = None
 ) -> click.ParamType:
     """
     Converts a Flyte LiteralType given a python_type to a click.ParamType
     """
+    from flyteidl2.core.types_pb2 import BlobType, SimpleType
+
+    from flyte.types._pickle import FlytePickleTransformer
+
     if lt.HasField("simple"):
         if lt.simple == SimpleType.STRUCT:
             ct = JsonParamType(python_type, default_value=default_value)
             ct.name = f"JSON object {python_type.__name__}"
             return ct
-        if lt.simple in SIMPLE_TYPE_CONVERTER:
-            return SIMPLE_TYPE_CONVERTER[lt.simple]
+        simple_converters = _simple_type_converter()
+        if lt.simple in simple_converters:
+            return simple_converters[lt.simple]
         raise NotImplementedError(f"Type {lt.simple} is not supported in `flyte run`")
 
     if lt.HasField("structured_dataset_type"):
@@ -763,7 +794,7 @@ class FlyteLiteralConverter(object):
 
     def __init__(
         self,
-        literal_type: LiteralType,
+        literal_type: "LiteralType",
         python_type: typing.Type,
         default_value: typing.Any = None,
     ):
@@ -783,7 +814,7 @@ class FlyteLiteralConverter(object):
 
     def convert(
         self, ctx: click.Context, param: typing.Optional[click.Parameter], value: typing.Any
-    ) -> typing.Union[Literal, typing.Any]:
+    ) -> typing.Union["Literal", typing.Any]:
         """
         Convert the value to a python native type. This is used by click to convert the input.
         """
@@ -806,7 +837,7 @@ class FlyteLiteralConverter(object):
 
 def to_click_option(
     input_name: str,
-    literal_var: Variable,
+    literal_var: "Variable",
     python_type: typing.Type,
     default_val: typing.Any,
 ) -> click.Option:
@@ -815,6 +846,7 @@ def to_click_option(
     the input values to their expected types.
     """
     from flyteidl2.core.types_pb2 import SimpleType
+    from google.protobuf.json_format import MessageToDict
 
     from flyte.models import NativeInterface
 
@@ -847,6 +879,8 @@ def to_click_option(
             if hasattr(default_val, "model_dump_json"):
                 default_val = default_val.model_dump_json()
             else:
+                from mashumaro.codecs.json import JSONEncoder
+
                 encoder = JSONEncoder(python_type)
                 default_val = encoder.encode(default_val)
         if literal_var.type.metadata:

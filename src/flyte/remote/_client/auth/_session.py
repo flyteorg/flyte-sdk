@@ -12,6 +12,7 @@ import pyqwest
 
 from flyte._logging import logger
 from flyte._utils.org_discovery import hostname_from_url
+from flyte.remote._client._connect_compat import codec_kwargs
 
 from ._authenticators.base import get_async_session
 from ._authenticators.factory import (
@@ -20,22 +21,38 @@ from ._authenticators.factory import (
     get_async_proxy_authenticator,
 )
 
-# pyOpenSSL is a hard dependency but it is only *used* on the insecure_skip_verify
-# path below, and its import is unusually fragile: it binds names out of the
-# `cryptography` C bindings at class-body time, so a mismatched pyOpenSSL/cryptography
-# pair fails during import with an `AttributeError` such as
-# `module 'lib' has no attribute 'GEN_EMAIL'` rather than a clean `ImportError`.
-# Importing it unguarded meant that mismatch took down every command that builds a
-# client -- `flyte deploy` died at `_initialize_client` with a bare AttributeError
-# naming a module the user never imported (FLYTE-SDK-7T). Hold the failure instead and
-# report it from the one function that needs pyOpenSSL.
-_PYOPENSSL_IMPORT_ERROR: BaseException | None = None
-try:
-    from OpenSSL import SSL, crypto
-except (ImportError, AttributeError) as _e:  # pragma: no cover - depends on the install
-    SSL = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
-    crypto = None  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
-    _PYOPENSSL_IMPORT_ERROR = _e
+
+def _load_pyopenssl():
+    """Import pyOpenSSL and return its `SSL` and `crypto` modules.
+
+    pyOpenSSL is a hard dependency but it is only *used* on the insecure_skip_verify path, so it
+    is imported here rather than at module scope: it pulls in the `cryptography` x509 bindings,
+    which every command and every task container would otherwise pay for at startup.
+
+    Its import is also unusually fragile: it binds names out of the `cryptography` C bindings at
+    class-body time, so a mismatched pyOpenSSL/cryptography pair fails during import with an
+    `AttributeError` such as `module 'lib' has no attribute 'GEN_EMAIL'` rather than a clean
+    `ImportError`. Importing it unguarded at module scope meant that mismatch took down every
+    command that builds a client -- `flyte deploy` died at `_initialize_client` with a bare
+    AttributeError naming a module the user never imported (FLYTE-SDK-7T). A broken install is
+    the user's environment, not an SDK bug, so report it as such from the one path that needs it.
+    """
+    try:
+        from OpenSSL import SSL, crypto
+    except (ImportError, AttributeError) as e:
+        from flyte.errors import InitializationError
+
+        raise InitializationError(
+            "PyOpenSSLUnavailable",
+            "user",
+            f"Could not import pyOpenSSL, which is needed to retrieve the server's TLS "
+            f"certificate chain when insecure_skip_verify is enabled: "
+            f"{e}. This usually means the installed pyOpenSSL and "
+            f"cryptography versions are incompatible - reinstall them together with "
+            f"`pip install --upgrade pyOpenSSL cryptography`.",
+        ) from e
+    return SSL, crypto
+
 
 _USE_PYQWEST_DNS_RESOLVER_ENV = "_FLYTE_USE_PYQWEST_DNS_RESOLVER"
 _TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
@@ -57,7 +74,12 @@ class SessionConfig:
     tls_ca_cert: typing.Optional[bytes] = None
 
     def connect_kwargs(self) -> dict[str, Any]:
-        return {"address": self.endpoint, "interceptors": self.interceptors, "http_client": self.http_client}
+        return {
+            "address": self.endpoint,
+            "interceptors": self.interceptors,
+            "http_client": self.http_client,
+            **codec_kwargs(),
+        }
 
     def new_http_client(self) -> Any:
         """Build a fresh HTTP client identical to `http_client`, with its own connection pool."""
@@ -98,24 +120,13 @@ def _bootstrap_ssl_from_server(endpoint: str) -> bytes:
 
     Uses pyOpenSSL to connect with verification disabled and retrieve the
     full peer certificate chain (leaf + intermediates + root).  This works
-    on all supported Python versions (>= 3.10).
+    on all supported Python versions (>= 3.11).
 
     This is a blocking call.  Callers should run it via asyncio.to_thread().
     """
     from flyte.errors import InitializationError
 
-    if _PYOPENSSL_IMPORT_ERROR is not None:
-        # A broken pyOpenSSL install is the user's environment, not an SDK bug, and the
-        # raw AttributeError names neither package involved.
-        raise InitializationError(
-            "PyOpenSSLUnavailable",
-            "user",
-            f"Could not import pyOpenSSL, which is needed to retrieve the server's TLS "
-            f"certificate chain when insecure_skip_verify is enabled: "
-            f"{_PYOPENSSL_IMPORT_ERROR}. This usually means the installed pyOpenSSL and "
-            f"cryptography versions are incompatible - reinstall them together with "
-            f"`pip install --upgrade pyOpenSSL cryptography`.",
-        ) from _PYOPENSSL_IMPORT_ERROR
+    SSL, crypto = _load_pyopenssl()
 
     hostname = hostname_from_url(endpoint)
     parts = hostname.rsplit(":", 1)
@@ -278,16 +289,20 @@ async def create_session_config(
     ConnectRPC service clients.
 
     Args:
-        endpoint: The endpoint URL for the service
-        api_key: API key for authentication; if provided, it will be used to detect the endpoint and credentials.
+        endpoint: The endpoint URL for the service. When set, it is used even if `api_key` is
+            also given.
+        api_key: API key for authentication. When provided, it supplies the ClientSecret
+            credentials, and supplies the endpoint only when `endpoint` is not set.
         insecure: Whether to use plain HTTP (no TLS)
         insecure_skip_verify: Whether to skip SSL certificate verification
         ca_cert_file_path: Path to CA certificate file for SSL verification
         proxy_command: List of strings for proxy command configuration
         rpc_retries: Number of times to retry RPCs. None means do not install the retry interceptor.
-        auth_endpoint: Endpoint for auth/OAuth discovery. Defaults to `endpoint` when not set.
-            When creating sessions for per-cluster DataProxy clients, pass the
-            control-plane endpoint so auth tokens are obtained from the right server.
+        auth_endpoint: Endpoint for auth/OAuth discovery. When not set, it defaults to the
+            endpoint decoded from `api_key` if one is given, since that is where the key's
+            credentials are issued, and to `endpoint` otherwise. When creating sessions for
+            per-cluster DataProxy clients, pass the control-plane endpoint so auth tokens are
+            obtained from the right server.
         kwargs: Additional arguments passed to authenticator factories
 
     Returns:
@@ -298,7 +313,13 @@ async def create_session_config(
     if api_key:
         from flyte.remote._client.auth._auth_utils import decode_api_key
 
-        endpoint, client_id, client_secret, _org = decode_api_key(api_key)
+        key_endpoint, client_id, client_secret, _org = decode_api_key(api_key)
+        # An explicit endpoint wins, so a per-cluster session built from an API-key
+        # session is addressed at the cluster rather than the key's endpoint. The
+        # key's credentials are issued by the key's endpoint, so auth goes there
+        # unless the caller names another auth endpoint.
+        endpoint = endpoint or key_endpoint
+        auth_endpoint = auth_endpoint or normalize_rpc_endpoint(key_endpoint, insecure=insecure or False)
         kwargs["auth_type"] = "ClientSecret"
         kwargs["client_id"] = client_id
         kwargs["client_secret"] = client_secret
@@ -335,6 +356,17 @@ async def create_session_config(
 
     interceptors: list = [DefaultMetadataInterceptor()]
 
+    # Retry interceptors go before (i.e. outside) the auth interceptors. connectrpc wraps interceptors in list
+    # order, so the first entry is outermost. Placing retry outside auth means a transient failure *during*
+    # credential refresh -- e.g. a 504 from GetPublicClientConfig or the token endpoint while a control-plane
+    # pod is draining -- re-runs the whole authenticated call instead of failing it. With retry inside auth,
+    # only the final RPC was retried and the refresh path had no retry at all.
+    if rpc_retries is not None and rpc_retries > 0:
+        from ._interceptors.retry import RetryServerStreamInterceptor, RetryUnaryInterceptor
+
+        interceptors.append(RetryUnaryInterceptor(max_attempts=rpc_retries + 1))
+        interceptors.append(RetryServerStreamInterceptor(max_attempts=rpc_retries + 1))
+
     # Create httpx session for auth flows (OAuth token exchange, PKCE, etc.)
     # This is separate from the pyqwest client used for ConnectRPC transport.
     if proxy_command:
@@ -365,13 +397,6 @@ async def create_session_config(
             **kwargs,
         )
         interceptors.extend(auth_interceptors)
-
-    # Add retry interceptors
-    if rpc_retries is not None and rpc_retries > 0:
-        from ._interceptors.retry import RetryServerStreamInterceptor, RetryUnaryInterceptor
-
-        interceptors.append(RetryUnaryInterceptor(max_attempts=rpc_retries + 1))
-        interceptors.append(RetryServerStreamInterceptor(max_attempts=rpc_retries + 1))
 
     return SessionConfig(
         endpoint=endpoint,
