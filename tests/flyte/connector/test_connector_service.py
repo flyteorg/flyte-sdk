@@ -206,3 +206,16 @@ async def test_async_connector_service():
 
     with pytest.raises(FlyteConnectorNotFound):
         ConnectorRegistry._get_connector_metadata("non-exist-namr")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [42, (1, 2)])
+async def test_get_resource_proto_single_default_output(value):
+    from flyte.connectors._connector import get_resource_proto
+    from flyte.types import TypeEngine
+
+    proto = await get_resource_proto(Resource(phase=TaskExecution.SUCCEEDED, outputs={"o0": value}))
+
+    [literal] = proto.outputs.literals
+    assert literal.name == "o0"
+    assert await TypeEngine.to_python_value(literal.value, type(value)) == value
