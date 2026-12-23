@@ -1172,6 +1172,28 @@ class TestArtifactTrigger:
         assert KICKOFF_TIME_INPUT_ARG_CONTEXT_KEY not in context_keys
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "project,domain",
+        [(None, None), ("producer", None), (None, "production"), ("producer", "production")],
+    )
+    async def test_artifact_source_scope(self, project, domain):
+        trigger = Trigger(
+            name="on_scoped_model",
+            automation=OnArtifact("customer_model", version="v7", project=project, domain=domain, region="us"),
+            inputs={"model": TriggeredArtifact},
+        )
+
+        result = await to_task_trigger(trigger, "consumer", self._task_inputs(), [])
+
+        artifact = result.automation_spec.artifact
+        assert artifact.project == (project or "")
+        assert artifact.domain == (domain or "")
+        assert artifact.artifact_name == "customer_model"
+        assert artifact.version == "v7"
+        assert artifact.input_arg == "model"
+        assert dict(artifact.partitions) == {"region": "us"}
+
+    @pytest.mark.asyncio
     async def test_version_pinned_artifact_trigger(self):
         trigger = Trigger(
             name="on_model_v7",

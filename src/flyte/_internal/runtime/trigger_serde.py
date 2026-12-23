@@ -276,6 +276,8 @@ async def to_task_trigger(
             type=common_pb2.TriggerAutomationSpecType.TYPE_ARTIFACT,
             artifact=common_pb2.ArtifactTrigger(
                 artifact_name=t.automation.name,
+                project=t.automation.project or "",
+                domain=t.automation.domain or "",
                 version=t.automation.version or "",
                 input_arg=artifact_arg_name or "",
                 partitions=dict(t.automation.partitions or {}),

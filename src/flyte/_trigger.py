@@ -671,6 +671,13 @@ class OnArtifact:
     async def validate(model: File, threshold: float) -> str:
         ...
 
+    # Watch another project/domain in the same organization.
+    cross_scope = flyte.Trigger(
+        name="validate_shared_model",
+        automation=flyte.OnArtifact("customer_model", project="models", domain="production"),
+        inputs={"model": flyte.TriggeredArtifact},
+    )
+
     # Fire per partition: only US versions, passing the day being published.
     daily = flyte.Trigger(
         name="clean_us",
@@ -680,23 +687,33 @@ class OnArtifact:
     ```
 
     Args:
-        name: Name of the artifact to watch, scoped to the task's project/domain (required).
+        name: Name of the artifact to watch (required).
         version: Optional exact version pin — fire only when precisely this version is
             created. Default `None` fires on any new version.
         partitions: Fire only for versions whose string partitions carry every one of
             these key/value pairs, e.g. `{"region": "us"}`. Also accepted as keyword
-            arguments: `OnArtifact("raw_events", region="us")`.
+            arguments: `OnArtifact("raw_events", region="us")`. Partition keys named
+            `project` or `domain` must be passed in this mapping.
+        project: Project containing the watched artifact. Defaults to the trigger's
+            project when omitted.
+        domain: Domain containing the watched artifact. Defaults to the trigger's
+            domain when omitted. Source and trigger must belong to the same organization.
     """
 
     name: str
     version: str | None = None
     partitions: Mapping[str, str] | None = None
+    project: str | None = None
+    domain: str | None = None
 
     def __init__(
         self,
         name: str,
         version: str | None = None,
         partitions: Mapping[str, str] | None = None,
+        *,
+        project: str | None = None,
+        domain: str | None = None,
         **partition_kwargs: str,
     ):
         if not name:
@@ -711,6 +728,8 @@ class OnArtifact:
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "version", version)
         object.__setattr__(self, "partitions", merged or None)
+        object.__setattr__(self, "project", project)
+        object.__setattr__(self, "domain", domain)
 
     def __str__(self):
         version = f"@{self.version}" if self.version else ""
