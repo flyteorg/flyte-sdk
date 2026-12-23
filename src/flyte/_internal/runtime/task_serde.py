@@ -18,7 +18,7 @@ from google.protobuf.wrappers_pb2 import BoolValue
 import flyte.errors
 from flyte._cache.cache import VersionParameters, cache_from_request
 from flyte._logging import logger
-from flyte._pod import _PRIMARY_CONTAINER_NAME_FIELD, PodTemplate
+from flyte._pod import _PRIMARY_CONTAINER_NAME_FIELD, PodTemplate, _clone_with_primary
 from flyte._secret import SecretRequest, secrets_from_request
 from flyte._task import AsyncFunctionTaskTemplate, TaskTemplate
 from flyte.models import CodeBundle, SerializationContext, TaskContext
@@ -26,12 +26,16 @@ from flyte.models import CodeBundle, SerializationContext, TaskContext
 from ... import ReusePolicy
 from ..._retry import Backoff, RetryStrategy
 from ..._timeout import Timeout, TimeoutType, timeout_from_request
-from .resources_serde import get_proto_extended_resources, get_proto_resources
+from .resources_serde import get_apple_silicon_execution_env, get_proto_extended_resources, get_proto_resources
 from .reuse import add_reusable, reuse_policy_to_pb
-from .types_serde import transform_native_to_typed_interface
+from .types_serde import INPUT_ORDER_CONFIG_KEY, transform_native_to_typed_interface
 
 _MAX_ENV_NAME_LENGTH = 63  # Maximum length for environment names
 _MAX_TASK_SHORT_NAME_LENGTH = 63  # Maximum length for task short names
+
+# Mirrors flyte._code_bundle.bundle._pickled_file_extension; duplicated to keep this module
+# import-light (task_serde is on the task-startup path).
+_PICKLED_FILE_EXTENSION = ".pkl.gz"
 
 
 def translate_task_to_wire(
@@ -131,6 +135,17 @@ def _backoff_to_proto(backoff: Backoff) -> literals_pb2.Backoff:
     return proto
 
 
+def _retry_policy_to_proto(policy: RetryStrategy | int) -> literals_pb2.RetryPolicy:
+    # `RetryStrategy` normalizes an int to a `RetryStrategy` at construction, but it is a mutable
+    # dataclass, so a field assigned afterwards can still hold a bare count.
+    if isinstance(policy, int):
+        return literals_pb2.RetryPolicy(retries=policy)
+    proto = literals_pb2.RetryPolicy(retries=policy.count)
+    if policy.backoff is not None:
+        proto.backoff.CopyFrom(_backoff_to_proto(policy.backoff))
+    return proto
+
+
 def get_proto_retry_strategy(
     retries: RetryStrategy | int | None,
 ) -> Optional[literals_pb2.RetryStrategy]:
@@ -143,6 +158,10 @@ def get_proto_retry_strategy(
     proto = literals_pb2.RetryStrategy(retries=retries.count)
     if retries.backoff is not None:
         proto.backoff.CopyFrom(_backoff_to_proto(retries.backoff))
+    # The system policy is written only when the task sets one: an unset field and a policy of 0
+    # retries mean different things to the backend.
+    if retries.on_system_error is not None:
+        proto.on_system_error.CopyFrom(_retry_policy_to_proto(retries.on_system_error))
     return proto
 
 
@@ -191,7 +210,7 @@ def get_proto_task(
         version=serialize_context.version,
     )
 
-    extra_config: typing.Dict[str, str] = {}
+    extra_config: typing.Dict[str, str] = {INPUT_ORDER_CONFIG_KEY: ",".join(task.native_interface.inputs)}
     pod = None
     container = None
     sql = task.sql(serialize_context)
@@ -199,7 +218,7 @@ def get_proto_task(
     if task.pod_template and not isinstance(task.pod_template, str):
         pod = _get_k8s_pod(_get_urun_container(serialize_context, task), task.pod_template)
         extra_config[_PRIMARY_CONTAINER_NAME_FIELD] = task.pod_template.primary_container_name
-    elif sql is None:
+    elif sql is None and task.runs_in_container:
         container = _get_urun_container(serialize_context, task)
     log_links = []
     if task.links and task_context:
@@ -282,6 +301,7 @@ def get_proto_task(
         custom=custom if len(custom) > 0 else None,
         container=container,
         task_type_version=task.task_type_version,
+        worker_kind=tasks_pb2.WorkerKind.Value(f"WORKER_KIND_{(task.worker_kind or 'unspecified').upper()}"),
         security_context=get_security_context(task.secrets, task.service_account),
         config=extra_config,
         k8s_pod=pod,
@@ -343,11 +363,11 @@ def lookup_image_in_cache(serialize_context: SerializationContext, env_name: str
 
 
 def _get_urun_container(serialize_context: SerializationContext, task_template: TaskTemplate) -> tasks_pb2.Container:
-    env = (
-        [literals_pb2.KeyValuePair(key=k, value=v) for k, v in task_template.env_vars.items()]
-        if task_template.env_vars
-        else None
-    )
+    env_vars = {
+        **(task_template.env_vars or {}),
+        **get_apple_silicon_execution_env(task_template.resources, task_template.image, task_template.env_vars),
+    }
+    env = [literals_pb2.KeyValuePair(key=k, value=v) for k, v in env_vars.items()] if env_vars else None
     resources = get_proto_resources(task_template.resources)
 
     img = task_template.image
@@ -391,7 +411,11 @@ def _get_k8s_pod(primary_container: tasks_pb2.Container, pod_template: PodTempla
     from kubernetes.client import ApiClient, V1PodSpec
     from kubernetes.client.models import V1EnvVar, V1ResourceRequirements
 
-    pod_template = copy.deepcopy(pod_template)
+    if pod_template.pod_spec is None or not pod_template.pod_spec.containers:
+        # A template that only sets labels/annotations (e.g. to pick a scheduling queue) gets the primary container.
+        pod_template = _clone_with_primary(pod_template)
+    else:
+        pod_template = copy.deepcopy(pod_template)
     containers = cast(V1PodSpec, pod_template.pod_spec).containers
     primary_exists = False
 
@@ -453,7 +477,63 @@ def _get_k8s_pod(primary_container: tasks_pb2.Container, pod_template: PodTempla
     pod_spec = ApiClient().sanitize_for_serialization(pod_template.pod_spec)
 
     metadata = tasks_pb2.K8sObjectMetadata(labels=pod_template.labels, annotations=pod_template.annotations)
-    return tasks_pb2.K8sPod(pod_spec=pod_spec, metadata=metadata)
+    # A task with a pod template has no `Container` on the wire, so this is where the backend finds `data_config`.
+    data_config = primary_container.data_config if primary_container.HasField("data_config") else None
+    return tasks_pb2.K8sPod(pod_spec=pod_spec, metadata=metadata, data_config=data_config)
+
+
+def _bundle_from_args(args: typing.Sequence[str]) -> Optional[CodeBundle]:
+    """Parse the entrypoint arguments a task was launched with into a CodeBundle."""
+    pkl_path = None
+    tgz_path = None
+    dest_path: str = "."
+    version = ""
+    for i, v in enumerate(args):
+        if v == "--pkl":
+            # Extract the code bundle path from the argument
+            pkl_path = args[i + 1] if i + 1 < len(args) else None
+        elif v == "--tgz":
+            # Extract the code bundle path from the argument
+            tgz_path = args[i + 1] if i + 1 < len(args) else None
+        elif v == "--dest":
+            # Extract the destination path from the argument
+            dest_path = args[i + 1] if i + 1 < len(args) else "."
+        elif v == "--version":
+            # Extract the version from the argument
+            version = args[i + 1] if i + 1 < len(args) else ""
+    if pkl_path or tgz_path:
+        return CodeBundle(
+            destination=dest_path,
+            tgz=tgz_path,
+            pkl=pkl_path,
+            computed_version=version,
+        )
+    return None
+
+
+def _primary_container_args(k8s_pod: tasks_pb2.K8sPod, config: typing.Mapping[str, str] | None) -> typing.List[str]:
+    """
+    Args of the primary container of a K8sPod task target.
+
+    The primary container is named by `K8sPod.primary_container_name`, falling back to the task
+    config's `primary_container_name` key and finally to the first container in the spec — the
+    same resolution order the backend uses when it looks for a code bundle in a pod-template task.
+    """
+    from google.protobuf.json_format import MessageToDict
+
+    if not k8s_pod.HasField("pod_spec"):
+        return []
+    pod_spec = MessageToDict(k8s_pod.pod_spec)
+    containers = pod_spec.get("containers") or []
+    if not containers:
+        return []
+
+    name = k8s_pod.primary_container_name or (config or {}).get(_PRIMARY_CONTAINER_NAME_FIELD)
+    if name:
+        for c in containers:
+            if c.get("name") == name:
+                return list(c.get("args") or [])
+    return list(containers[0].get("args") or [])
 
 
 def extract_code_bundle(
@@ -462,36 +542,39 @@ def extract_code_bundle(
     """
     Extract the code bundle from the task spec.
 
+    The bundle is recovered from the arguments the task's entrypoint was launched with
+    (`--tgz` / `--pkl` / `--dest` / `--version`), for either a container or a K8sPod task target.
+    When those are absent — an image that bakes the code in, or a target this function cannot
+    introspect — the task template's `metadata.code_bundle_uri` is used as a last resort; it
+    carries the bundle's location but not its destination or version.
+
     Args:
         task_spec: The task spec to extract the code bundle from.
 
     Returns:
         The extracted code bundle or None if not present.
     """
-    container = task_spec.task_template.container
+    template = task_spec.task_template
+
+    container = template.container
     if container and container.args:
-        pkl_path = None
-        tgz_path = None
-        dest_path: str = "."
-        version = ""
-        for i, v in enumerate(container.args):
-            if v == "--pkl":
-                # Extract the code bundle path from the argument
-                pkl_path = container.args[i + 1] if i + 1 < len(container.args) else None
-            elif v == "--tgz":
-                # Extract the code bundle path from the argument
-                tgz_path = container.args[i + 1] if i + 1 < len(container.args) else None
-            elif v == "--dest":
-                # Extract the destination path from the argument
-                dest_path = container.args[i + 1] if i + 1 < len(container.args) else "."
-            elif v == "--version":
-                # Extract the version from the argument
-                version = container.args[i + 1] if i + 1 < len(container.args) else ""
-        if pkl_path or tgz_path:
-            return CodeBundle(
-                destination=dest_path,
-                tgz=tgz_path,
-                pkl=pkl_path,
-                computed_version=version,
-            )
+        bundle = _bundle_from_args(container.args)
+        if bundle:
+            return bundle
+
+    if template.HasField("k8s_pod"):
+        bundle = _bundle_from_args(_primary_container_args(template.k8s_pod, template.config))
+        if bundle:
+            return bundle
+
+    uri = template.metadata.code_bundle_uri
+    if uri:
+        is_pkl = uri.split("?", 1)[0].split("#", 1)[0].lower().endswith(_PICKLED_FILE_EXTENSION)
+        return CodeBundle(
+            destination=".",
+            tgz=None if is_pkl else uri,
+            pkl=uri if is_pkl else None,
+            computed_version="",
+        )
+
     return None

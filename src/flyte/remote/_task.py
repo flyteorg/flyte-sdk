@@ -91,6 +91,29 @@ def _apply_overrides_to_primary_container(
     template.k8s_pod.pod_spec.CopyFrom(new_spec)
 
 
+def _apple_silicon_env_after_override(
+    old_env: Dict[str, str],
+    env_vars: Optional[Dict[str, str]],
+    resources: Optional[flyte.Resources],
+    task_name: str,
+) -> Dict[str, str]:
+    """The `_F_APPLE_SILICON_*` settings a remote task should carry after an override of its env or resources."""
+    carried = {k: v for k, v in old_env.items() if k.startswith("_F_APPLE_SILICON_")}
+    if resources is not None:
+        device = resources.get_device()
+        if device is None or device.device_class != "APPLE_SILICON":
+            return {}
+        if not carried and (env_vars or {}).get("FLYTE_APPLE_SILICON_EXECUTION") != "container":
+            raise flyte.errors.RemoteTaskUsageError(
+                f"RemoteTask [{task_name}] can't be moved onto gpu='AppleSilicon' by an override: its environment on "
+                "the Mac is built from the image's packages, which a deployed task doesn't record. Deploy it with "
+                "gpu='AppleSilicon' instead."
+            )
+    if (env_vars or old_env).get("FLYTE_APPLE_SILICON_EXECUTION") == "container":
+        return {}
+    return carried
+
+
 def _repr_task_metadata(metadata: task_definition_pb2.TaskMetadata) -> rich.repr.Result:
     """
     Rich representation of the task metadata.
@@ -162,6 +185,40 @@ class LazyEntity:
 
 
 AutoVersioning = Literal["latest", "current"]
+
+
+def _apply_reusable_override(
+    template: Any, reusable: Union[flyte.ReusePolicy, Literal["off"]], task_name: str, task_version: str
+) -> None:
+    """Switch a remote task's template to (or off) a reusable warm pool, in place."""
+    from flyteidl2.core import tasks_pb2
+
+    from flyte._internal.runtime.reuse import add_reusable, reuse_policy_to_pb
+
+    is_actor = template.type == "actor"
+    if not is_actor and template.type != "python":
+        raise flyte.errors.RemoteTaskUsageError(
+            f"Task [{task_name}] of type '{template.type}' does not support a reusable override."
+        )
+    custom = template.custom if is_actor and template.HasField("custom") else {}
+    env_name = custom["name"] if "name" in custom else None
+    # Key the new pool on the deployed pool's identity, which already covers the code bundle; the task version is
+    # the fallback when the task was deployed without one.
+    code_version = (
+        (template.reuse_policy.version if template.HasField("reuse_policy") else "")
+        or (custom["version"] if "version" in custom else "")
+        or task_version
+    )
+    if is_actor:
+        template.ClearField("custom")
+        template.type = "python"
+    # A plain python task runs on a pod of its own; add_reusable marks the task again when it moves to a pool.
+    template.worker_kind = tasks_pb2.WORKER_KIND_UNSPECIFIED
+    if reusable == "off":
+        template.ClearField("reuse_policy")
+        return
+    template.reuse_policy.CopyFrom(reuse_policy_to_pb(reusable))
+    add_reusable(template, reusable, code_bundle=None, parent_env_name=env_name, code_version=code_version)
 
 
 @dataclass(frozen=True)
@@ -299,6 +356,32 @@ class TaskDetails(ToJSONMixin):
         """
         return tuple(x for x, _ in self.interface.inputs.items() if x not in self.default_input_args)
 
+    @property
+    def input_names(self) -> Optional[Tuple[str, ...]]:
+        """
+        The task's inputs in the order its signature declares them, or None if the task was
+        deployed before the order was recorded, in which case it takes keyword arguments only.
+        """
+        from flyte._internal.runtime.types_serde import declared_input_order
+
+        order = declared_input_order(self.pb2.spec.task_template.config)
+        return None if order is None else tuple(order)
+
+    def _bind_positional(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[str, Any]:
+        names = self.input_names
+        if names is None:
+            raise flyte.errors.RemoteTaskUsageError(
+                f"Remote task {self.name} was deployed without its input order, so it takes keyword "
+                f"arguments only. Redeploy it to call it with positional arguments."
+            )
+        if len(args) > len(names):
+            raise TypeError(f"{self.name}() takes {len(names)} positional arguments but {len(args)} were given")
+        bound = dict(zip(names, args))
+        for name in bound:
+            if name in kwargs:
+                raise TypeError(f"{self.name}() got multiple values for argument '{name}'")
+        return {**bound, **kwargs}
+
     @functools.cached_property
     def interface(self) -> NativeInterface:
         """
@@ -353,12 +436,9 @@ class TaskDetails(ToJSONMixin):
         """
         Forwards the call to the underlying task. The entity will be fetched if not already present
         """
-        # TODO support kwargs, for this we need ordered inputs to be stored in the task spec.
         if len(args) > 0:
-            raise flyte.errors.RemoteTaskUsageError(
-                f"Remote task {self.name} does not support positional arguments currently. "
-                f"Please use keyword arguments."
-            )
+            kwargs = self._bind_positional(args, kwargs)
+            args = ()
 
         ctx = internal_ctx()
         if ctx.is_task_context():
@@ -400,6 +480,8 @@ class TaskDetails(ToJSONMixin):
         max_inline_io_bytes: Optional[int] = None,
         cache: Optional[flyte.Cache] = None,
         queue: Optional[str] = None,
+        produces_artifacts: Optional[bool] = None,
+        reusable: Union[flyte.ReusePolicy, Literal["off"], None] = None,
         **kwargs: Any,
     ) -> TaskDetails:
         """
@@ -416,6 +498,13 @@ class TaskDetails(ToJSONMixin):
             max_inline_io_bytes: Maximum inline I/O size in bytes.
             cache: Cache configuration.
             queue: Queue name for task execution.
+            produces_artifacts: Whether the platform publishes this call's declared outputs as artifacts
+                (see `flyte.artifacts.produces`).
+            reusable: Run this call on a reusable (warm) pool with the given `flyte.ReusePolicy`, or `"off"` to run
+                it as a one-off pod. The overridden call lands on its own warm pool, separate from the deployed one
+                and keyed by the policy, the deployed pool's version (else the task version) and the pod spec, so
+                combine it with `resources=` to get a warm pool of bigger pods. Every call with the same overrides
+                shares that pool.
 
         Returns:
             A new TaskDetails instance with the overrides applied.
@@ -445,9 +534,15 @@ class TaskDetails(ToJSONMixin):
             template.security_context.run_as.k8s_service_account = service_account
 
         if template.HasField("container"):
-            if env_vars:
+            old_env = {kv.key: kv.value for kv in template.container.env}
+            apple_silicon = _apple_silicon_env_after_override(old_env, env_vars, resources, self.name)
+            if env_vars or apple_silicon != {k: v for k, v in old_env.items() if k.startswith("_F_APPLE_SILICON_")}:
+                # The override replaces the env, but the settings that send a gpu="AppleSilicon" task to the Mac are
+                # the task's, not the user's: carry them (or drop them if the override moved it off Apple Silicon).
+                new_env = {k: v for k, v in (env_vars or old_env).items() if not k.startswith("_F_APPLE_SILICON_")}
+                new_env.update(apple_silicon)
                 template.container.env.clear()
-                template.container.env.extend([literals_pb2.KeyValuePair(key=k, value=v) for k, v in env_vars.items()])
+                template.container.env.extend([literals_pb2.KeyValuePair(key=k, value=v) for k, v in new_env.items()])
             if resources:
                 template.container.resources.CopyFrom(get_proto_resources(resources))
         elif template.HasField("k8s_pod") and (resources or env_vars):
@@ -477,6 +572,9 @@ class TaskDetails(ToJSONMixin):
                 template.ClearField("extended_resources")
 
         md = template.metadata
+        if produces_artifacts is not None:
+            md.produces_artifacts = produces_artifacts
+
         if retries:
             md.retries.CopyFrom(get_proto_retry_strategy(retries))
 
@@ -509,6 +607,10 @@ class TaskDetails(ToJSONMixin):
                 md.ClearField("cache_max_age")
             else:
                 md.cache_max_age.CopyFrom(_to_duration(cache.max_age))
+
+        if reusable is not None:
+            # Last: the warm-pool key hashes the final container / security context / metadata.
+            _apply_reusable_override(template, reusable, self.name, self.version)
 
         return TaskDetails(
             pb2,

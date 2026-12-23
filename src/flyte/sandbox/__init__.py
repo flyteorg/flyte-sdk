@@ -132,8 +132,9 @@ Notes:
   `packages` argument.
 """
 
+from typing import TYPE_CHECKING, Any
+
 from ._api import orchestrate_local, orchestrator_from_str
-from ._code_sandbox import ImageConfig, create, sandbox_environment
 from ._code_task import CodeTaskTemplate
 from ._config import SandboxedConfig
 from ._task import SandboxedTaskTemplate
@@ -144,11 +145,12 @@ CRITICAL — Sandbox syntax restrictions (Monty runtime):
 synchronously (no `await`).
 - Imports: only a small pure-Python subset of the standard library is available \
 (math, json, re, datetime, collections, itertools, functools). No third-party packages, \
-and no os/random/statistics.
+and no os/time/random/statistics.
+- No clock: `datetime.now()` and `date.today()` raise. Take dates as inputs; date arithmetic \
+and parsing work.
 - No `yield` / `yield from` (generator functions). Generator expressions are fine inside \
 sum()/any()/all()/list(), but do NOT call next() on one — use a for loop with break.
 - No `del` statements.
-- No `str.format()`; use f-strings or string concatenation instead.
 - No filesystem, network or OS access.
 - The last expression in your code is the return value.
 
@@ -166,6 +168,25 @@ Built-in functions:
 string (e.g. `"double"`). Returns a list of results. Mirrors `flyte.map` semantics including \
 concurrency limits and exception handling. Example: `flyte_map("double", items)` or \
 `flyte_map("add", xs, ys, concurrency=4)`."""
+
+if TYPE_CHECKING:
+    from ._code_sandbox import ImageConfig, create, sandbox_environment
+
+# The code sandbox defines the `sandbox-runtime` TaskEnvironment at module level, and every
+# TaskEnvironment registers itself on creation. Importing it eagerly here meant that anything
+# importing `flyte.sandbox` (including `flyte.orchestrator`) registered `sandbox-runtime`, so
+# `flyte deploy --all` tried to build its image even when the code sandbox was never used.
+# Load it only when one of its names is accessed.
+_CODE_SANDBOX_EXPORTS = frozenset({"ImageConfig", "create", "sandbox_environment"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CODE_SANDBOX_EXPORTS:
+        from . import _code_sandbox
+
+        return getattr(_code_sandbox, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ORCHESTRATOR_SYNTAX_PROMPT",

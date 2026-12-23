@@ -1,14 +1,22 @@
 import sys
 from pathlib import Path
-from typing import Any, Dict, get_args
+from typing import TYPE_CHECKING, Any, Dict
 
 import rich_click as click
 
 import flyte
 import flyte.cli._common as common
-from flyte.artifacts import CardFormat, CardType
 from flyte.cli._option import DependentOption, MutuallyExclusiveOption
-from flyte.remote import SecretTypes
+
+if TYPE_CHECKING:
+    from flyte.remote import SecretTypes
+
+# Choices for click options, kept here so that loading this command does not import
+# flyte.artifacts or flyte.remote. tests/cli/test_create.py pins them to the Literal types
+# they mirror: flyte.artifacts.CardFormat, flyte.artifacts.CardType and flyte.remote.SecretTypes.
+CARD_FORMATS = ("html", "md", "json", "yaml", "csv", "tsv", "png", "jpg", "jpeg")
+CARD_TYPES = ("model", "data", "generic")
+SECRET_TYPES = ("regular", "image_pull")
 
 
 def _is_interactive() -> bool:
@@ -30,10 +38,9 @@ def _infer_card_format(path: Path) -> str:
         return "html"
     aliases = {"markdown": "md", "htm": "html", "yml": "yaml"}
     fmt = aliases.get(suffix, suffix)
-    if fmt not in get_args(CardFormat):
+    if fmt not in CARD_FORMATS:
         raise click.BadParameter(
-            f"cannot infer a card format from '{path.name}'; pass --card-format with one of: "
-            f"{', '.join(get_args(CardFormat))}",
+            f"cannot infer a card format from '{path.name}'; pass --card-format with one of: {', '.join(CARD_FORMATS)}",
             param_hint="--card",
         )
     return fmt
@@ -79,6 +86,37 @@ def project(cfg: common.CLIConfig, id: str, name: str, description: str, label: 
     console.print(f"[bold green]Project {id} created successfully![/bold green]")
 
 
+def _publish_partition_callback(_: Any, param: Any, values: tuple[str, ...]) -> Dict[str, Any] | None:
+    """
+    Parse repeated `--partition key=value` options for publishing. Values are read the same way
+    `flyte get artifact --partition` reads them, but a published version has exactly one value
+    per key, so ranges and lists are rejected.
+    """
+    from flyte.cli._get import _partition_value
+
+    if not values:
+        return None
+    result: Dict[str, Any] = {}
+    for v in values:
+        if "=" not in v:
+            raise click.BadParameter(f"Expected key=value; got {v!r}", param=param)
+        key, raw = (part.strip() for part in v.split("=", 1))
+        if not key:
+            raise click.BadParameter(f"Missing partition key in {v!r}", param=param)
+        if not raw:
+            raise click.BadParameter(f"Missing value for partition {key!r}", param=param)
+        if ".." in raw or "," in raw:
+            raise click.BadParameter(
+                f"{key}: a published version has one value per partition key, not a range or a list; "
+                "publish once per value",
+                param=param,
+            )
+        if key in result:
+            raise click.BadParameter(f"Partition {key!r} is given more than once", param=param)
+        result[key] = _partition_value(raw)
+    return result
+
+
 @create.command(cls=common.CommandBase)
 @click.argument("name", type=str, required=True)
 @click.option(
@@ -111,6 +149,17 @@ def project(cfg: common.CLIConfig, id: str, name: str, description: str, label: 
     help="Opaque reference into an external system (a URI, model id, ...) recorded as the artifact's source.",
 )
 @click.option(
+    "--partition",
+    "partitions",
+    multiple=True,
+    callback=_publish_partition_callback,
+    help=(
+        "Partition value as key=value. Repeatable. An ISO date (2026-08-01) is a daily time partition, "
+        "an ISO hour or timestamp (2026-08-01T09) an hourly one, and anything else a string partition. "
+        "Weekly and monthly partitions need the Python API (flyte.artifacts.TimePartition)."
+    ),
+)
+@click.option(
     "--card",
     type=click.Path(exists=True, dir_okay=False),
     default=None,
@@ -118,13 +167,13 @@ def project(cfg: common.CLIConfig, id: str, name: str, description: str, label: 
 )
 @click.option(
     "--card-format",
-    type=click.Choice(get_args(CardFormat)),
+    type=click.Choice(CARD_FORMATS),
     default=None,
     help="Format of the card. Defaults to the card file's extension, or `html` when it has none.",
 )
 @click.option(
     "--card-type",
-    type=click.Choice(get_args(CardType)),
+    type=click.Choice(CARD_TYPES),
     default="generic",
     show_default=True,
     help="Kind of card being attached.",
@@ -139,6 +188,7 @@ def artifact(
     attr: dict[str, str] | None = None,
     kind: str | None = None,
     external_ref: str | None = None,
+    partitions: Dict[str, Any] | None = None,
     card: str | None = None,
     card_format: str | None = None,
     card_type: str = "generic",
@@ -159,6 +209,7 @@ def artifact(
     flyte create artifact my_model --from-file model.pt --kind model --attr framework=torch
     flyte create artifact llama3 --from-file weights.bin --external-ref hf://meta-llama/Meta-Llama-3-8B
     flyte create artifact my_model --from-file model.pt --card model_card.html --card-type model
+    flyte create artifact raw_events --from-file events.parquet --partition date=2026-08-01 --partition region=us
     ```
     """
     from flyte.artifacts import Card
@@ -207,6 +258,7 @@ def artifact(
             project=project,
             domain=domain,
             external_ref=external_ref,
+            partitions=partitions,
         )
     console.print(f"[bold green]Published artifact {result.name}@{result.version}[/bold green]")
     console.print(f"➡️  [blue bold][link={result.url}]{result.url}[/link][/blue bold]")
@@ -230,7 +282,7 @@ def artifact(
     mutually_exclusive=["value", "from_docker_config", "registry"],
 )
 @click.option(
-    "--type", type=click.Choice(get_args(SecretTypes)), default="regular", help="Type of the secret.", show_default=True
+    "--type", type=click.Choice(SECRET_TYPES), default="regular", help="Type of the secret.", show_default=True
 )
 @click.option(
     "--from-docker-config",
@@ -279,7 +331,7 @@ def secret(
     name: str,
     value: str | bytes | None = None,
     from_file: str | None = None,
-    type: SecretTypes = "regular",
+    type: "SecretTypes" = "regular",
     from_docker_config: bool = False,
     docker_config_path: str | None = None,
     registries: str | None = None,
@@ -335,6 +387,13 @@ def secret(
     ```bash
     $ flyte create secret my_secret --type image_pull --from-docker-config --registries ghcr.io,docker.io
     ```
+
+    4. You can also store a Docker config JSON file as-is. This is how you configure a credential helper, such as
+    `ecr-login` for an ECR registry in another AWS account, so the image builder fetches a fresh token on every
+    build instead of storing a static one:
+    ```bash
+    $ flyte create secret my_secret --type image_pull --from-file config.json
+    ```
     """
     from flyte.remote import Secret
 
@@ -353,7 +412,18 @@ def secret(
         if project != "" or domain != "":
             raise click.ClickException("Project and domain must not be set when creating an image pull secret.")
 
-        if from_docker_config:
+        if from_file:
+            # Mode 4: A ready-made dockerconfigjson file, stored as-is
+            import json
+
+            with open(from_file, "rb") as f:
+                value = f.read()
+            try:
+                json.loads(value)
+            except ValueError as e:
+                raise click.ClickException(f"{from_file} is not a valid Docker config JSON file: {e}") from e
+
+        elif from_docker_config:
             # Mode 3: From Docker config
             from flyte._utils.docker_credentials import create_dockerconfigjson_from_config
 
@@ -442,7 +512,7 @@ _DEVBOX_DOMAIN = "development"
 @click.option(
     "--image-builder",
     "--builder",
-    type=click.Choice(["local", "remote"]),
+    type=click.Choice(["local", "local-podman", "remote"]),
     default="local",
     help="Image builder to use for building images. Defaults to `local`.",
     show_default=True,

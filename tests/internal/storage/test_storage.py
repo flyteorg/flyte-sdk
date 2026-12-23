@@ -5,6 +5,7 @@ import unittest
 
 import fsspec
 import pytest
+from fsspec.utils import get_protocol
 
 import flyte
 import flyte.storage as storage
@@ -13,8 +14,12 @@ from flyte.storage._storage import (
     _STREAM_WRITE_BUFFER_SIZE,
     _UPLOAD_CHUNK_FLOOR,
     _UPLOAD_MAX_CONCURRENCY,
+    _azure_account_from_bucket,
+    _AzureFsspecStore,
     _compute_upload_chunk_size,
+    _int_from_env,
     _is_obstore_supported_protocol,
+    _obstore_filesystem_class,
     _open_obstore_bypass,
 )
 
@@ -200,6 +205,13 @@ def test_compute_upload_chunk_size():
     assert math.ceil(big / cs) <= _MAX_SAFE_PARTS
     assert math.ceil(big / cs) <= 10000
 
+    # A per-call floor replaces the default one, and is raised to the 5 MiB S3 minimum.
+    assert _compute_upload_chunk_size(1024, floor=64 * 2**20) == 64 * 2**20
+    assert _compute_upload_chunk_size(None, floor=1024) == 5 * 2**20
+    # Files too large for the per-call floor still scale above it.
+    huge = 64 * 2**20 * _MAX_SAFE_PARTS * 2
+    assert _compute_upload_chunk_size(huge, floor=64 * 2**20) == 128 * 2**20
+
 
 class _FakeStore:
     def __init__(self, captured):
@@ -283,7 +295,7 @@ async def test_put_stream_size_hint_scales_chunk_size(monkeypatch, size_hint, ex
         captured.update(kwargs)
         return _FakeWritableFile(sink)
 
-    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: object())
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS([]))
     monkeypatch.setattr(_storage, "open", fake_open)
 
     result = await storage.put_stream(b"hello", to_path="gs://bucket/obj", size_hint=size_hint)
@@ -318,6 +330,231 @@ async def test_put_obstore_bypass_recursive(monkeypatch):
     assert all(c["max_concurrency"] == _UPLOAD_MAX_CONCURRENCY for c in captured)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 3])
+async def test_put_obstore_bypass_honors_batch_size(monkeypatch, batch_size):
+    import asyncio
+
+    from flyte.storage import _storage
+
+    in_flight = 0
+    max_in_flight = 0
+
+    class _SlowStore:
+        async def put_async(self, remote_key, local, *, chunk_size, max_concurrency):
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.01)
+            in_flight -= 1
+
+    fake_fs = _FakeObstoreFS([])
+    fake_fs._construct_store = lambda bucket: _SlowStore()
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: fake_fs)
+
+    src = tempfile.mkdtemp()
+    for i in range(8):
+        with open(os.path.join(src, f"{i}.txt"), "wb") as f:  # noqa: ASYNC230
+            f.write(b"x")
+
+    await storage.put(src, "gs://bucket/prefix", recursive=True, batch_size=batch_size)
+
+    assert max_in_flight == batch_size
+
+
+@pytest.mark.asyncio
+async def test_put_uses_configured_chunk_size_and_concurrency(monkeypatch):
+    from flyte.storage import _storage
+
+    captured = []
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS(captured))
+    monkeypatch.setattr(_storage, "_UPLOAD_CHUNK_FLOOR", 64 * 2**20)
+    monkeypatch.setattr(_storage, "_UPLOAD_MAX_CONCURRENCY", 4)
+
+    temp_file = tempfile.mktemp()
+    with open(temp_file, "wb") as f:  # noqa: ASYNC230
+        f.write(os.urandom(1024))
+
+    await storage.put(temp_file, "gs://bucket/obj")
+
+    assert captured[0]["chunk_size"] == 64 * 2**20
+    assert captured[0]["max_concurrency"] == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recursive", [False, True])
+async def test_put_per_call_chunk_size_and_concurrency(monkeypatch, tmp_path, recursive):
+    from flyte.storage import _storage
+
+    captured = []
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS(captured))
+    # Per-call arguments win over the env-configured defaults.
+    monkeypatch.setattr(_storage, "_UPLOAD_CHUNK_FLOOR", 16 * 2**20)
+    monkeypatch.setattr(_storage, "_UPLOAD_MAX_CONCURRENCY", 8)
+
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.bin").write_bytes(os.urandom(1024))
+    from_path = str(src) if recursive else str(src / "a.bin")
+
+    await storage.put(from_path, "gs://bucket/obj", recursive=recursive, chunk_size=64 * 2**20, max_concurrency=4)
+
+    assert len(captured) == 1
+    assert captured[0]["chunk_size"] == 64 * 2**20
+    assert captured[0]["max_concurrency"] == 4
+
+
+@pytest.mark.asyncio
+async def test_put_per_call_values_are_clamped(monkeypatch, tmp_path):
+    from flyte.storage import _storage
+
+    captured = []
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS(captured))
+
+    local = tmp_path / "a.bin"
+    local.write_bytes(os.urandom(1024))
+
+    await storage.put(str(local), "gs://bucket/obj", chunk_size=1024, max_concurrency=0)
+
+    assert captured[0]["chunk_size"] == 5 * 2**20
+    assert captured[0]["max_concurrency"] == 1
+
+
+@pytest.mark.asyncio
+async def test_put_recursive_warns_once_for_small_chunk_size(monkeypatch, tmp_path):
+    from flyte.storage import _storage
+
+    captured = []
+    warnings = []
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS(captured))
+    monkeypatch.setattr(_storage.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
+
+    for name in ("a.bin", "b.bin", "c.bin"):
+        (tmp_path / name).write_bytes(b"x")
+
+    await storage.put(str(tmp_path), "gs://bucket/prefix", recursive=True, chunk_size=1024)
+
+    assert [c["chunk_size"] for c in captured] == [5 * 2**20] * 3
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_put_ignores_chunk_size_on_non_obstore_filesystem(tmp_path):
+    await flyte.init.aio()
+    src = tmp_path / "a.bin"
+    src.write_bytes(b"hello")
+    dst = tmp_path / "out" / "b.bin"
+    dst.parent.mkdir()
+
+    result = await storage.put(str(src), str(dst), chunk_size=64 * 2**20, max_concurrency=4)
+
+    assert result == str(dst)
+    assert dst.read_bytes() == b"hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "size_hint,chunk_size,expected",
+    [
+        (None, 64 * 2**20, 64 * 2**20),
+        (None, 6 * 2**20, 6 * 2**20),  # explicit value is used even below the writer's 10 MiB buffer
+        (None, 1024, 5 * 2**20),
+        (64 * 2**20 * _MAX_SAFE_PARTS * 2, 64 * 2**20, 128 * 2**20),
+    ],
+)
+async def test_put_stream_per_call_chunk_size_and_concurrency(monkeypatch, size_hint, chunk_size, expected):
+    from flyte.storage import _storage
+
+    captured = {}
+
+    async def fake_open(path, mode="rb", **kwargs):
+        captured.update(kwargs)
+        return _FakeWritableFile(bytearray())
+
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS([]))
+    monkeypatch.setattr(_storage, "open", fake_open)
+
+    await storage.put_stream(
+        b"hello", to_path="gs://bucket/obj", size_hint=size_hint, chunk_size=chunk_size, max_concurrency=4
+    )
+
+    assert captured["chunk_size"] == expected
+    assert captured["max_concurrency"] == 4
+
+
+@pytest.mark.asyncio
+async def test_put_stream_ignores_chunk_size_on_non_obstore_filesystem(tmp_path):
+    await flyte.init.aio()
+    dst = tmp_path / "b.bin"
+
+    result = await storage.put_stream(b"hello", to_path=str(dst), chunk_size=64 * 2**20, max_concurrency=4)
+
+    assert result == str(dst)
+    assert dst.read_bytes() == b"hello"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kwargs,env_floor,expected_buffer,expected_concurrency",
+    [
+        ({}, 5 * 2**20, _STREAM_WRITE_BUFFER_SIZE, 7),
+        ({}, 64 * 2**20, 64 * 2**20, 7),  # FLYTE_IO_UPLOAD_CHUNK_SIZE above the default buffer is honored
+        ({"chunk_size": 32 * 2**20, "max_concurrency": 2}, 64 * 2**20, 32 * 2**20, 2),
+    ],
+)
+async def test_open_obstore_bypass_writer_part_size_and_concurrency(
+    monkeypatch, kwargs, env_floor, expected_buffer, expected_concurrency
+):
+    from flyte.storage import _storage
+
+    captured = {}
+
+    def fake_open_writer_async(store, path, **writer_kwargs):
+        captured.update(writer_kwargs)
+        return _FakeWritableFile(bytearray())
+
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS([]))
+    monkeypatch.setattr(_storage.obstore, "open_writer_async", fake_open_writer_async)
+    monkeypatch.setattr(_storage, "_UPLOAD_CHUNK_FLOOR", env_floor)
+    monkeypatch.setattr(_storage, "_UPLOAD_MAX_CONCURRENCY", 7)
+
+    await _open_obstore_bypass("gs://bucket/obj", "wb", **kwargs)
+
+    assert captured["buffer_size"] == expected_buffer
+    assert captured["max_concurrency"] == expected_concurrency
+
+
+def test_int_from_env(monkeypatch):
+    monkeypatch.delenv("FLYTE_TEST_KNOB", raising=False)
+    assert _int_from_env("FLYTE_TEST_KNOB", 7, 1) == 7
+    monkeypatch.setenv("FLYTE_TEST_KNOB", "")
+    assert _int_from_env("FLYTE_TEST_KNOB", 7, 1) == 7
+    monkeypatch.setenv("FLYTE_TEST_KNOB", str(64 * 2**20))
+    assert _int_from_env("FLYTE_TEST_KNOB", 7, 1) == 64 * 2**20
+    # Below the minimum (e.g. a part size S3 would reject) is raised to the minimum.
+    monkeypatch.setenv("FLYTE_TEST_KNOB", "1024")
+    assert _int_from_env("FLYTE_TEST_KNOB", 5 * 2**20, 5 * 2**20) == 5 * 2**20
+
+
+@pytest.mark.asyncio
+async def test_put_stream_uses_configured_chunk_size_without_size_hint(monkeypatch):
+    from flyte.storage import _storage
+
+    captured = {}
+
+    async def fake_open(path, mode="rb", **kwargs):
+        captured.update(kwargs)
+        return _FakeWritableFile(bytearray())
+
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _FakeObstoreFS([]))
+    monkeypatch.setattr(_storage, "open", fake_open)
+    monkeypatch.setattr(_storage, "_UPLOAD_CHUNK_FLOOR", 64 * 2**20)
+
+    await storage.put_stream(b"hello", to_path="gs://bucket/obj")
+
+    assert captured["chunk_size"] == 64 * 2**20
+
+
 @pytest.mark.parametrize(
     "path,expected",
     [
@@ -348,3 +585,114 @@ async def test_put_obstore_bypass_recursive(monkeypatch):
 )
 def test_is_remote(path, expected):
     assert storage.is_remote(path) == expected
+
+
+class TestAzureAccountFromUri:
+    @staticmethod
+    def _store_config(path: str, **fs_kwargs) -> dict:
+        # Flyte's own filesystem class: the fsspec registry may belong to adlfs when it is installed.
+        fs = _obstore_filesystem_class(get_protocol(path))(skip_instance_cache=True, **fs_kwargs)
+        bucket, _ = fs._split_path(path)
+        return fs._construct_store(bucket).config
+
+    @pytest.mark.parametrize("protocol", ["abfs", "abfss"])
+    def test_uri_account_wins_over_configured_account(self, protocol):
+        config = self._store_config(
+            f"{protocol}://flyte-data@flyteacct.dfs.core.windows.net/some/key",
+            config={"account_name": "taskacct", "account_key": "dGFzay1rZXk=", "client_id": "cid"},
+        )
+
+        assert config["account_name"] == "flyteacct"
+        assert config["container_name"] == "flyte-data"
+        # The key belongs to the task's account, so it must not be sent to Flyte's account.
+        assert "account_key" not in config
+        # Client credentials are tenant-scoped, not account-scoped, so they are kept.
+        assert config["client_id"] == "cid"
+
+    def test_uri_account_wins_over_account_passed_as_kwargs(self):
+        config = self._store_config(
+            "abfs://flyte-data@flyteacct.dfs.core.windows.net/some/key",
+            account_name="taskacct",
+            sas_key="task-sas",
+        )
+
+        assert config["account_name"] == "flyteacct"
+        assert "sas_key" not in config
+
+    def test_matching_configured_account_keeps_key(self):
+        config = self._store_config(
+            "abfs://flyte-data@FlyteAcct.dfs.core.windows.net/some/key",
+            config={"account_name": "flyteacct", "account_key": "Zmx5dGUta2V5"},
+        )
+
+        assert config["account_name"].lower() == "flyteacct"
+        assert config["account_key"] == "Zmx5dGUta2V5"
+
+    def test_configured_account_used_when_uri_has_no_account(self):
+        config = self._store_config(
+            "abfs://flyte-data/some/key",
+            config={"account_name": "flyteacct", "account_key": "Zmx5dGUta2V5"},
+        )
+
+        assert config["account_name"] == "flyteacct"
+        assert config["account_key"] == "Zmx5dGUta2V5"
+        assert config["container_name"] == "flyte-data"
+
+    def test_task_env_does_not_redirect_flyte_io(self, monkeypatch):
+        # End to end through Flyte's own kwargs: a task that sets the generic AZURE_* names for its
+        # own data access must not redirect Flyte's I/O to that account.
+        monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_NAME", "taskacct")
+        monkeypatch.setenv("AZURE_STORAGE_ACCOUNT_KEY", "dGFzay1rZXk=")
+        path = "abfs://flyte-data@flyteacct.dfs.core.windows.net/inputs.pb"
+        fs = storage.get_underlying_filesystem(path=path, skip_instance_cache=True)
+        bucket, _ = fs._split_path(path)
+        config = fs._construct_store(bucket).config
+
+        assert config["account_name"] == "flyteacct"
+        assert "account_key" not in config
+
+    def test_azure_protocols_use_account_aware_store(self):
+        for protocol in ("abfs", "abfss"):
+            assert issubclass(_obstore_filesystem_class(protocol), _AzureFsspecStore)
+
+
+def test_azure_account_from_bucket():
+    assert _azure_account_from_bucket("c@acct.dfs.core.windows.net") == "acct"
+    assert _azure_account_from_bucket("c@acct.blob.core.windows.net") == "acct"
+    assert _azure_account_from_bucket("container") is None
+
+
+@pytest.mark.parametrize(
+    "paths,expected",
+    [
+        # Remote S3 paths
+        (("s3://b/run#1", "outputs.pb"), "s3://b/run#1/outputs.pb"),
+        (("s3://my-bucket/workflows", "run-123", "inputs.pb"), "s3://my-bucket/workflows/run-123/inputs.pb"),
+        (("s3://bucket", "folder/"), "s3://bucket/folder/"),
+        (("s3://bucket/", "folder/", "file.txt"), "s3://bucket/folder/file.txt"),
+        (("s3://bucket", "dir\\subdir", "file.txt"), "s3://bucket/dir/subdir/file.txt"),
+        (("s3://bucket", "/leading", "file.txt"), "s3://bucket/leading/file.txt"),
+        (("s3://bucket", "", "file.txt"), "s3://bucket/file.txt"),
+        (("s3://bucket", ""), "s3://bucket/"),
+        (("s3://b/x", ""), "s3://b/x/"),
+        (("s3://bucket", "folder\\"), "s3://bucket/folder/"),
+        (("s3://single-bucket",), "s3://single-bucket"),
+        # Remote GCS paths
+        (("gs://my-bucket/data", "partition-001", "data.parquet"), "gs://my-bucket/data/partition-001/data.parquet"),
+        # Remote Azure paths
+        (("abfs://container/raw", "2026", "events.json"), "abfs://container/raw/2026/events.json"),
+        (("abfss://container", "folder", "data.csv"), "abfss://container/folder/data.csv"),
+        # HTTP/HTTPS remote paths
+        (("https://example.com/api", "v1", "data.json"), "https://example.com/api/v1/data.json"),
+        # file:// URIs
+        (("file:///", "x"), "file:///x"),
+        (("file://", "x"), "file://x"),
+        (("file:///tmp", "dir", "file.txt"), "file:///tmp/dir/file.txt"),
+        (("file:///C:/Users", "dir", "file.txt"), "file:///C:/Users/dir/file.txt"),
+        # Local paths
+        (("relative", "path", "file.txt"), os.path.join("relative", "path", "file.txt")),
+        ((), ""),
+    ],
+)
+def test_storage_join(paths, expected):
+    assert storage.join(*paths) == expected
