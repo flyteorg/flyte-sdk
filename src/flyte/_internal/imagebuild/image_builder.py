@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import random
@@ -270,6 +271,14 @@ def _is_already_classified(e: Exception) -> bool:
     return isinstance(e, (BaseRuntimeError, click.Abort, click.exceptions.Exit, click.ClickException))
 
 
+def _pin_tag(image: Image) -> Image:
+    """A copy of `image` with its tag computed, so cache keys and the URI follow the files the layers copy."""
+    pinned = copy.copy(image)
+    pinned.__dict__.pop("uri", None)
+    object.__setattr__(pinned, "_tag", image._final_tag)
+    return pinned
+
+
 class _BuilderRef:
     """A builder instance as a cache key: compared by identity, so an instance that is not hashable
     (e.g. a mutable dataclass) can still key the build and lookup caches."""
@@ -354,7 +363,7 @@ class ImageBuildEngine:
             return await ImageBuildEngine._check_image(image, None)  # no builder needed
         spec = ImageBuildEngine._builder_spec(builder)
         queue = (queue or current_upload_queue()) if ImageBuildEngine._queue_scoped(spec) else None
-        return await ImageBuildEngine._image_exists(image, queue, _BuilderRef.key(spec))
+        return await ImageBuildEngine._image_exists(_pin_tag(image), queue, _BuilderRef.key(spec))
 
     @staticmethod
     @alru_cache
@@ -448,7 +457,7 @@ class ImageBuildEngine:
         builds = force or dry_run or cls._needs_check(image)
         effective_queue = (queue or current_upload_queue()) if builds and cls._queue_scoped(spec) else None
         with upload_queue(effective_queue) if effective_queue else nullcontext():
-            return await cls._build(image, _BuilderRef.key(spec), dry_run, force, wait, effective_queue)
+            return await cls._build(_pin_tag(image), _BuilderRef.key(spec), dry_run, force, wait, effective_queue)
 
     @classmethod
     @alru_cache

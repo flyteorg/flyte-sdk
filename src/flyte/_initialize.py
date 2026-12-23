@@ -195,6 +195,7 @@ def _initialize_logger(
     log_format: LogFormat | None = None,
     reset_root_logger: bool = False,
     user_log_level: int | None = None,
+    wrap_root_handlers: bool | None = None,
 ) -> None:
     # In-cluster runtimes never render Rich output (stdout is captured), so skip the Rich handler
     # — this avoids rich.logging and the transitive ipython_check -> IPython import at startup.
@@ -205,6 +206,7 @@ def _initialize_logger(
         enable_rich=enable_rich,
         reset_root_logger=reset_root_logger,
         user_log_level=user_log_level,
+        wrap_root_handlers=wrap_root_handlers,
     )
 
 
@@ -218,6 +220,7 @@ async def init(
     log_format: LogFormat | None = None,
     reset_root_logger: bool = False,
     user_log_level: int | None = None,
+    wrap_root_handlers: bool | None = None,
     endpoint: str | None = None,
     headless: bool = False,
     insecure: bool = False,
@@ -266,6 +269,13 @@ async def init(
             warnings are logged through it too. Defaults to False, which leaves those handlers in
             place and instead wraps each one so its output carries the run and action context. Can
             also be turned on with the environment variable `FLYTE_RESET_ROOT_LOGGER=1`.
+        wrap_root_handlers: Controls that wrapping. Defaults to True. Set it to False (or export
+            `FLYTE_WRAP_ROOT_HANDLERS=0`) to leave handlers Flyte did not create completely
+            untouched, which an application that owns its root-handler formatting -- emitting
+            structured JSON, say -- needs in order to keep that output parseable. The run and
+            action context is still stamped onto every record as the `run_name` and `action_name`
+            attributes, so it can be rendered by the application's own formatter. Ignored when
+            `reset_root_logger` is True.
         api_key: Optional API key for authentication
         endpoint: Optional API endpoint URL
         headless: Optional Whether to run in headless mode
@@ -316,6 +326,7 @@ async def init(
         log_format=log_format,
         reset_root_logger=reset_root_logger,
         user_log_level=user_log_level,
+        wrap_root_handlers=wrap_root_handlers,
     )
     if load_plugin_type_transformers:
         _load_custom_type_transformers()
@@ -379,6 +390,7 @@ async def init_from_config(
     log_level: int | None = None,
     log_format: LogFormat = "console",
     user_log_level: int | None = None,
+    wrap_root_handlers: bool | None = None,
     org: str | None = None,
     project: str | None = None,
     domain: str | None = None,
@@ -404,6 +416,10 @@ async def init_from_config(
         log_level: Optional logging level for the framework logger,
             default is set using the default initialization policies
         log_format: Optional logging format for the logger, default is "console"
+        wrap_root_handlers: Whether Flyte may wrap the formatter of each pre-existing root handler
+            so third-party log lines also carry the run and action context. Defaults to True. Set
+            it to False (or export `FLYTE_WRAP_ROOT_HANDLERS=0`) to leave handlers Flyte did not
+            create untouched. See `init` for details.
         storage: Optional blob store (S3, GCS, Azure) configuration if needed to access (i.e. using Minio)
         images: List of image strings in format "imagename=imageuri" or just "imageuri".
         sync_local_sys_paths: Whether to include and synchronize local sys.path entries under the root directory
@@ -453,6 +469,7 @@ async def init_from_config(
         log_level=log_level,
         log_format=log_format,
         user_log_level=user_log_level,
+        wrap_root_handlers=wrap_root_handlers,
         image_builder=image_builder or cfg.image.builder or "local",
         batch_size=batch_size,
         images=cfg.image.image_refs,
@@ -605,6 +622,28 @@ def _auth_overrides_from_env() -> dict[str, typing.Any]:
     return overrides
 
 
+_AUTH_PRECEDENCE_ENV_VAR = "FLYTE_AUTH_PRECEDENCE"
+# The env-resolved credential sources of a task pod, in their default order.
+_AUTH_SOURCES = ("auth-env", "workload-identity", "api-key")
+
+
+def _auth_precedence() -> list[str]:
+    """The order in which `init_in_cluster` tries a task pod's env-resolved credential sources.
+
+    `FLYTE_AUTH_PRECEDENCE` names the sources to try first, comma-separated; the ones it leaves out
+    follow in their default order. Names this SDK does not know are ignored, so a value written for a
+    newer SDK still works on this one.
+    """
+    preferred: list[str] = []
+    for entry in os.getenv(_AUTH_PRECEDENCE_ENV_VAR, "").split(","):
+        name = entry.strip().lower()
+        if name in _AUTH_SOURCES and name not in preferred:
+            preferred.append(name)
+        elif name and name not in preferred:
+            logger.debug(f"Ignoring unknown auth source '{name}' in {_AUTH_PRECEDENCE_ENV_VAR}")
+    return preferred + [source for source in _AUTH_SOURCES if source not in preferred]
+
+
 @syncify
 async def init_in_cluster(
     org: str | None = None,
@@ -643,6 +682,19 @@ async def init_in_cluster(
     also be set explicitly with `FLYTE_ADMIN_ENDPOINT` (the endpoint is a platform setting, not
     an auth one, so it keeps the derived name). `FLYTE_AUTH_PROXY_COMMAND` configures a token
     command for an authenticating proxy in front of Flyte, independently of the auth type.
+
+    The order of 3 to 5 is the default, and `FLYTE_AUTH_PRECEDENCE` changes it. It is a comma-separated
+    list of `auth-env` (3), `workload-identity` (4) and `api-key` (5): the sources named are tried first,
+    in that order, and the ones left out follow in their default order. A source the pod does not have
+    is skipped, and a name this SDK does not know is ignored. For example, a cluster that sets
+    `FLYTE_AUTH_TYPE` on every pod can add
+
+    ```
+    FLYTE_AUTH_PRECEDENCE=workload-identity
+    ```
+
+    so that a pod with a workload identity uses it and a pod without one keeps the auth type. One
+    cluster setting then serves images that predate this variable, which ignore it, and newer ones.
 
     `FLYTE_AUTH_TYPE` / `FLYTE_AUTH_COMMAND` / `FLYTE_AUTH_PROXY_COMMAND` are the preferred
     names; the ones derived from the config keys (`FLYTE_ADMIN_AUTHTYPE`, `FLYTE_ADMIN_COMMAND`,
@@ -722,16 +774,28 @@ async def init_in_cluster(
     # explicit auth type wins over the injected key so the two can never fight:
     # once it is set we do not even look at EAGER_API_KEY / _UNION_EAGER_API_KEY.
     auth_overrides = _auth_overrides_from_env()
-    if api_key is None and "auth_type" not in auth_overrides:
-        # Checked inline, not through the authenticator's module, which this path must not import at
-        # startup (the names match workload_token.WORKLOAD_ENV_VAR / TOKEN_FILE_ENV_VAR).
-        workload_token_file = os.getenv("_U_WORKLOAD_TOKEN_FILE")
-        if os.getenv("_U_WORKLOAD") and workload_token_file and os.path.exists(workload_token_file):
-            # Workload identity: authenticate as the run's creator with the pod's own projected
-            # service-account token, and ignore any injected api key.
-            auth_overrides["auth_type"] = "WorkloadToken"
-        else:
-            api_key = os.getenv(_UNION_EAGER_API_KEY_ENV_VAR) or os.getenv(EAGER_API_KEY)
+    api_key_supplied = api_key is not None
+    if not api_key_supplied:
+        # The first source this pod has wins; the rest are not consulted.
+        for source in _auth_precedence():
+            if source == "auth-env" and "auth_type" in auth_overrides:
+                break
+            if source == "workload-identity":
+                # Checked inline, not through the authenticator's module, which this path must not import
+                # at startup (the names match workload_token.WORKLOAD_ENV_VAR / TOKEN_FILE_ENV_VAR).
+                workload_token_file = os.getenv("_U_WORKLOAD_TOKEN_FILE")
+                if os.getenv("_U_WORKLOAD") and workload_token_file and os.path.exists(workload_token_file):
+                    # Workload identity: authenticate as the run's creator with the pod's own projected
+                    # service-account token, and ignore any injected api key.
+                    if "auth_type" in auth_overrides:
+                        # The token command belongs to the auth type this replaces.
+                        auth_overrides.pop("command", None)
+                    auth_overrides["auth_type"] = "WorkloadToken"
+                    break
+            if source == "api-key":
+                api_key = os.getenv(_UNION_EAGER_API_KEY_ENV_VAR) or os.getenv(EAGER_API_KEY)
+                if api_key:
+                    break
 
     remote_kwargs: dict[str, typing.Any] = {"insecure": insecure}
     if api_key:
@@ -740,9 +804,8 @@ async def init_in_cluster(
         if auth_overrides:
             # An api key is a self-contained ClientSecret credential (it decodes to
             # endpoint + client id + secret), so honoring both is not possible.
-            logger.warning(
-                f"Ignoring env-var auth override {sorted(auth_overrides)} because an api key was supplied explicitly."
-            )
+            reason = "was supplied explicitly" if api_key_supplied else "takes precedence"
+            logger.warning(f"Ignoring env-var auth override {sorted(auth_overrides)} because an api key {reason}.")
     else:
         from flyte.config import _internal
 
