@@ -43,21 +43,40 @@ struct BaseController(Arc<CoreBaseController>);
 #[pymethods]
 impl BaseController {
     #[new]
-    #[pyo3(signature = (*, endpoint=None, workers=None))]
-    fn new(endpoint: Option<String>, workers: Option<usize>) -> PyResult<Self> {
+    #[pyo3(signature = (*, endpoint=None, workers=None, workload_token=false))]
+    fn new(
+        endpoint: Option<String>,
+        workers: Option<usize>,
+        workload_token: bool,
+    ) -> PyResult<Self> {
         let workers = workers.unwrap_or(20);
-        let core_base = if let Some(ep) = endpoint {
-            info!(
-                "Creating controller wrapper with endpoint {:?} and {} workers",
-                ep, workers
-            );
-            CoreBaseController::new_without_auth(ep, workers)?
-        } else {
-            info!(
-                "Creating controller wrapper from _UNION_EAGER_API_KEY env var with {} workers",
-                workers
-            );
-            CoreBaseController::new_with_auth(workers)?
+        let core_base = match endpoint {
+            Some(ep) if workload_token => {
+                info!(
+                    "Creating controller wrapper with endpoint {:?}, a workload token and {} workers",
+                    ep, workers
+                );
+                CoreBaseController::new_with_workload_token(ep, workers)?
+            }
+            Some(ep) => {
+                info!(
+                    "Creating controller wrapper with endpoint {:?} and {} workers",
+                    ep, workers
+                );
+                CoreBaseController::new_without_auth(ep, workers)?
+            }
+            None if workload_token => {
+                return Err(exceptions::PyValueError::new_err(
+                    "workload_token auth needs an endpoint",
+                ));
+            }
+            None => {
+                info!(
+                    "Creating controller wrapper from _UNION_EAGER_API_KEY env var with {} workers",
+                    workers
+                );
+                CoreBaseController::new_with_auth(workers)?
+            }
         };
         Ok(BaseController(core_base))
     }
@@ -75,6 +94,45 @@ impl BaseController {
             })
         });
         py_fut
+    }
+
+    /// `async def start_action(self, action: Action) -> None`
+    ///
+    /// Enqueue `action` without waiting for it.
+    fn start_action<'py>(&self, py: Python<'py>, action: Action) -> PyResult<Bound<'py, PyAny>> {
+        let real_base = self.0.clone();
+        future_into_py(py, async move {
+            let action_id = action.action_id.clone();
+            real_base.start_action(action).await.map_err(|e| {
+                error!("Error starting action {:?}: {:?}", action_id, e);
+                exceptions::PyRuntimeError::new_err(format!("Failed to start action: {}", e))
+            })
+        })
+    }
+
+    /// `async def wait_for_action_ready(self, action: Action) -> Action`
+    ///
+    /// Wait for a started action to have an address, or to go terminal first.
+    fn wait_for_action_ready<'py>(
+        &self,
+        py: Python<'py>,
+        action: Action,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let real_base = self.0.clone();
+        future_into_py(py, async move {
+            let run_id = action.get_run_identifier();
+            let name = action.action_id.name.clone();
+            real_base
+                .wait_for_action_ready(&run_id, &action.parent_action_name, &name)
+                .await
+                .map_err(|e| {
+                    error!("Error waiting for action {} to be ready: {:?}", name, e);
+                    exceptions::PyRuntimeError::new_err(format!(
+                        "Failed waiting for action to be ready: {}",
+                        e
+                    ))
+                })
+        })
     }
 
     fn cancel_action<'py>(&self, py: Python<'py>, action: Action) -> PyResult<Bound<'py, PyAny>> {

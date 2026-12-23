@@ -9,6 +9,14 @@ from typing import ClassVar, Literal
 from flyte._logging import logger
 from flyte.config import set_if_exists
 
+# Set to `federated` in a task whose organization's store is federated (see flyte.storage._federated,
+# imported only then: it is not on the startup path).
+_FEDERATED_STORE_ENV = "FLYTE_STORAGE_CREDENTIALS"
+
+
+def _is_federated_store() -> bool:
+    return os.getenv(_FEDERATED_STORE_ENV, "").strip().lower() == "federated"
+
 
 @dataclass(init=True, repr=True, eq=True, frozen=True)
 class Storage(object):
@@ -92,7 +100,11 @@ class S3(Storage):
     credential provider so profile-based auth can be used. This requires that the `boto3` library
     is installed.
 
-    3. If neither of the above applies, obstore uses the default AWS credential chain
+    3. If neither applies and the task's organization store is federated
+    (`FLYTE_STORAGE_CREDENTIALS=federated`, set on a shared queue), credentials for the task's own run
+    come from the control plane (`GetStorageCredentials`) and are refreshed before they expire.
+
+    4. If none of the above applies, obstore uses the default AWS credential chain
     (for remote runs this commonly resolves via workload identity / IAM attached to
     the service account and then IMDS fallbacks where applicable).
     """
@@ -187,7 +199,12 @@ class S3(Storage):
             self._CONFIG_KEY_FSSPEC_S3_KEY_ID in config and self._CONFIG_KEY_FSSPEC_S3_SECRET in config
         )
 
-        if not anonymous and not has_static_credentials:
+        if not anonymous and not has_static_credentials and _is_federated_store():
+            from flyte.storage._federated import FederatedS3CredentialProvider, shared_credentials
+
+            kwargs["credential_provider"] = FederatedS3CredentialProvider(shared_credentials())
+            logger.debug("Using the organization's federated store credentials for S3")
+        elif not anonymous and not has_static_credentials:
             aws_profile = os.getenv("AWS_PROFILE", None)
             aws_config_file = os.getenv("AWS_CONFIG_FILE", None)
             if aws_profile is not None and aws_config_file is not None:
@@ -231,13 +248,29 @@ class GCS(Storage):
         return GCS(**kwargs)
 
     def get_fsspec_kwargs(self, anonymous: bool = False, **kwargs) -> typing.Dict[str, typing.Any]:
-        return super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
+        kwargs = super().get_fsspec_kwargs(anonymous=anonymous, **kwargs)
+        # A federated store: a token for the task's own run, from the control plane.
+        if not anonymous and _is_federated_store() and "credential_provider" not in kwargs:
+            from flyte.storage._federated import FederatedGCSCredentialProvider, shared_credentials
+
+            kwargs["credential_provider"] = FederatedGCSCredentialProvider(shared_credentials())
+        return kwargs
 
 
 @dataclass(init=True, repr=True, eq=True, frozen=True)
 class ABFS(Storage):
     """
     Any Azure Blob Storage specific configuration.
+
+    `auto()` reads the Flyte-prefixed environment variables (`FLYTE_AZURE_STORAGE_ACCOUNT_NAME`,
+    `FLYTE_AZURE_STORAGE_ACCOUNT_KEY`, `FLYTE_AZURE_TENANT_ID`, `FLYTE_AZURE_CLIENT_ID`,
+    `FLYTE_AZURE_CLIENT_SECRET`) when any of them is set, and otherwise falls back to the generic
+    `AZURE_*` names. The generic names are shared with adlfs, deltalake, the Azure SDKs and others,
+    so set the prefixed ones when a task uses the generic names for its own data access.
+
+    When a URI names its storage account (`abfs://container@account.dfs.core.windows.net/...`),
+    that account takes precedence over a configured `account_name` that differs from it, and the
+    configured `account_key` (which belongs to the other account) is not sent.
     """
 
     account_name: typing.Optional[str] = None
@@ -254,13 +287,26 @@ class ABFS(Storage):
         "client_secret": "AZURE_CLIENT_SECRET",
     }
 
+    # Read before the generic names above, matching flytekit's FLYTE_AZURE_* names. Resolved as a
+    # group so a Flyte account name is never paired with a key from the task's own account.
+    _KEY_FLYTE_ENV_VAR_MAPPING: ClassVar[dict[str, str]] = {
+        "account_name": "FLYTE_AZURE_STORAGE_ACCOUNT_NAME",
+        "account_key": "FLYTE_AZURE_STORAGE_ACCOUNT_KEY",
+        "tenant_id": "FLYTE_AZURE_TENANT_ID",
+        "client_id": "FLYTE_AZURE_CLIENT_ID",
+        "client_secret": "FLYTE_AZURE_CLIENT_SECRET",
+    }
+
     @classmethod
     def auto(cls) -> ABFS:
-        account_name = os.getenv(cls._KEY_ENV_VAR_MAPPING["account_name"], None)
-        account_key = os.getenv(cls._KEY_ENV_VAR_MAPPING["account_key"], None)
-        tenant_id = os.getenv(cls._KEY_ENV_VAR_MAPPING["tenant_id"], None)
-        client_id = os.getenv(cls._KEY_ENV_VAR_MAPPING["client_id"], None)
-        client_secret = os.getenv(cls._KEY_ENV_VAR_MAPPING["client_secret"], None)
+        mapping = cls._KEY_ENV_VAR_MAPPING
+        if any(os.getenv(v) for v in cls._KEY_FLYTE_ENV_VAR_MAPPING.values()):
+            mapping = cls._KEY_FLYTE_ENV_VAR_MAPPING
+        account_name = os.getenv(mapping["account_name"], None)
+        account_key = os.getenv(mapping["account_key"], None)
+        tenant_id = os.getenv(mapping["tenant_id"], None)
+        client_id = os.getenv(mapping["client_id"], None)
+        client_secret = os.getenv(mapping["client_secret"], None)
 
         kwargs: typing.Dict[str, typing.Any] = {}
         kwargs = set_if_exists(kwargs, "account_name", account_name)
