@@ -7,10 +7,11 @@ import hashlib
 import inspect
 from dataclasses import dataclass
 from types import NoneType
-from typing import Any, Dict, List, Optional, Tuple, Union, cast, get_args
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union, cast, get_args
 
+from flyteidl2.common import run_pb2 as common_run_pb2
 from flyteidl2.core import execution_pb2, interface_pb2, literals_pb2, tasks_pb2
-from flyteidl2.task import common_pb2
+from flyteidl2.task import common_pb2, run_pb2
 from flyteidl2.workflow import run_definition_pb2
 
 import flyte.errors
@@ -33,6 +34,61 @@ KICKOFF_TIME_INPUT_ARG_CONTEXT_KEY = "_u_kickoff_time_input_arg"
 PRODUCED_ARTIFACTS_CONTEXT_KEY = "_u_produced_artifacts"
 
 RESERVED_CONTEXT_KEYS = frozenset({KICKOFF_TIME_INPUT_ARG_CONTEXT_KEY, PRODUCED_ARTIFACTS_CONTEXT_KEY})
+
+# Key under which a fork's client points every action of the run at its overrides file (a
+# serialized flyteidl2.task.ActionOverridesData; see flyte._internal.controllers.remote._input_overrides).
+# Set on the root action's inputs. Unlike RESERVED_CONTEXT_KEYS it propagates to every descendant,
+# so it stays in the task context and in each child's Inputs.context. It cannot be set through
+# flyte.custom_context(...), and a new run made from a fork's inputs does not carry it.
+ACTION_OVERRIDES_CONTEXT_KEY = "_u_action_overrides"
+
+# Context keys that are internal plumbing: hidden from get_custom_context() and rejected by the CLI.
+HIDDEN_CONTEXT_KEYS = RESERVED_CONTEXT_KEYS | {ACTION_OVERRIDES_CONTEXT_KEY}
+
+
+def overlay_named_literals(
+    base: Iterable[common_pb2.NamedLiteral], overrides: Iterable[common_pb2.NamedLiteral]
+) -> list[common_pb2.NamedLiteral]:
+    """base with each literal replaced, by name, by the override of the same name.
+
+    Overrides base lacks (e.g. an input left to its default, or added since) are appended, in order.
+    """
+    values = {lit.name: lit.value for lit in overrides}
+    merged = [common_pb2.NamedLiteral(name=lit.name, value=values.pop(lit.name, lit.value)) for lit in base]
+    merged += [common_pb2.NamedLiteral(name=name, value=value) for name, value in values.items()]
+    return merged
+
+
+async def prepare_new_run_inputs(
+    proto_inputs: Optional[common_pb2.Inputs],
+    offloaded_input_data: Optional[common_run_pb2.OffloadedInputData],
+    source_run_spec: run_pb2.RunSpec,
+    action_overrides_uri: Optional[str] = None,
+    *,
+    read_back: bool = False,
+) -> Tuple[Optional[common_pb2.Inputs], Optional[common_run_pb2.OffloadedInputData]]:
+    """The root inputs of a new run built from the inputs of the run with spec source_run_spec.
+
+    A fork's overrides belong to that fork alone, so the new run carries action_overrides_uri as its
+    overrides key (when it is itself a fork with overrides) and never the source's. Inputs held only
+    by URI cannot be edited, so they are read back when the key must be set, or may need dropping
+    (the source is a fork), or when the caller asks to (read_back, e.g. a run on another queue).
+    """
+    if offloaded_input_data is not None and (read_back or action_overrides_uri or source_run_spec.recover.fork):
+        from flyte._internal.runtime.io import load_inputs
+
+        proto_inputs = (await load_inputs(offloaded_input_data.uri)).proto_inputs
+        offloaded_input_data = None
+    if proto_inputs is not None:
+        kept = [kv for kv in proto_inputs.context if kv.key != ACTION_OVERRIDES_CONTEXT_KEY]
+        del proto_inputs.context[:]
+        proto_inputs.context.extend(kept)
+        if action_overrides_uri:
+            proto_inputs.context.append(
+                literals_pb2.KeyValuePair(key=ACTION_OVERRIDES_CONTEXT_KEY, value=action_overrides_uri)
+            )
+    return proto_inputs, offloaded_input_data
+
 
 # Name of the output slot currently being serialized (e.g. "o0"), scoped to
 # a single ``TypeEngine.to_literal`` call by ``convert_from_native_to_outputs``.
@@ -268,7 +324,8 @@ def _raise_if_nested_artifact(value: Any, arg_name: str, _depth: int = 0) -> Non
         raise ValueError(
             f"argument '{arg_name}' has an Artifact nested inside a container. Artifacts bind as a "
             f"whole input, or as elements of a list input -- not nested inside dicts, dataclasses, "
-            f"or models. Pass the artifact directly, or materialize it first with `await artifact.to_python()`."
+            f"or models. Pass the artifact directly, or materialize it first with `artifact.to_python()` "
+            f"(`await artifact.to_python.aio()` in async code)."
         )
     if isinstance(value, dict):
         for v in value.values():
@@ -293,7 +350,7 @@ async def _coerce_artifact(artifact: Any, arg_name: str, declared_type: type | N
     """Coerce one artifact to its input's declared type, turning a transformer failure into an
     error that names both sides."""
     try:
-        return await artifact.coerce_to_literal(declared_type)
+        return await artifact._coerce_to_literal(declared_type)
     except TypeTransformerFailedError as e:
         raise ValueError(
             f"artifact '{artifact.name}@{artifact.version}' cannot bind to input '{arg_name}' "
@@ -444,6 +501,16 @@ async def _convert_from_native_to_inputs_impl(
             else:
                 kwargs[input_name] = default_value
                 type_hints[input_name] = input_type
+
+    if interface._remote_input_types:
+        # A remote task's types are rebuilt from its registered schema, which loses detail. A value that carries its
+        # own class (a model or dataclass instance) converts through that class instead.
+        from flyte.types._interface import infer_type_from_value
+
+        for input_name, value in kwargs.items():
+            literal_type = interface._remote_input_types.get(input_name)
+            if literal_type is not None and (value_type := infer_type_from_value(value, literal_type)) is not None:
+                type_hints[input_name] = value_type
 
     literal_map = await TypeEngine.dict_to_literal_map(kwargs, type_hints)
     if len(already_converted_kwargs) > 0:
@@ -713,8 +780,16 @@ def convert_error_to_native(
                 return flyte.errors.GPUFaultUserError(
                     code=user_code, message=err.message, worker=err.worker, **_gpu_fault_fields(err)
                 )
+            elif user_code in flyte.errors.APPLE_SILICON_ERRORS_BY_CODE:
+                return flyte.errors.APPLE_SILICON_ERRORS_BY_CODE[user_code](message=err.message, worker=err.worker)
             elif "OOM" in err.code.upper():
                 return flyte.errors.OOMError(code=user_code, message=err.message, worker=err.worker)
+            elif user_code == "EphemeralStorageLimitExceeded":
+                return flyte.errors.EphemeralStorageLimitExceededError(
+                    code=user_code, message=err.message, worker=err.worker
+                )
+            elif user_code == "NodePressureEviction":
+                return flyte.errors.NodePressureEvictionError(code=user_code, message=err.message, worker=err.worker)
             elif "Interrupted" in err.code:
                 return flyte.errors.TaskInterruptedError(code=user_code, message=err.message, worker=err.worker)
             elif "PrimaryContainerNotFound" in err.code:
@@ -749,6 +824,17 @@ def convert_from_native_to_error(err: BaseException) -> Error:
                 worker=err.worker,
             ),
             recoverable=False,
+        )
+    elif isinstance(err, flyte.errors.AppleSiliconError):
+        # A missing bridge or an environment that can't be built fails the same way on every attempt.
+        return Error(
+            err=execution_pb2.ExecutionError(
+                kind=execution_pb2.ExecutionError.USER,
+                code=err.code,
+                message=str(err),
+                worker=err.worker,
+            ),
+            recoverable=err.recoverable,
         )
     elif isinstance(err, flyte.errors.RuntimeUnknownError):
         return Error(

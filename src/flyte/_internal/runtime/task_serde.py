@@ -18,7 +18,7 @@ from google.protobuf.wrappers_pb2 import BoolValue
 import flyte.errors
 from flyte._cache.cache import VersionParameters, cache_from_request
 from flyte._logging import logger
-from flyte._pod import _PRIMARY_CONTAINER_NAME_FIELD, PodTemplate
+from flyte._pod import _PRIMARY_CONTAINER_NAME_FIELD, PodTemplate, _clone_with_primary
 from flyte._secret import SecretRequest, secrets_from_request
 from flyte._task import AsyncFunctionTaskTemplate, TaskTemplate
 from flyte.models import CodeBundle, SerializationContext, TaskContext
@@ -26,9 +26,9 @@ from flyte.models import CodeBundle, SerializationContext, TaskContext
 from ... import ReusePolicy
 from ..._retry import Backoff, RetryStrategy
 from ..._timeout import Timeout, TimeoutType, timeout_from_request
-from .resources_serde import get_proto_extended_resources, get_proto_resources
+from .resources_serde import get_apple_silicon_execution_env, get_proto_extended_resources, get_proto_resources
 from .reuse import add_reusable, reuse_policy_to_pb
-from .types_serde import transform_native_to_typed_interface
+from .types_serde import INPUT_ORDER_CONFIG_KEY, transform_native_to_typed_interface
 
 _MAX_ENV_NAME_LENGTH = 63  # Maximum length for environment names
 _MAX_TASK_SHORT_NAME_LENGTH = 63  # Maximum length for task short names
@@ -135,6 +135,17 @@ def _backoff_to_proto(backoff: Backoff) -> literals_pb2.Backoff:
     return proto
 
 
+def _retry_policy_to_proto(policy: RetryStrategy | int) -> literals_pb2.RetryPolicy:
+    # `RetryStrategy` normalizes an int to a `RetryStrategy` at construction, but it is a mutable
+    # dataclass, so a field assigned afterwards can still hold a bare count.
+    if isinstance(policy, int):
+        return literals_pb2.RetryPolicy(retries=policy)
+    proto = literals_pb2.RetryPolicy(retries=policy.count)
+    if policy.backoff is not None:
+        proto.backoff.CopyFrom(_backoff_to_proto(policy.backoff))
+    return proto
+
+
 def get_proto_retry_strategy(
     retries: RetryStrategy | int | None,
 ) -> Optional[literals_pb2.RetryStrategy]:
@@ -147,6 +158,10 @@ def get_proto_retry_strategy(
     proto = literals_pb2.RetryStrategy(retries=retries.count)
     if retries.backoff is not None:
         proto.backoff.CopyFrom(_backoff_to_proto(retries.backoff))
+    # The system policy is written only when the task sets one: an unset field and a policy of 0
+    # retries mean different things to the backend.
+    if retries.on_system_error is not None:
+        proto.on_system_error.CopyFrom(_retry_policy_to_proto(retries.on_system_error))
     return proto
 
 
@@ -195,7 +210,7 @@ def get_proto_task(
         version=serialize_context.version,
     )
 
-    extra_config: typing.Dict[str, str] = {}
+    extra_config: typing.Dict[str, str] = {INPUT_ORDER_CONFIG_KEY: ",".join(task.native_interface.inputs)}
     pod = None
     container = None
     sql = task.sql(serialize_context)
@@ -203,7 +218,7 @@ def get_proto_task(
     if task.pod_template and not isinstance(task.pod_template, str):
         pod = _get_k8s_pod(_get_urun_container(serialize_context, task), task.pod_template)
         extra_config[_PRIMARY_CONTAINER_NAME_FIELD] = task.pod_template.primary_container_name
-    elif sql is None:
+    elif sql is None and task.runs_in_container:
         container = _get_urun_container(serialize_context, task)
     log_links = []
     if task.links and task_context:
@@ -286,6 +301,7 @@ def get_proto_task(
         custom=custom if len(custom) > 0 else None,
         container=container,
         task_type_version=task.task_type_version,
+        worker_kind=tasks_pb2.WorkerKind.Value(f"WORKER_KIND_{(task.worker_kind or 'unspecified').upper()}"),
         security_context=get_security_context(task.secrets, task.service_account),
         config=extra_config,
         k8s_pod=pod,
@@ -347,11 +363,11 @@ def lookup_image_in_cache(serialize_context: SerializationContext, env_name: str
 
 
 def _get_urun_container(serialize_context: SerializationContext, task_template: TaskTemplate) -> tasks_pb2.Container:
-    env = (
-        [literals_pb2.KeyValuePair(key=k, value=v) for k, v in task_template.env_vars.items()]
-        if task_template.env_vars
-        else None
-    )
+    env_vars = {
+        **(task_template.env_vars or {}),
+        **get_apple_silicon_execution_env(task_template.resources, task_template.image, task_template.env_vars),
+    }
+    env = [literals_pb2.KeyValuePair(key=k, value=v) for k, v in env_vars.items()] if env_vars else None
     resources = get_proto_resources(task_template.resources)
 
     img = task_template.image
@@ -395,7 +411,11 @@ def _get_k8s_pod(primary_container: tasks_pb2.Container, pod_template: PodTempla
     from kubernetes.client import ApiClient, V1PodSpec
     from kubernetes.client.models import V1EnvVar, V1ResourceRequirements
 
-    pod_template = copy.deepcopy(pod_template)
+    if pod_template.pod_spec is None or not pod_template.pod_spec.containers:
+        # A template that only sets labels/annotations (e.g. to pick a scheduling queue) gets the primary container.
+        pod_template = _clone_with_primary(pod_template)
+    else:
+        pod_template = copy.deepcopy(pod_template)
     containers = cast(V1PodSpec, pod_template.pod_spec).containers
     primary_exists = False
 
@@ -457,7 +477,9 @@ def _get_k8s_pod(primary_container: tasks_pb2.Container, pod_template: PodTempla
     pod_spec = ApiClient().sanitize_for_serialization(pod_template.pod_spec)
 
     metadata = tasks_pb2.K8sObjectMetadata(labels=pod_template.labels, annotations=pod_template.annotations)
-    return tasks_pb2.K8sPod(pod_spec=pod_spec, metadata=metadata)
+    # A task with a pod template has no `Container` on the wire, so this is where the backend finds `data_config`.
+    data_config = primary_container.data_config if primary_container.HasField("data_config") else None
+    return tasks_pb2.K8sPod(pod_spec=pod_spec, metadata=metadata, data_config=data_config)
 
 
 def _bundle_from_args(args: typing.Sequence[str]) -> Optional[CodeBundle]:

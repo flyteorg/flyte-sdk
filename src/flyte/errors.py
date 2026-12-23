@@ -5,6 +5,7 @@ These errors are raised when the underlying task execution fails, either because
 unknown error.
 """
 
+from dataclasses import dataclass
 from typing import Literal
 
 ErrorKind = Literal["system", "unknown", "user"]
@@ -100,6 +101,32 @@ class OOMError(RuntimeUserError):
     """
 
 
+class EphemeralStorageLimitExceededError(RuntimeUserError):
+    """
+    This error is raised when the underlying task execution fails because the task wrote more to local disk than
+    an ephemeral storage limit allows, so its pod was evicted. The error message says which limit was exceeded:
+
+    - The limit of the pod or of a container, which is the `disk` value of the task's `flyte.Resources`. Raise
+      `disk`, for example with `task.override(resources=flyte.Resources(disk=...))`.
+    - The size limit of an `emptyDir` volume, which is set on the volume, for example in the task's pod template,
+      and does not follow `disk`. Raise that volume's size limit.
+
+    Running the task again unchanged fails the same way. Change the limit that was exceeded, or write less to
+    local disk.
+    """
+
+
+class NodePressureEvictionError(RuntimeUserError):
+    """
+    This error is raised when the underlying task execution fails because its pod was evicted from a node that ran
+    low on memory or disk while the task was using more of that resource than it requested.
+
+    A task that stays within its requests is not charged for the pressure on its node: that eviction is retried by
+    the platform as a system failure. To avoid this error, request what the task actually uses, by raising `memory`
+    or `disk` in the task's `flyte.Resources`.
+    """
+
+
 GPU_FAULT_CODES: tuple[str, ...] = (
     "GpuXidError",
     "GpuFallenOffBus",
@@ -127,10 +154,10 @@ class GPUFaultError(BaseRuntimeError):
     The two do not reach user code on the same terms. A user severity Xid (13, 31, 43, 45) is the workload's own
     doing, it will fault again if it is replayed unchanged, so the backend charges it to the task's own retry budget
     and this error surfaces as soon as that budget is spent. A critical hardware fault is not the workload's doing, so
-    the platform retries it without charging the user's budget and reschedules onto other hardware where it can, which
-    means user code sees a critical fault only after platform policy has given up on it. Neither one is a signal to
+    the platform retries it without charging the user's budget, which means user code sees a critical fault only after
+    platform policy has given up on it. Those retries can land on the same node or GPU. Neither one is a signal to
     retry in place: a user fault has already exhausted its own retries by the time it is raised, and a critical fault
-    has already been retried elsewhere.
+    has already been retried by the platform.
 
     This exception and its fields appear when the platform classified the fault and supplied the typed fault data with
     the failure. On a platform or a version that did not, the same failure arrives as a generic runtime error with no
@@ -299,10 +326,12 @@ class CustomError(RuntimeUserError):
     @classmethod
     def from_exception(cls, e: Exception):
         """
-        Create a CustomError from an exception. The exception's class name is used as the error code and the exception
-        message is used as the error message.
+        Create a CustomError from an exception. The exception's class name is used as the error code, and the error
+        message includes the error kind and details.
         """
-        new_exc = cls(e.__class__.__name__, str(e))
+        name = e.__class__.__name__
+        message = str(e)
+        new_exc = cls(name, f"{name}: {message}" if message else name)
         new_exc.__cause__ = e
         return new_exc
 
@@ -408,6 +437,61 @@ class ActionAbortedError(RuntimeUserError):
         super().__init__("ActionAbortedError", message, "user")
 
 
+@dataclass(frozen=True)
+class OrgLimit:
+    """
+    The org limit a request was refused at, as the server reported it.
+
+    Attributes:
+        limit: The limit's name, e.g. `max_concurrent_runs`.
+        ceiling: The org's current value for the limit.
+        current: The org's usage before the request.
+        requested: How much the request would have added.
+        tier_default: The limit's default for the org's tier; None when the server didn't say or the org's plan has
+            no tier defaults. It differs from `ceiling` when the org's limit was raised (or lowered) for it.
+        upgrade_url: Where to ask for the limit to be raised; empty when the server didn't say.
+        tier: The tier `tier_default` belongs to, e.g. `Teams` or `Enterprise`; empty when the server didn't say.
+    """
+
+    limit: str
+    ceiling: int
+    current: int
+    requested: int
+    tier_default: int | None = None
+    upgrade_url: str = ""
+    tier: str = ""
+
+
+class OrgLimitExceededError(RuntimeUserError):
+    """
+    This error is raised when the server refuses a request because the organization is at one of its limits, for
+    example `max_actions_per_run` or `max_clusters`. Retrying does not help: the limit has to be raised. `org_limit`
+    holds the limit's name and numbers, when the server sent them.
+    """
+
+    def __init__(self, message: str, org_limit: OrgLimit | None = None):
+        super().__init__("OrgLimitExceeded", message, "user")
+        self.org_limit = org_limit
+
+
+class OrgEntitlementRequiredError(RuntimeUserError):
+    """
+    This error is raised when the server refuses a request because the organization isn't entitled to a capability,
+    for example a private control plane endpoint. Retrying does not help: the org's plan has to include it.
+
+    Attributes:
+        entitlement: The entitlement's name, e.g. `private_control_plane_endpoint`.
+        values: For a list entitlement (e.g. `allowed_clouds`), the requested values the org isn't entitled to.
+        upgrade_url: Where to ask for the entitlement; empty when the server didn't say.
+    """
+
+    def __init__(self, message: str, entitlement: str = "", values: list[str] | None = None, upgrade_url: str = ""):
+        super().__init__("OrgEntitlementRequired", message, "user")
+        self.entitlement = entitlement
+        self.values = list(values or [])
+        self.upgrade_url = upgrade_url
+
+
 class SlowDownError(RuntimeUserError):
     """
     This error is raised when the user tries to access a resource that does not exist or is invalid.
@@ -418,7 +502,15 @@ class SlowDownError(RuntimeUserError):
 
 
 class ResourceExhaustedError(SlowDownError):
-    pass
+    """
+    This error is raised when the server refuses a request for now, for example because the organization is at its
+    `max_concurrent_runs` or `max_queue_depth`: it succeeds once running work finishes. `org_limit` holds the limit's
+    name and numbers, when the server sent them.
+    """
+
+    def __init__(self, message: str, org_limit: OrgLimit | None = None):
+        super().__init__(message)
+        self.org_limit = org_limit
 
 
 class OnlyAsyncIOSupportedError(RuntimeUserError):
@@ -532,3 +624,90 @@ class ConditionNotFoundError(RuntimeUserError):
 
     def __init__(self, message: str):
         super().__init__("ConditionNotFoundError", message, "user")
+
+
+class AppleSiliconError(RuntimeUserError):
+    """
+    Base class for errors of the devbox-local Apple Silicon accelerator, requested with
+    `flyte.Resources(gpu="AppleSilicon")`. Each subclass carries one of the named codes in
+    `APPLE_SILICON_ERRORS_BY_CODE`, so a workload that cannot get the Mac's Metal GPU fails with the reason rather than
+    falling back to the CPU. `recoverable` says whether retrying the workload can help.
+    """
+
+    code_name = "APPLE_SILICON_ERROR"
+    recoverable = True
+
+    def __init__(self, message: str, worker: str | None = None):
+        super().__init__(self.code_name, message, worker)
+
+
+class AppleSiliconNotAvailableError(AppleSiliconError):
+    """
+    Raised when `gpu="AppleSilicon"` is requested anywhere but a devbox on an Apple Silicon Mac: another OS or
+    architecture, a devbox started without `--apple-silicon`, or a remote cluster.
+    """
+
+    code_name = "APPLE_SILICON_NOT_AVAILABLE"
+    recoverable = False
+
+
+class AppleSiliconHostExecFailedError(AppleSiliconError):
+    """
+    Raised when an Apple Silicon workload could not run on the Mac: its environment could not be built (e.g. `uv` is
+    missing, or a package has no macOS wheel), its entrypoint could not start, or the bridge refused it.
+    """
+
+    code_name = "APPLE_SILICON_HOST_EXEC_FAILED"
+    recoverable = False
+
+
+class AppleSiliconDaemonStartFailedError(AppleSiliconError):
+    """
+    Raised when the host-side MLX daemon serving an Apple Silicon workload in container mode fails to start.
+    """
+
+    code_name = "APPLE_SILICON_DAEMON_START_FAILED"
+    recoverable = False
+
+
+class AppleSiliconDaemonOOMError(AppleSiliconError):
+    """
+    Raised when the host process of an Apple Silicon workload (its code, or its MLX daemon) is killed for running out
+    of memory.
+    """
+
+    code_name = "APPLE_SILICON_DAEMON_OOM"
+
+
+class AppleSiliconModelNotFoundError(AppleSiliconError):
+    """
+    Raised when the model an Apple Silicon workload asks the MLX daemon to serve cannot be found or loaded.
+    """
+
+    code_name = "APPLE_SILICON_MODEL_NOT_FOUND"
+    recoverable = False
+
+
+class AppleSiliconBridgeUnreachableError(AppleSiliconError):
+    """
+    Raised when a container cannot reach the devbox's host-side Apple Silicon bridge, or the bridge lost track of the
+    workload's host process.
+    """
+
+    code_name = "APPLE_SILICON_BRIDGE_UNREACHABLE"
+
+
+APPLE_SILICON_ERRORS_BY_CODE: dict[str, type[AppleSiliconError]] = {
+    cls.code_name: cls
+    for cls in (
+        AppleSiliconNotAvailableError,
+        AppleSiliconHostExecFailedError,
+        AppleSiliconDaemonStartFailedError,
+        AppleSiliconDaemonOOMError,
+        AppleSiliconModelNotFoundError,
+        AppleSiliconBridgeUnreachableError,
+    )
+}
+"""
+The named error codes of the Apple Silicon accelerator, each mapped to the error raised for it.
+"""

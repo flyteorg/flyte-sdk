@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import os.path
 import pathlib
 import shutil
 import tempfile
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -93,6 +95,74 @@ async def test_get_file_local(tmp_dir_structure):
     file = await dir_obj.get_file("root.txt")
     assert isinstance(file, File)
     assert os.path.exists(file.path)
+
+
+def test_get_file_sync_local(tmp_dir_structure):
+    dir_obj = Dir(path=tmp_dir_structure)
+    file = dir_obj.get_file_sync("root.txt")
+    assert isinstance(file, File)
+    assert os.path.exists(file.path)
+    assert dir_obj.get_file_sync("missing.txt") is None
+
+
+def test_get_file_sync_remote_builds_posix_key():
+    # os.path.join on Windows would insert a backslash into the remote key; get_file_sync must
+    # use the filesystem separator like the async get_file does.
+    dir_obj = Dir(path="s3://bucket/data")
+    fake_fs = MagicMock()
+    fake_fs.sep = "/"
+    with (
+        patch("flyte.io._dir.storage.get_underlying_filesystem", return_value=fake_fs),
+        patch.object(File, "exists_sync", return_value=True),
+    ):
+        file = dir_obj.get_file_sync("sub.csv")
+    assert file is not None
+    assert file.path == "s3://bucket/data/sub.csv"
+    assert "\\" not in file.path
+
+
+@pytest.mark.asyncio
+async def test_get_file_remote_uses_async_exists():
+    dir_obj = Dir(path="s3://bucket/data")
+    fake_fs = MagicMock()
+    fake_fs.sep = "/"
+    with (
+        patch("flyte.io._dir.storage.get_underlying_filesystem", return_value=fake_fs),
+        patch.object(File, "exists", new=AsyncMock(return_value=True)),
+    ):
+        file = await dir_obj.get_file("sub.csv")
+    assert file is not None
+    assert file.path == "s3://bucket/data/sub.csv"
+    assert "\\" not in file.path
+
+
+def test_get_file_sync_absolute_path(tmp_path):
+    # An absolute file_name must replace the dir path entirely (os.path.join semantics),
+    # not be concatenated onto it.
+    base = tmp_path / "base"
+    base.mkdir()
+
+    target = tmp_path / "shared.txt"
+    target.write_text("hello")
+
+    file = Dir(path=str(base)).get_file_sync(str(target))
+
+    assert file is not None
+    assert file.path == str(target)
+
+
+def test_get_file_sync_remote_strips_trailing_slash():
+    # A dir path with a trailing separator must not produce "data//sub.csv".
+    dir_obj = Dir(path="s3://bucket/data/")
+    fake_fs = MagicMock()
+    fake_fs.sep = "/"
+    with (
+        patch("flyte.io._dir.storage.get_underlying_filesystem", return_value=fake_fs),
+        patch.object(File, "exists_sync", return_value=True),
+    ):
+        file = dir_obj.get_file_sync("sub.csv")
+    assert file is not None
+    assert file.path == "s3://bucket/data/sub.csv"
 
 
 @pytest.mark.asyncio
@@ -610,3 +680,32 @@ async def test_list_dir_local_fs(tmp_path, tmp_dir_structure, ctx_with_test_raw_
     replica_dir = Dir(path=uploaded_dir.path + "/")
     files = await replica_dir.list_files()
     assert len(files) == 3
+
+
+@pytest.mark.parametrize("sync", [False, True])
+def test_from_local_forwards_upload_knobs(tmp_dir_structure, sync):
+    """from_local / from_local_sync pass batch_size and the multipart knobs to storage.put."""
+    flyte.init()
+
+    mock_put = AsyncMock(return_value="s3://bucket/dest")
+    with patch("flyte.storage.put", mock_put):
+        if sync:
+            result = Dir.from_local_sync(
+                tmp_dir_structure, "s3://bucket/dest", batch_size=2, chunk_size=64 * 2**20, max_concurrency=4
+            )
+        else:
+            result = asyncio.run(
+                Dir.from_local(
+                    tmp_dir_structure, "s3://bucket/dest", batch_size=2, chunk_size=64 * 2**20, max_concurrency=4
+                )
+            )
+
+    assert result.path == "s3://bucket/dest"
+    mock_put.assert_awaited_once_with(
+        from_path=tmp_dir_structure,
+        to_path="s3://bucket/dest",
+        recursive=True,
+        batch_size=2,
+        chunk_size=64 * 2**20,
+        max_concurrency=4,
+    )

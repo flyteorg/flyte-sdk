@@ -752,13 +752,26 @@ def test_non_connect_endpoint_response_ignores_200_and_redirects():
     assert not _sentry._is_non_connect_endpoint_response(_wire_error_for_status(302))
 
 
+def _error_detail():
+    """A ConnectError detail in the form the installed connectrpc carries."""
+    import connectrpc.errors
+
+    if hasattr(connectrpc.errors, "ErrorDetail"):
+        # connectrpc 0.11 carries details as protobuf-py messages.
+        from protobuf.wkt import Any
+
+        return Any(type_url="type.googleapis.com/flyteidl2.common.Identity", value=b"")
+    from flyteidl2.common import identity_pb2
+
+    return identity_pb2.Identity()
+
+
 def test_non_connect_endpoint_response_ignores_errors_carrying_details():
     """A Connect JSON error body yields details; from_http_status never does."""
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
-    from flyteidl2.common import identity_pb2
 
-    err = ConnectError(Code.UNKNOWN, "No Content", details=[identity_pb2.Identity()])
+    err = ConnectError(Code.UNKNOWN, "No Content", details=[_error_detail()])
     assert not _sentry._is_non_connect_endpoint_response(err)
 
 
@@ -863,9 +876,8 @@ def test_method_not_allowed_carrying_details_still_reports():
     """A real Connect JSON error body yields details; from_http_status never does."""
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
-    from flyteidl2.common import identity_pb2
 
-    err = ConnectError(Code.UNKNOWN, "Method Not Allowed", details=[identity_pb2.Identity()])
+    err = ConnectError(Code.UNKNOWN, "Method Not Allowed", details=[_error_detail()])
     assert not _sentry._is_non_connect_endpoint_response(err)
 
 
@@ -996,3 +1008,37 @@ def test_exhausted_upload_filter_tracks_the_code_data_actually_raises():
     from flyte.remote._data import _RETRIES_EXHAUSTED_CODE
 
     assert _sentry._is_exhausted_upload_retry(RuntimeSystemError(_RETRIES_EXHAUSTED_CODE, "after 3 retries"))
+
+
+_TELEMETRY_VARS = ("DO_NOT_TRACK", "FLYTE_DISABLE_TELEMETRY", "FLYTE_DISABLE_SENTRY")
+
+
+@pytest.mark.parametrize("var", _TELEMETRY_VARS)
+@pytest.mark.parametrize("value", ["true", "1", "yes", "TRUE", " true "])
+def test_is_disabled_honours_every_opt_out(monkeypatch, var, value):
+    for v in _TELEMETRY_VARS:
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv(var, value)
+    assert _sentry._is_disabled()
+
+
+@pytest.mark.parametrize("value", ["", "false", "0", "no"])
+def test_is_disabled_off_by_default(monkeypatch, value):
+    for v in _TELEMETRY_VARS:
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("DO_NOT_TRACK", value)
+    assert not _sentry._is_disabled()
+
+
+@pytest.mark.parametrize("disabled", [True, False])
+def test_init_respects_do_not_track(monkeypatch, disabled):
+    for v in _TELEMETRY_VARS:
+        monkeypatch.delenv(v, raising=False)
+    if disabled:
+        monkeypatch.setenv("DO_NOT_TRACK", "1")
+    monkeypatch.setattr(_sentry, "_is_dev_mode", lambda: False)
+    monkeypatch.setattr(_sentry, "_is_test_run", lambda: False)
+    monkeypatch.setitem(_sentry._state, "initialized", False)
+    with mock.patch("sentry_sdk.init") as init_mock, mock.patch("atexit.register"):
+        _sentry.init()
+    assert init_mock.called is not disabled
