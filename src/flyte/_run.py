@@ -40,6 +40,7 @@ from ._sentry import track_operation
 if TYPE_CHECKING:
     from flyteidl2.core import artifact_id_pb2
 
+    from flyte.models import NativeInterface
     from flyte.notify import NamedRule, Notification
     from flyte.remote import Run
     from flyte.remote._task import LazyEntity
@@ -111,7 +112,7 @@ async def _unwrap_artifacts(
     return tuple(new_args), new_kwargs, sources
 
 
-def _wrap_inline_run(outputs: Tuple[Any, ...] | Any, url: str) -> Run:
+def _wrap_inline_run(outputs: Tuple[Any, ...] | Any, url: str, interface: NativeInterface) -> Run:
     """Wrap natively-computed task outputs in a `Run` so every execution mode returns one.
 
     Local and hybrid modes execute the task in-process and end up holding the task's
@@ -124,11 +125,15 @@ def _wrap_inline_run(outputs: Tuple[Any, ...] | Any, url: str) -> Run:
     from flyteidl2.task import common_pb2
     from flyteidl2.workflow import run_definition_pb2
 
+    from flyte._internal.runtime.convert import is_single_value_output
     from flyte.remote import ActionOutputs, Run
 
+    if not isinstance(outputs, tuple) or is_single_value_output(interface):
+        outputs = (outputs,)
+
     class _InlineRun(Run):
-        def __init__(self, outputs: Tuple[Any, ...] | Any):
-            self._outputs = ActionOutputs(common_pb2.Outputs(), outputs if isinstance(outputs, tuple) else (outputs,))
+        def __init__(self, outputs: Tuple[Any, ...]):
+            self._outputs = ActionOutputs(common_pb2.Outputs(), outputs)
             super().__init__(
                 pb2=run_definition_pb2.Run(
                     action=run_definition_pb2.Action(
@@ -1282,7 +1287,7 @@ class _Runner:
         outputs, err = await contextual_run(_run_task)
         if err:
             raise err
-        return _wrap_inline_run(outputs, url=output_path)
+        return _wrap_inline_run(outputs, url=output_path, interface=obj.native_interface)
 
     async def _send_local_notifications(
         self,
@@ -1541,7 +1546,7 @@ class _Runner:
                 except (ValueError, OSError):
                     pass
 
-        return _wrap_inline_run(outputs, url=run_url)
+        return _wrap_inline_run(outputs, url=run_url, interface=obj.native_interface)
 
     @syncify  # type: ignore[arg-type]
     async def run(
