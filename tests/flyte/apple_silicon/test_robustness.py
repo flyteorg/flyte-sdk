@@ -392,6 +392,7 @@ def test_a_failed_start_stops_the_bridge_it_started(monkeypatch):
     monkeypatch.setattr(devbox, "_resolve_apple_silicon", lambda flag, dev: 30090)
     monkeypatch.setattr(devbox, "_container_is_paused", lambda name: False)
     monkeypatch.setattr(devbox, "_container_is_running", lambda name: False)
+    monkeypatch.setattr(devbox, "_emulated_platform_reason", lambda: None)
     monkeypatch.setattr(devbox.subprocess, "run", lambda *a, **kw: None)
     monkeypatch.setattr(devbox, "_KUBECONFIG_PATH", Path("/nonexistent/kubeconfig"))
     monkeypatch.setattr(devbox, "_KUBE_DIR", Path("/tmp"))
@@ -449,6 +450,28 @@ def test_requirements_files_carry_over_to_the_mac(tmp_path):
     assert pip_args[:2] == ["--index-url", "https://pypi.example.com/simple"]
     assert "https://extra.example.com/simple" in pip_args and "--prerelease" in pip_args
     assert validate_pip_args(pip_args)
+
+
+def test_repeated_index_options_keep_each_flag_paired_with_its_value(tmp_path):
+    from flyte._internal.runtime.resources_serde import get_apple_silicon_execution_env
+
+    shared = "--extra-index-url https://download.pytorch.org/whl/cpu\n--pre\n"
+    (tmp_path / "common.txt").write_text(shared)
+    (tmp_path / "a.txt").write_text(shared + "-r common.txt\ntorch\n")
+    (tmp_path / "b.txt").write_text(shared + "torchvision\n")
+    image = (
+        flyte.Image.from_debian_base()
+        .with_requirements(tmp_path / "a.txt")
+        .with_requirements(tmp_path / "b.txt")
+        .with_pip_packages("torchaudio", extra_index_urls=["https://download.pytorch.org/whl/cpu"], pre=True)
+    )
+    env = get_apple_silicon_execution_env(flyte.Resources(gpu="AppleSilicon"), image, None)
+    assert json.loads(env["_F_APPLE_SILICON_HOST_PIP_ARGS"]) == [
+        "--extra-index-url",
+        "https://download.pytorch.org/whl/cpu",
+        "--prerelease",
+        "allow",
+    ]
 
 
 def test_a_remote_override_keeps_the_task_on_the_mac():

@@ -9,10 +9,12 @@ if TYPE_CHECKING:
     from flyte._image import Image
 
 ACCELERATOR_DEVICE_MAP = {
+    "A2": "nvidia-a2",
     "A100": "nvidia-tesla-a100",
     "A100_80G": "nvidia-a100-80gb",
     "A100 80G": "nvidia-a100-80gb",
     "H100": "nvidia-tesla-h100",
+    "H200": "nvidia-h200",
     "A10": "nvidia-a10",
     "A10G": "nvidia-a10g",
     "A100G": "nvidia-a100g",
@@ -27,6 +29,10 @@ ACCELERATOR_DEVICE_MAP = {
     "RTX_PRO_6000": "nvidia-rtx-pro-6000",
     "RTX PRO 6000": "nvidia-rtx-pro-6000",
     "T4": "nvidia-tesla-t4",
+    "T4g": "nvidia-tesla-t4g",
+    "B200": "nvidia-b200",
+    "B300": "nvidia-b300",
+    "GB10": "nvidia-gb10",
     "V100": "nvidia-tesla-v100",
     "V5E": "tpu-v5-lite-podslice",
     "V5P": "tpu-v5p-slice",
@@ -231,14 +237,19 @@ def _image_host_requirements(image: object) -> Tuple[List[str], List[str]]:
     pip_args: List[str] = []
     skipped: List[str] = []
 
+    def add_arg(flag: str, value: str) -> None:
+        # pip_args is a flat list of (flag, value) pairs; dedupe whole pairs so a repeated option never
+        # leaves a flag without its value.
+        if (flag, value) not in zip(pip_args[::2], pip_args[1::2]):
+            pip_args.extend([flag, value])
+
     def add_options(layer: PipOption) -> None:
         if layer.index_url and "--index-url" not in pip_args:
-            pip_args.extend(["--index-url", layer.index_url])
+            add_arg("--index-url", layer.index_url)
         for url in layer.extra_index_urls or ():
-            if url not in pip_args:
-                pip_args.extend(["--extra-index-url", url])
-        if layer.pre and "--prerelease" not in pip_args:
-            pip_args.extend(["--prerelease", "allow"])
+            add_arg("--extra-index-url", url)
+        if layer.pre:
+            add_arg("--prerelease", "allow")
         if layer.extra_args:
             skipped.append(f"pip extra_args {layer.extra_args!r}")
 
@@ -247,7 +258,8 @@ def _image_host_requirements(image: object) -> Tuple[List[str], List[str]]:
             if isinstance(layer, Requirements):
                 reqs, opts = _parse_requirements_file(Path(layer.file))
                 packages.extend(reqs)
-                pip_args.extend(o for o in opts if o not in pip_args or o.startswith("--"))
+                for flag, value in zip(opts[::2], opts[1::2]):
+                    add_arg(flag, value)
                 add_options(layer)
             elif isinstance(layer, PipPackages):
                 packages.extend(layer.packages or ())
@@ -339,20 +351,26 @@ def _script_dependencies(script: Path) -> List[str]:
 
 
 def _load_toml(text: str) -> dict:
-    try:
-        import tomllib
-    except ImportError:  # Python 3.10
-        raise ValueError("reading pyproject metadata needs Python 3.11+")
+    import tomllib
+
     return tomllib.loads(text)
 
 
 def _without_flyte(packages: List[str]) -> List[str]:
-    """Drop flyte itself: the host environment gets the host's own flyte."""
+    """
+    Drop flyte itself: the host environment gets the host's own flyte. The asyncssh the default image installs
+    alongside flyte (its `ssh` extra, for ssh debug in the pod) goes with it.
+    """
     from packaging.requirements import InvalidRequirement, Requirement
     from packaging.utils import canonicalize_name
 
+    from flyte._image import _ssh_extra_requirements
+
+    ssh_requirements = _ssh_extra_requirements()
     out = []
     for spec in packages:
+        if spec in ssh_requirements:
+            continue
         try:
             if canonicalize_name(Requirement(spec).name) == "flyte":
                 continue

@@ -23,6 +23,20 @@ _RELATION_SUPPORTED = "relation" in run_pb2.RunSpec.DESCRIPTOR.fields_by_name
 needs_relation = pytest.mark.skipif(not _RELATION_SUPPORTED, reason="flyteidl2 build lacks RunSpec.relation")
 
 
+def _record_upload_queues(mock_dataproxy) -> list:
+    """Record the upload queue (`flyte._upload_queue`) current at each upload_inputs call."""
+    from flyte._upload_queue import current_upload_queue
+
+    queues: list = []
+
+    def _side_effect(*args, **kwargs):
+        queues.append(current_upload_queue())
+        return mock.DEFAULT
+
+    mock_dataproxy.upload_inputs.side_effect = _side_effect
+    return queues
+
+
 def _mock_client_with_run():
     """Mock client whose create_run captures the request and get_action_data returns prior inputs."""
     mock_client = MagicMock()
@@ -531,3 +545,160 @@ async def test_rerun_unspecified_source_ephemeral_template_regenerates_sys_path(
     envs = {kv.key: kv.value for kv in req.run_spec.envs.values}
     assert "./src" in envs["_F_SYS_PATH"].split(":")
     assert "./stale" not in envs["_F_SYS_PATH"]
+
+
+# --- Queue-aware uploads (RUN-70) -------------------------------------------------------------
+#
+# A run's inputs.pb must live in the bucket of the cluster pool its queue maps to. A rerun that
+# moves to another queue cannot reuse the source run's inputs URI (it points into the source
+# pool's bucket); it reads the inputs back and uploads them again via the new queue.
+
+
+def _missing_outputs_client():
+    """Mock client for the --allow-missing-outputs path: outputs gone, inputs URI still known."""
+    from connectrpc.code import Code
+    from connectrpc.errors import ConnectError
+
+    mock_client, mock_run_service, mock_dataproxy, prior_inputs = _mock_client_with_run()
+    mock_dataproxy.get_action_data.side_effect = ConnectError(
+        Code.NOT_FOUND, "object 's3://b/metadata/v2/p/d/r1/a0/1/outputs.pb' not found"
+    )
+    mock_run_service.get_action_data_u_r_is.return_value = run_service_pb2.GetActionDataURIsResponse(
+        inputs_uri="s3://b/metadata/v2/p/d/r1/a0/inputs.pb", outputs_uri=""
+    )
+    return mock_client, mock_run_service, mock_dataproxy, prior_inputs
+
+
+@pytest.mark.asyncio
+async def test_rerun_missing_source_outputs_reuploads_inputs_when_the_queue_changes():
+    from flyte._internal.runtime.convert import Inputs
+
+    mock_client, mock_run_service, mock_dataproxy, prior_inputs = _missing_outputs_client()
+    await _init_for_testing(client=mock_client, project="test", domain="test")
+
+    with (
+        mock.patch("flyte.remote._run.RunDetails") as RD,
+        mock.patch("flyte._internal.runtime.io.load_inputs", new=AsyncMock(return_value=Inputs(prior_inputs))) as load,
+    ):
+        RD.get.aio = AsyncMock(return_value=_fake_prior_run())  # source run's queue is "orig"
+        upload_queues = _record_upload_queues(mock_dataproxy)
+        await flyte.with_runcontext(mode="remote", queue="gpu").rerun.aio("r1", allow_missing_source_outputs=True)
+
+    load.assert_awaited_once_with("s3://b/metadata/v2/p/d/r1/a0/inputs.pb")
+    mock_dataproxy.upload_inputs.assert_called_once()
+    upload = mock_dataproxy.upload_inputs.call_args
+    assert upload_queues == ["gpu"]
+    assert upload.args[0].inputs == prior_inputs
+    req: run_service_pb2.CreateRunRequest = mock_run_service.create_run.call_args[0][0]
+    assert req.run_spec.queue == "gpu"
+    # The freshly uploaded blob, not the source run's URI.
+    assert req.offloaded_input_data.uri == "s3://b/inputs"
+
+
+@pytest.mark.asyncio
+async def test_rerun_missing_source_outputs_same_queue_keeps_reusing_the_inputs_uri():
+    mock_client, mock_run_service, mock_dataproxy, _ = _missing_outputs_client()
+    await _init_for_testing(client=mock_client, project="test", domain="test")
+
+    with (
+        mock.patch("flyte.remote._run.RunDetails") as RD,
+        mock.patch("flyte._internal.runtime.io.load_inputs") as load,
+    ):
+        RD.get.aio = AsyncMock(return_value=_fake_prior_run())
+        await flyte.with_runcontext(mode="remote", queue="orig").rerun.aio("r1", allow_missing_source_outputs=True)
+
+    load.assert_not_called()
+    mock_dataproxy.upload_inputs.assert_not_called()
+    req: run_service_pb2.CreateRunRequest = mock_run_service.create_run.call_args[0][0]
+    assert req.run_spec.queue == "orig"
+    assert req.offloaded_input_data.uri == "s3://b/metadata/v2/p/d/r1/a0/inputs.pb"
+
+
+@pytest.mark.asyncio
+async def test_rerun_uploads_inputs_via_the_effective_queue():
+    """The ordinary rerun re-uploads the fetched inputs; the upload is routed by the run's queue
+    (the inherited one by default, the override when given)."""
+    mock_client, _, mock_dataproxy, _ = _mock_client_with_run()
+    await _init_for_testing(client=mock_client, project="test", domain="test")
+
+    queues = _record_upload_queues(mock_dataproxy)
+    with mock.patch("flyte.remote._run.RunDetails") as RD:
+        RD.get.aio = AsyncMock(return_value=_fake_prior_run())
+        await flyte.with_runcontext(mode="remote").rerun.aio("r1")
+        await flyte.with_runcontext(mode="remote", queue="gpu").rerun.aio("r1")
+
+    assert queues == ["orig", "gpu"]
+
+
+def _with_context(inputs: task_common_pb2.Inputs, **context: str) -> task_common_pb2.Inputs:
+    inputs.context.extend(literals_pb2.KeyValuePair(key=k, value=v) for k, v in context.items())
+    return inputs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recover", [False, True])
+async def test_rerun_of_a_fork_drops_the_overrides_key(recover):
+    """A fork's overrides belong to that fork: rerunning or recovering it does not carry them."""
+    from flyte._internal.runtime.convert import ACTION_OVERRIDES_CONTEXT_KEY
+
+    mock_client, _mock_run_service, mock_dataproxy, prior_inputs = _mock_client_with_run()
+    await _init_for_testing(client=mock_client, project="test", domain="test")
+    forked = _with_context(prior_inputs, team="ml", **{ACTION_OVERRIDES_CONTEXT_KEY: "s3://b/fork.pb"})
+    mock_dataproxy.get_action_data.return_value = dataproxy_service_pb2.GetActionDataResponse(inputs=forked)
+
+    with mock.patch("flyte.remote._run.RunDetails") as RD:
+        RD.get.aio = AsyncMock(return_value=_fake_prior_run())
+        await flyte.with_runcontext(mode="remote").rerun.aio("r1", recover=recover)
+
+    context = {kv.key: kv.value for kv in mock_dataproxy.upload_inputs.call_args[0][0].inputs.context}
+    assert context == {"team": "ml"}
+
+
+@pytest.mark.asyncio
+async def test_new_run_inputs_carry_only_their_own_overrides_key():
+    """What a fork client (flyteplugins-union) builds its root inputs with."""
+    from flyteidl2.common import run_pb2 as common_run_pb2
+    from flyteidl2.task import run_pb2
+
+    from flyte._internal.runtime.convert import ACTION_OVERRIDES_CONTEXT_KEY, prepare_new_run_inputs
+
+    def inputs() -> task_common_pb2.Inputs:
+        return _with_context(task_common_pb2.Inputs(), team="ml", **{ACTION_OVERRIDES_CONTEXT_KEY: "s3://b/fork.pb"})
+
+    plain, fork = run_pb2.RunSpec(), run_pb2.RunSpec()
+    fork.recover.fork = True
+    offloaded = common_run_pb2.OffloadedInputData(uri="s3://b/inputs.pb")
+
+    out, _ = await prepare_new_run_inputs(inputs(), None, fork, "s3://b/new.pb")
+    assert [(kv.key, kv.value) for kv in out.context] == [
+        ("team", "ml"),
+        (ACTION_OVERRIDES_CONTEXT_KEY, "s3://b/new.pb"),
+    ]
+    out, _ = await prepare_new_run_inputs(inputs(), None, plain)
+    assert [kv.key for kv in out.context] == ["team"]
+
+    # Inputs held by URI are read back only when they may carry a key to set or drop.
+    with mock.patch("flyte._internal.runtime.io.load_inputs", new=AsyncMock()) as load:
+        load.return_value.proto_inputs = inputs()
+        assert await prepare_new_run_inputs(None, offloaded, plain) == (None, offloaded)
+        load.assert_not_called()
+        for spec, uri in ((fork, None), (plain, "s3://b/new.pb")):
+            out, still_offloaded = await prepare_new_run_inputs(None, offloaded, spec, uri)
+            assert still_offloaded is None
+            assert {kv.key: kv.value for kv in out.context}.get(ACTION_OVERRIDES_CONTEXT_KEY) == uri
+
+
+def test_overlay_named_literals():
+    from flyte._internal.runtime.convert import overlay_named_literals
+
+    def lits(**values: int) -> list[task_common_pb2.NamedLiteral]:
+        return [
+            task_common_pb2.NamedLiteral(
+                name=k,
+                value=literals_pb2.Literal(scalar=literals_pb2.Scalar(primitive=literals_pb2.Primitive(integer=v))),
+            )
+            for k, v in values.items()
+        ]
+
+    merged = overlay_named_literals(lits(x=1, y=2), lits(z=9, y=20))
+    assert [(lit.name, lit.value.scalar.primitive.integer) for lit in merged] == [("x", 1), ("y", 20), ("z", 9)]
