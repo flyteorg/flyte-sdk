@@ -18,7 +18,7 @@ from flyte._logging import logger
 if TYPE_CHECKING:
     from types import FunctionType
 
-    from flyteidl2.core import literals_pb2
+    from flyteidl2.core import literals_pb2, types_pb2
 
     from flyte._checkpoint import Checkpoint
     from flyte._internal.image_cache import ImageCache
@@ -218,10 +218,52 @@ class RawDataPath:
         return remote_path
 
 
+# The control plane stores group names in a VARCHAR(255) column; longer names fail to record and
+# stall status replication for every run on the shard, so reject them before they leave the SDK.
+MAX_GROUP_NAME_LENGTH = 255
+
+
 @rich.repr.auto
 @dataclass(frozen=True)
 class GroupData:
     name: str
+
+    def __post_init__(self):
+        if len(self.name) > MAX_GROUP_NAME_LENGTH:
+            raise ValueError(
+                f"Group name is {len(self.name)} characters long, but the maximum is {MAX_GROUP_NAME_LENGTH}: "
+                f"{self.name[:40]!r}..."
+            )
+
+
+class CallCounter:
+    """Numbers identical sub-action calls made from one action scope: `foo(); foo(); foo()` → 1, 2, 3.
+
+    The sequence disambiguates identical calls in a deterministic sub-action name. A TaskContext owns
+    one, and the TaskContext is built fresh for every action attempt, so numbering always starts from
+    zero — even in a reusable container where one controller outlives many actions and retries.
+    Controllers are the only callers.
+    """
+
+    __slots__ = ("_counts",)
+
+    def __init__(self) -> None:
+        self._counts: Dict[str, int] = {}
+
+    def next(self, call_key: str) -> int:
+        """Return the next sequence number for *call_key*, starting at 1.
+
+        `call_key` should combine the task identity, the inputs hash, and the group (every component that
+        is folded into the action name) so that concurrent calls producing different names never share a
+        count — sequence assignment (and therefore action names) then stays independent of event-loop
+        scheduling order. Calls that do share a count are byte-identical, same-group, and interchangeable.
+        """
+        seq = self._counts.get(call_key, 0) + 1
+        self._counts[call_key] = seq
+        return seq
+
+    def __repr__(self) -> str:
+        return f"CallCounter({self._counts})"
 
 
 @rich.repr.auto
@@ -269,6 +311,11 @@ class TaskContext:
     in_driver_literal_conversion: bool = False
     run_start_time: Optional[datetime] = field(default_factory=lambda: datetime.now(timezone.utc))
     task_action: ActionID | None = None
+    #: Numbers sub-action calls launched from `action`; controllers call `_call_counter.next(call_key)`.
+    #: Living on the context rather than the process-wide controller means every attempt starts from zero,
+    #: even when a reusable container runs many actions and retries through one controller.
+    #: replace() shares it, except when `action` changes.
+    _call_counter: CallCounter = field(default_factory=CallCounter, repr=False, compare=False)
 
     def __post_init__(self):
         # Pin task_action to the running task's action by default. @trace swaps `action` per trace scope,
@@ -277,6 +324,9 @@ class TaskContext:
             object.__setattr__(self, "task_action", self.action)
 
     def replace(self, **kwargs) -> TaskContext:
+        # A new action (e.g. a @trace scope) numbers its own sub-actions; same-action copies (groups) share.
+        if "action" in kwargs and kwargs["action"] != self.action:
+            kwargs.setdefault("_call_counter", CallCounter())
         if "data" in kwargs:
             rec_data = kwargs.pop("data")
             if rec_data is None:
@@ -311,6 +361,8 @@ class TaskContext:
         `flyte.Checkpoint.save_sync`.
         For a **single raw blob**, pass `bytes` to save; after a successful load, the blob is at
         `checkpoint.path / "payload"` when the remote object is not a tarball.
+        Load prefers this attempt's own checkpoint, left by an earlier run of the same attempt (a JobSet
+        restart, or a gang Kueue preempted and readmitted), and otherwise uses the previous attempt's.
         """
         from flyte._checkpoint import CHECKPOINT_CACHE_KEY
         from flyte._checkpoint import Checkpoint as CheckpointCls
@@ -327,15 +379,7 @@ class TaskContext:
             return cached
         prev = cps.prev_checkpoint_path
         prev_n = prev.strip() if prev else None
-        src = prev_n or None
-        # JobSet (clustered) whole-set restarts recreate pods from the same template, so the
-        # backend-templated prev path can never point at a checkpoint saved by an earlier restart
-        # attempt — that attempt saved to THIS attempt's own checkpoint_path. Load from it instead.
-        # JOBSET_RESTART_ATTEMPT is only ever set on jobset pods; regular tasks are unaffected.
-        restart = self.restart_attempt
-        if restart is not None and restart > 0:
-            src = str(dest).strip()
-        cp = CheckpointCls(str(dest).strip(), src)
+        cp = CheckpointCls(str(dest).strip(), prev_n or None)
         self.data[CHECKPOINT_CACHE_KEY] = cp
         return cp
 
@@ -503,6 +547,10 @@ class NativeInterface:
     # remote form.
     _remote_defaults: Optional[Dict[str, literals_pb2.Literal]] = field(default=None, repr=False)
 
+    # The registered literal types of a remote task's inputs. When set, an input's value can choose its own type
+    # instead of the type rebuilt from the registered schema (see `flyte.types._interface.infer_type_from_value`).
+    _remote_input_types: Optional[Dict[str, types_pb2.LiteralType]] = field(default=None, repr=False)
+
     has_default: ClassVar[Type[_has_default]] = _has_default  # This can be used to indicate if a specific input
 
     # has a default value or not, in the case when the default value is not known. An example would be remote tasks.
@@ -536,6 +584,7 @@ class NativeInterface:
         inputs: Dict[str, Tuple[Type, Type[_has_default] | Type[inspect._empty]]],
         outputs: Dict[str, Type],
         default_inputs: Optional[Dict[str, literals_pb2.Literal]] = None,
+        input_literal_types: Optional[Dict[str, types_pb2.LiteralType]] = None,
     ) -> NativeInterface:
         """
         Create a new NativeInterface from the given types. This is used to create a native interface for the task.
@@ -544,6 +593,7 @@ class NativeInterface:
             inputs: A dictionary of input names and their types and a value indicating if they have a default value.
             outputs: A dictionary of output names and their types.
             default_inputs: Optional dictionary of default inputs for remote tasks.
+            input_literal_types: Optional dictionary of the registered literal types of a remote task's inputs.
 
         Returns:
             A NativeInterface object with the given inputs and outputs.
@@ -551,7 +601,12 @@ class NativeInterface:
         for k, v in inputs.items():
             if v[1] is cls.has_default and (default_inputs is None or k not in default_inputs):
                 raise ValueError(f"Input {k} has a default value but no default input provided for remote task.")
-        return cls(inputs=inputs, outputs=outputs, _remote_defaults=default_inputs)
+        return cls(
+            inputs=inputs,
+            outputs=outputs,
+            _remote_defaults=default_inputs,
+            _remote_input_types=input_literal_types,
+        )
 
     @classmethod
     def from_callable(cls, func: Callable) -> NativeInterface:

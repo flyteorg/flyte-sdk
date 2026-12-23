@@ -7,17 +7,17 @@ use tonic::{body::BoxBody, transport::Channel};
 use tower::{Layer, Service, ServiceExt};
 use tracing::{error, warn};
 
-use super::client_credentials::ClientCredentialsAuthenticator;
+use super::authenticator::Authenticator;
 
 /// Tower layer that adds authentication to gRPC requests
 #[derive(Clone)]
 pub struct AuthLayer {
-    authenticator: Arc<ClientCredentialsAuthenticator>,
+    authenticator: Arc<Authenticator>,
     channel: Channel,
 }
 
 impl AuthLayer {
-    pub fn new(authenticator: Arc<ClientCredentialsAuthenticator>, channel: Channel) -> Self {
+    pub fn new(authenticator: Arc<Authenticator>, channel: Channel) -> Self {
         Self {
             authenticator,
             channel,
@@ -41,7 +41,7 @@ impl<S> Layer<S> for AuthLayer {
 #[derive(Clone)]
 pub struct AuthService<S> {
     inner: S,
-    authenticator: Arc<ClientCredentialsAuthenticator>,
+    authenticator: Arc<Authenticator>,
     channel: Channel,
 }
 
@@ -81,7 +81,10 @@ where
             match authenticator.get_credentials(channel.clone()).await {
                 Ok(creds) => {
                     let header_key = authenticator.get_header_key().await;
-                    let token_value = format!("Bearer {}", creds.access_token);
+                    let token_value = format!(
+                        "Bearer {}",
+                        authenticator.bearer_token(&creds, request.headers())
+                    );
 
                     warn!("Adding auth header: {}", header_key);
 
