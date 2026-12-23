@@ -21,6 +21,8 @@ from flyte.remote._client.auth._interceptors.auth import (
 from flyte.remote._client.auth._interceptors.default_metadata import (
     DefaultMetadataInterceptor,
     _generate_request_id,
+    reset_client_metadata,
+    set_client_metadata,
 )
 from flyte.remote._client.auth._interceptors.retry import (
     RetryServerStreamInterceptor,
@@ -127,6 +129,57 @@ class TestDefaultMetadataInterceptor:
         headers["x-request-id"] = "caller-correlation-id"
         await interceptor.on_start(ctx)
         assert headers["x-request-id"] == "caller-correlation-id"
+
+    @pytest.mark.asyncio
+    async def test_injects_default_sdk_client_metadata(self):
+        interceptor = DefaultMetadataInterceptor()
+        ctx, headers = _make_ctx_mock()
+        await interceptor.on_start(ctx)
+        assert headers["x-flyte-client"] == "sdk"
+        assert headers["x-flyte-sdk-version"]
+        assert "x-flyte-command" not in headers
+
+    @pytest.mark.asyncio
+    async def test_injects_cli_client_metadata_and_resets(self):
+        interceptor = DefaultMetadataInterceptor()
+        tokens = set_client_metadata("cli", "run")
+        try:
+            ctx, headers = _make_ctx_mock()
+            await interceptor.on_start(ctx)
+            assert headers["x-flyte-client"] == "cli"
+            assert headers["x-flyte-sdk-version"]
+            assert headers["x-flyte-command"] == "run"
+        finally:
+            reset_client_metadata(tokens)
+
+        ctx2, headers2 = _make_ctx_mock()
+        await interceptor.on_start(ctx2)
+        assert headers2["x-flyte-client"] == "sdk"
+        assert "x-flyte-command" not in headers2
+
+    @pytest.mark.asyncio
+    async def test_rejects_unsafe_client_metadata_values(self):
+        interceptor = DefaultMetadataInterceptor()
+        tokens = set_client_metadata("user@example.com", "/path/to/secret.py")
+        try:
+            ctx, headers = _make_ctx_mock()
+            await interceptor.on_start(ctx)
+            assert headers["x-flyte-client"] == "sdk"
+            assert "x-flyte-command" not in headers
+        finally:
+            reset_client_metadata(tokens)
+
+    @pytest.mark.asyncio
+    async def test_preserves_caller_client_metadata_headers(self):
+        interceptor = DefaultMetadataInterceptor()
+        ctx, headers = _make_ctx_mock()
+        headers["x-flyte-client"] = "custom-client"
+        headers["x-flyte-sdk-version"] = "9.9.9"
+        headers["x-flyte-command"] = "deploy"
+        await interceptor.on_start(ctx)
+        assert headers["x-flyte-client"] == "custom-client"
+        assert headers["x-flyte-sdk-version"] == "9.9.9"
+        assert headers["x-flyte-command"] == "deploy"
 
 
 def _make_mock_authenticator(headers=None):

@@ -105,6 +105,15 @@ class RootGroup(LazyGroup):
     """
 
     def invoke(self, ctx: click.Context):
+        from flyte.remote._client.auth._interceptors.default_metadata import (
+            reset_client_metadata,
+            set_client_metadata,
+        )
+
+        # Resolve the top-level subcommand name (if any) without reading user arguments.
+        candidate = ctx.protected_args[0] if ctx.protected_args else None
+        subcommand = candidate if candidate in _COMMANDS else None
+        tokens = set_client_metadata("cli", subcommand)
         try:
             return super().invoke(ctx)
         except click.NoSuchOption as e:
@@ -112,6 +121,8 @@ class RootGroup(LazyGroup):
             if hint is None:
                 raise
             raise click.UsageError(hint, ctx=e.ctx) from e
+        finally:
+            reset_client_metadata(tokens)
 
     def _misplaced_option_hint(self, ctx: click.Context, e: click.NoSuchOption) -> str | None:
         name = e.option_name
