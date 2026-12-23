@@ -473,7 +473,10 @@ class AuthorizationClient(object):
         if resp.status_code != _StatusCodes.OK:
             raise AccessTokenNotFoundError(f"Non-200 returned from refresh token endpoint {resp.status_code}")
 
-        return await self._credentials_from_response(resp)
+        refreshed = await self._credentials_from_response(resp)
+        # A server that doesn't rotate refresh tokens leaves the current one valid (RFC 6749 section 6).
+        refreshed.refresh_token = refreshed.refresh_token or credentials.refresh_token
+        return refreshed
 
 
 class OAuthCallbackHandler:
