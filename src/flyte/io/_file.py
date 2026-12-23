@@ -21,9 +21,11 @@ from typing import (
     Type,
     Union,
 )
+from urllib.parse import unquote
 
 import aiofiles
 from flyteidl2.core import literals_pb2, types_pb2
+from fsspec.core import url_to_fs
 from fsspec.utils import get_protocol
 from mashumaro.types import SerializableType
 from pydantic import BaseModel, Field, PrivateAttr, model_validator
@@ -74,6 +76,19 @@ async def _upload_hashed(
         return path, src_wrapper.result()
 
 
+def _to_local_path(path: str) -> str:
+    """
+    Turn a `file://` URI into a path that `open()` and `shutil` accept; leave plain paths untouched.
+
+    fsspec resolves Windows drive letters too (`file:///C:/data/x.txt` -> `C:/data/x.txt`) but keeps
+    percent-escapes, so decode them (`My%20Dir` -> `My Dir`), matching what `Path.as_uri()` produces.
+    """
+    if path.startswith("file://"):
+        _, local = url_to_fs(path)
+        return unquote(local)
+    return path
+
+
 # Type variable for the file format. Defaults to Any (PEP 696) so that calls that
 # cannot bind the format — e.g. `File(path=...)` or `File.new_remote()` — type-check
 # without an explicit annotation on the assignment target.
@@ -97,7 +112,11 @@ def guess_content_type(local_path: Union[str, Path]) -> Optional[str]:
     """
     import mimetypes
 
-    content_type, encoding = mimetypes.guess_type(str(local_path))
+    # Built-in table first, so the Windows registry cannot override common types.
+    # Fall back to the OS lookup for types it lacks, e.g. `.webp` before Python 3.13.
+    content_type, encoding = mimetypes.MimeTypes().guess_type(str(local_path))
+    if content_type is None:
+        content_type, encoding = mimetypes.guess_type(str(local_path))
     return None if encoding else content_type
 
 
@@ -818,24 +837,21 @@ class File(BaseModel, Generic[T], SerializableType):
             if has_trailing_sep:
                 local_path = local_path + os.sep
 
+            # If it's a directory or ends with separator, download into it using the remote file name
+            local_path_obj = Path(local_path)
+            if local_path.endswith(os.sep) or (local_path_obj.exists() and local_path_obj.is_dir()):
+                remote_filename = Path(self.path).name
+                local_path = str(local_path_obj / remote_filename)
+
         fs = storage.get_underlying_filesystem(path=self.path)
 
         # If it's already a local file, just copy it
         if "file" in fs.protocol:
-            # Apply directory logic for local-to-local copies
-            local_path_for_copy = local_path
-            if isinstance(local_path, str):
-                local_path_obj = Path(local_path)
-                # Check if it's a directory or ends with separator
-                if local_path.endswith(os.sep) or (local_path_obj.exists() and local_path_obj.is_dir()):
-                    remote_filename = Path(self.path).name
-                    local_path_for_copy = str(local_path_obj / remote_filename)
-
             # Ensure parent directory exists
-            Path(local_path_for_copy).parent.mkdir(parents=True, exist_ok=True)
+            Path(local_path).parent.mkdir(parents=True, exist_ok=True)
 
-            shutil.copy2(self.path, local_path_for_copy)
-            return str(local_path_for_copy)
+            shutil.copy2(self.path, local_path)
+            return str(local_path)
 
         # Otherwise download from remote using sync functionality
         fs.get(self.path, local_path)
@@ -935,6 +951,7 @@ class File(BaseModel, Generic[T], SerializableType):
             if remote_destination is None:
                 path = str(Path(local_path).absolute())
             else:
+                remote_path = _to_local_path(remote_path)
                 if hash_method_obj:
                     with open(local_path, "rb") as src:
                         with open(remote_path, "wb") as dst:
@@ -1057,6 +1074,7 @@ class File(BaseModel, Generic[T], SerializableType):
                 path = str(Path(local_path).absolute())
             else:
                 # Otherwise, actually make a copy of the file
+                remote_path = _to_local_path(remote_path)
                 async with aiofiles.open(local_path, "rb") as src:
                     async with aiofiles.open(remote_path, "wb") as dst:
                         if hash_method:
