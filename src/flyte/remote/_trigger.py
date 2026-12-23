@@ -16,7 +16,7 @@ from flyte._internal.runtime import trigger_serde
 from flyte._sentry import track_operation
 from flyte.syncify import syncify, syncify_compat
 
-from ._common import ToJSONMixin
+from ._common import ToJSONMixin, effective_batch_size
 from ._task import Task, TaskDetails
 
 
@@ -251,9 +251,19 @@ class Trigger(ToJSONMixin):
         cls, task_name: str | None = None, task_version: str | None = None, limit: int = 100
     ) -> AsyncIterator[Trigger]:
         """
-        List all triggers associated with a specific task or all tasks if no task name is provided.
+        List triggers associated with a specific task or all tasks if no task name is provided.
+
+        Args:
+            task_name: If provided, only triggers for this task are returned.
+            task_version: If provided alongside `task_name`, only triggers for this task version are returned.
+            limit: Maximum number of triggers to return.
+
+        Returns:
+            An iterator of triggers.
         """
         ensure_client()
+        if limit <= 0:
+            return
         cfg = get_init_config()
         token = None
         task_name_id = None
@@ -281,14 +291,16 @@ class Trigger(ToJSONMixin):
                 name=cfg.project,
             )
 
-        while True:
+        batch_size = effective_batch_size(cfg)
+        remaining = limit
+        while remaining > 0:
             resp = await get_client().trigger_service.list_triggers(
                 request=trigger_service_pb2.ListTriggersRequest(
                     project_id=project_id,
                     task_id=task_id,
                     task_name=task_name_id,
                     request=list_pb2.ListRequest(
-                        limit=limit,
+                        limit=min(batch_size, remaining),
                         token=token,
                     ),
                 )
@@ -296,6 +308,9 @@ class Trigger(ToJSONMixin):
             token = resp.token
             for r in resp.triggers:
                 yield cls(r)
+                remaining -= 1
+                if remaining == 0:
+                    return
             if not token:
                 break
 
