@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import threading
+import time
 from asyncio import Event
 from typing import Awaitable, Coroutine, Optional, cast
 
@@ -19,16 +19,28 @@ from google.protobuf.wrappers_pb2 import StringValue
 
 import flyte.errors
 from flyte._logging import log, logger
+from flyte._utils.helpers import jittered
 
 from ._action import Action
 from ._informer import InformerCache
-from ._service_protocol import ActionsService, ClientSet, QueueService, StateService
+from ._service_protocol import (
+    ACTIONS_SERVICE_CHECK_ENV_VAR,
+    ActionsService,
+    ClientSet,
+    QueueService,
+    StateService,
+)
 
 # A request that dies at its client-side deadline may be riding a dead pooled connection
 # (a severed NAT/conntrack flow drops packets without RST, so the transport keeps reusing
 # the connection and every request on it hangs). After this many launch timeouts in a row,
 # the controller replaces the HTTP client so the next attempt opens a fresh connection.
 _LAUNCH_TIMEOUTS_BEFORE_NEW_CONNECTION = 3
+
+
+def _trace_record_unconfirmed(reason: str) -> dict[str, str]:
+    """Log fields that count a trace the server has not confirmed, in the form `flyte._metrics` emits."""
+    return {"metric_type": "counter", "metric_name": "trace_record_unconfirmed", "reason": reason}
 
 
 def _actions_metadata(action: Action) -> dict[str, str]:
@@ -87,7 +99,8 @@ class Controller:
         self._failure_event: Event | None = None
         self._enqueue_timeout = enqueue_timeout_sec
         self._consecutive_launch_timeouts = 0
-        self._informer_start_wait_timeout = thread_wait_timeout_sec
+        # How long to wait for an informer's first sync; a lookup made after it expires reads an unsynced cache.
+        self._informer_start_wait_timeout = float(os.getenv("_F_INFORMER_SYNC_TIMEOUT", thread_wait_timeout_sec))
         max_qps = int(os.getenv("_F_MAX_QPS", "100"))
         self._rate_limiter = AsyncLimiter(max_qps, 1.0)
 
@@ -121,6 +134,12 @@ class Controller:
     async def start_action(self, action: Action) -> None:
         """Submit a resource without waiting for completion. Returns immediately after enqueue."""
         await self._run_coroutine_in_controller_thread(self._bg_submit_action(action))
+
+    @log
+    async def wait_for_action_ready(self, action: Action) -> Action:
+        """Wait until a started action has an address, or goes terminal first. Unlike wait_for_action, the action
+        stays in the informer cache, because it is still running."""
+        return await self._run_coroutine_in_controller_thread(self._bg_wait_for_action_ready(action))
 
     @log
     async def wait_for_action(self, action: Action) -> Action:
@@ -240,17 +259,10 @@ class Controller:
         # We will wait for this to signal that the thread is ready
         # Signal the main thread that we're ready
         logger.debug("Background thread initialization complete")
-        if sys.version_info >= (3, 11):
-            async with asyncio.TaskGroup() as tg:
-                for i in range(self._workers):
-                    tg.create_task(self._bg_run(f"worker-{i}"))
-                self._thread_ready.set()
-        else:
-            tasks = []
+        async with asyncio.TaskGroup() as tg:
             for i in range(self._workers):
-                tasks.append(asyncio.create_task(self._bg_run(f"worker-{i}")))
+                tg.create_task(self._bg_run(f"worker-{i}"))
             self._thread_ready.set()
-            await asyncio.gather(*tasks)
 
     def _bg_thread_target(self):
         """Target function for the controller thread that creates and manages its own event loop"""
@@ -335,14 +347,32 @@ class Controller:
         # run for hours, so they wait without a timeout.
         if action.type == "trace":
             _trace_timeout = float(os.getenv("_F_TRACE_COMPLETION_TIMEOUT", "60"))
-            try:
-                await asyncio.wait_for(informer.wait_for_action_completion(action.name), timeout=_trace_timeout)
-            except asyncio.TimeoutError:
-                logger.warning(
-                    f"{threading.current_thread().name} Trace completion wait timed out after {_trace_timeout}s "
-                    f"for {action.name}, continuing anyway"
-                )
-                await informer.fire_completion_event(action.name)
+            # An unlaunched trace is waited for as long as the launch's own retries can take. Retries on
+            # ResourceExhausted have no cap of their own, so the wait needs one.
+            _launch_deadline = time.monotonic() + self._max_retries * self._max_backoff_on_err
+            while True:
+                try:
+                    await asyncio.wait_for(informer.wait_for_action_completion(action.name), timeout=_trace_timeout)
+                    break
+                except asyncio.TimeoutError:
+                    current = await informer.get(action.name)
+                    unlaunched = current is not None and not current.is_started()
+                    if unlaunched and time.monotonic() < _launch_deadline:
+                        # Not launched yet, so the server has no record and a task that exits now loses
+                        # it. The launch is still being retried: count it and keep waiting.
+                        logger.warning(
+                            f"{threading.current_thread().name} Trace {action.name} not launched after "
+                            f"{_trace_timeout}s, still retrying",
+                            extra=_trace_record_unconfirmed("launch_pending"),
+                        )
+                        continue
+                    logger.warning(
+                        f"{threading.current_thread().name} Trace completion wait timed out after {_trace_timeout}s "
+                        f"for {action.name}, continuing anyway",
+                        extra=_trace_record_unconfirmed("launch_pending") if unlaunched else None,
+                    )
+                    await informer.fire_completion_event(action.name)
+                    break
         else:
             await informer.wait_for_action_completion(action.name)
         logger.info(f"{threading.current_thread().name} Action {action.name} completed")
@@ -356,6 +386,21 @@ class Controller:
         await informer.remove(action.name)  # TODO we should not remove maybe, we should keep a record of completed?
         logger.debug(f"{threading.current_thread().name} Removed action {action.name}")
         return final_resource
+
+    async def _bg_wait_for_action_ready(self, action: Action) -> Action:
+        """Wait for an action to have an address (or go terminal) and return its current state."""
+        informer = await self._informers.get_or_create(
+            action.action_id.run,
+            action.parent_action_name,
+            self._shared_queue,
+            self._state_service,
+            fn=self._bg_handle_informer_error,
+            timeout=self._informer_start_wait_timeout,
+            actions_service=self._actions_service,
+        )
+        await informer.wait_for_action_ready(action.name)
+        current = await informer.get(action.name)
+        return current if current is not None else action
 
     async def _bg_submit_and_wait_for_action(self, action: Action) -> Action:
         """Submit a resource and await its completion, returning the final state."""
@@ -440,6 +485,8 @@ class Controller:
                 logger.debug(f"Attempting to launch action: {action.name}, actions? {bool(self._actions_service)}")
                 try:
                     if self._actions_service:
+                        from ._org_limits import CAPABILITIES_HEADER, CAPABILITY_ORG_LIMIT_EXCEEDED
+
                         await self._actions_service.enqueue(
                             actions_service_pb2.EnqueueRequest(
                                 action=actions_service_pb2.Action(
@@ -451,12 +498,25 @@ class Controller:
                                     input_uri=action.inputs_uri,
                                     run_output_base=action.run_output_base,
                                     group=action.group.name if action.group else None,
+                                    override_applied=action.override_applied,
                                 ),
                             ),
                             timeout_ms=int(self._enqueue_timeout * 1000),
-                            headers=_actions_metadata(action),
+                            headers={
+                                **_actions_metadata(action),
+                                CAPABILITIES_HEADER: CAPABILITY_ORG_LIMIT_EXCEEDED,
+                            },
                         )
                     else:
+                        if action.override_applied:
+                            # EnqueueActionRequest has no field for the flag, so the fork would run
+                            # the override without recording it on the action; fail with the reason.
+                            raise flyte.errors.RuntimeSystemError(
+                                "ActionOverrideUnsupportedError",
+                                f"Action {action.name} has an input or code override, but this controller "
+                                f"enqueues through the queue service, which cannot carry it. Overrides need the "
+                                f"actions service ({ACTIONS_SERVICE_CHECK_ENV_VAR}=1).",
+                            )
                         await self._queue_service.enqueue_action(
                             queue_service_pb2.EnqueueActionRequest(
                                 action_id=action.action_id,
@@ -503,8 +563,16 @@ class Controller:
                         logger.info(f"Action {action.name} already exists, continuing to monitor.")
                         action.mark_started()
                         return
-                    if e.code == Code.RESOURCE_EXHAUSTED:
-                        raise flyte.errors.ResourceExhaustedError(e.message) from e
+                    from ._org_limits import org_entitlement_required, org_limit_exceeded, resource_exhausted
+
+                    if (org_limit := org_limit_exceeded(e)) is not None:
+                        # The org is at a limit (e.g. max_actions_per_run): no retry can clear it.
+                        raise org_limit from e
+                    if (entitlement := org_entitlement_required(e)) is not None:
+                        # The org isn't entitled to what the action needs: no retry can clear that either.
+                        raise entitlement from e
+                    if (exhausted := resource_exhausted(e)) is not None:
+                        raise exhausted from e
                     if e.code == Code.ABORTED:
                         # The run was aborted; engine will auto-abort other in-flight actions.
                         # Surface as a system error — outer handler in _bg_run wraps and exits.
@@ -535,6 +603,10 @@ class Controller:
             informer = await self._informers.get(run_name=action.run_name, parent_action_name=action.parent_action_name)
             if informer:
                 await informer.fire_completion_event(action.name)
+        elif action.address is not None:
+            informer = await self._informers.get(run_name=action.run_name, parent_action_name=action.parent_action_name)
+            if informer:
+                await informer.fire_ready_event(action.name)
         else:
             logger.debug(f"Resource {action.name} still in progress...")
 
@@ -561,9 +633,11 @@ class Controller:
                     await self._bg_process(action)
                 except flyte.errors.ResourceExhaustedError as e:
                     action.resource_exhausted_retries += 1
-                    backoff = min(
-                        self._min_backoff_on_err * (2 ** min(action.resource_exhausted_retries - 1, 20)),
-                        self._max_backoff_on_err,
+                    backoff = jittered(
+                        min(
+                            self._min_backoff_on_err * (2 ** min(action.resource_exhausted_retries - 1, 20)),
+                            self._max_backoff_on_err,
+                        )
                     )
                     logger.warning(
                         "Resource exhausted for action %s; retrying in %.1fs (attempt %d): %s",
@@ -579,28 +653,41 @@ class Controller:
                     action.retries += 1
                     if action.retries > self._max_retries:
                         raise
-                    backoff = min(
-                        self._min_backoff_on_err * (2 ** min(action.retries - 1, 20)), self._max_backoff_on_err
+                    backoff = jittered(
+                        min(self._min_backoff_on_err * (2 ** min(action.retries - 1, 20)), self._max_backoff_on_err)
                     )
                     logger.warning(
-                        f"[{worker_id}] Backing off for {backoff} [retry {action.retries}/{self._max_retries}] "
+                        f"[{worker_id}] Backing off for {backoff:.2f}s [retry {action.retries}/{self._max_retries}] "
                         f"on action {action.name} due to error: {e}"
                     )
                     await asyncio.sleep(backoff)
                     logger.warning(f"[{worker_id}] Retrying action {action.name} after backoff")
                     await self._shared_queue.put(action)
             except Exception as e:
-                logger.error(f"[{worker_id}] Error in controller loop for {action.name}: {e}")
-                if isinstance(e, flyte.errors.SlowDownError):
-                    reason = f"retries {action.retries} / {self._max_retries} exhausted"
-                else:
-                    reason = f"non-retryable {type(e).__name__}"
-                err = flyte.errors.RuntimeSystemError(
-                    code=type(e).__name__,
-                    message=f"Controller failed for action {action.name} ({reason}): {e}",
-                    worker=worker_id,
+                org_refusal = isinstance(
+                    e, (flyte.errors.OrgLimitExceededError, flyte.errors.OrgEntitlementRequiredError)
                 )
-                err.__cause__ = e
+                if org_refusal:
+                    # Expected when a run fans out past its org's limit or entitlements: one per refused child, so not
+                    # an error.
+                    logger.warning(f"[{worker_id}] Action {action.name} refused for the org: {e}")
+                else:
+                    logger.error(f"[{worker_id}] Error in controller loop for {action.name}: {e}")
+                if org_refusal:
+                    # A user error the parent can catch, not a controller failure: wrapping it as a system error
+                    # would make the platform retry the whole parent.
+                    err: Exception = e
+                else:
+                    if isinstance(e, flyte.errors.SlowDownError):
+                        reason = f"retries {action.retries} / {self._max_retries} exhausted"
+                    else:
+                        reason = f"non-retryable {type(e).__name__}"
+                    err = flyte.errors.RuntimeSystemError(
+                        code=type(e).__name__,
+                        message=f"Controller failed for action {action.name} ({reason}): {e}",
+                        worker=worker_id,
+                    )
+                    err.__cause__ = e
                 action.set_client_error(err)
                 informer = await self._informers.get(
                     run_name=action.run_name,

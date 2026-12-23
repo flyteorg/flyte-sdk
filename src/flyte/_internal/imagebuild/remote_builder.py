@@ -5,7 +5,7 @@ import tarfile
 import tempfile
 import typing
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Optional, Tuple, cast
 from uuid import uuid4
 
@@ -114,6 +114,7 @@ class RemoteImageChecker(ImageChecker):
             from flyteidl2.imagebuilder import payload_pb2 as image_payload__pb2
 
             from flyte._initialize import _get_init_config
+            from flyte._internal.imagebuild.image_builder import _image_cache_queue
 
             cfg = _get_init_config()
             if cfg is None:
@@ -121,10 +122,14 @@ class RemoteImageChecker(ImageChecker):
             if cfg.client is None:
                 raise ValueError("remote client should not be None")
             image_id = image_definition__pb2.ImageIdentifier(name=image_name)
+            # The queue the lookup is for (set by ImageBuildEngine): the image is looked up in the
+            # registry of that queue's cluster pool, where an image built for it is pushed, rather
+            # than the project/domain default pool's. Empty looks up the default pool's.
             req = image_payload__pb2.GetImageRequest(
                 id=image_id,
                 organization=cfg.org,
                 project_id=ProjectIdentifier(organization=cfg.org, domain=cfg.domain, name=cfg.project),
+                queue=_image_cache_queue.get() or "",
             )
             # Route through the cluster-aware client so zero-trust backends resolve
             # the image lookup to the owning dataplane via SelectCluster.
@@ -143,7 +148,7 @@ class RemoteImageBuilder(ImageBuilder):
         return [RemoteImageChecker]
 
     async def build_image(
-        self, image: Image, dry_run: bool = False, wait: bool = True, force: bool = False
+        self, image: Image, dry_run: bool = False, wait: bool = True, force: bool = False, queue: str | None = None
     ) -> "ImageBuild":
         from flyte._build import ImageBuild
         from flyte._internal.image_cache import RunIdentifierData
@@ -181,6 +186,7 @@ class RemoteImageBuilder(ImageBuilder):
                 domain=cfg.domain,
                 cache_lookup_scope="project-domain",
                 overwrite_cache=force,
+                queue=queue,
             ).run.aio(entity, spec=spec, context=context, target_image=target_image),
         )
 
@@ -504,7 +510,7 @@ def _get_fully_qualified_image_name(outputs: ActionOutputs) -> str:
 def _get_build_secrets_from_image(image: Image) -> Optional[typing.List[Secret]]:
     secrets = []
     seen_secrets: typing.Set[typing.Tuple[typing.Optional[str], str]] = set()
-    DEFAULT_SECRET_DIR = Path("/etc/flyte/secrets")
+    DEFAULT_SECRET_DIR = PurePosixPath("/etc/flyte/secrets")
     for layer in image._layers:
         if (
             isinstance(layer, (PipOption, Commands, AptPackages, PixiProject, PixiScript))

@@ -273,6 +273,7 @@ class _Runner:
         log_format: LogFormat = "console",
         user_log_level: int | None = None,
         reset_root_logger: bool = False,
+        wrap_root_handlers: bool = True,
         disable_run_cache: bool = False,
         queue: Optional[str] = None,
         max_action_concurrency: int | None = None,
@@ -321,6 +322,7 @@ class _Runner:
         self._log_format = log_format
         self._user_log_level = user_log_level
         self._reset_root_logger = reset_root_logger
+        self._wrap_root_handlers = wrap_root_handlers
         self._disable_run_cache = disable_run_cache
         self._queue = queue
         self._max_action_concurrency = max_action_concurrency
@@ -398,6 +400,9 @@ class _Runner:
         project = self._project or cfg.project
         domain = self._domain or cfg.domain
 
+        if not obj.runs_in_container:
+            return await self._build_containerless_task_spec(obj)
+
         if obj.parent_env is None:
             raise ValueError("Task is not attached to an environment. Please attach the task to an environment")
 
@@ -414,7 +419,9 @@ class _Runner:
             # Seed with the cache transported from the launching run (if we're inside a task
             # pod) so already-built environments reuse their pushed URIs instead of being
             # re-resolved in-cluster. No-op on the driver.
-            image_cache = await build_images.aio(parent_env, seed_cache=_ambient_image_cache())
+            image_cache = await build_images.aio(
+                parent_env, seed_cache=_ambient_image_cache(), queue=self._effective_queue(obj) or None
+            )
         else:
             image_cache = None
 
@@ -489,6 +496,39 @@ class _Runner:
         task_spec = translate_task_to_wire(obj, s_ctx, default_inputs=None, task_context=tctx)
         return task_spec, code_bundle, version
 
+    async def _build_containerless_task_spec(self, obj: TaskTemplate[P, R, F]) -> Tuple[Any, None, str]:
+        """Serialize a task the backend executes itself. It has no image and no code bundle of its
+        own: everything it needs travels in the task template, including the specs of any local
+        tasks it calls, which are built here the way `flyte.run` builds any task."""
+        from flyte.orchestrator._task import OrchestratorTaskTemplate
+
+        from ._internal.runtime.task_serde import translate_task_to_wire
+
+        if not isinstance(obj, OrchestratorTaskTemplate):
+            raise ValueError(f"Task {obj.name} of type {obj.task_type} cannot run without a container")
+
+        cfg = get_init_config()
+
+        async def serialize_local(task: TaskTemplate) -> Any:
+            from ._internal.runtime.convert import convert_upload_default_inputs
+
+            spec, _, task_version = await self._build_task_spec_from_template(task)
+            # The worker fills the arguments a call leaves out from these, as a deployed
+            # task's spec carries them.
+            spec.default_inputs.extend(await convert_upload_default_inputs(task.interface))
+            # The backend needs a complete id to launch the task as a child action.
+            task_id = spec.task_template.id
+            task_id.project = task_id.project or self._project or cfg.project or ""
+            task_id.domain = task_id.domain or self._domain or cfg.domain or ""
+            task_id.org = task_id.org or cfg.org or ""
+            task_id.version = task_id.version or task_version
+            return spec
+
+        await obj.resolve_tasks(serialize_local)
+        version = self._version or obj.source_version
+        s_ctx = SerializationContext(version=version, root_dir=get_init_config().root_dir)
+        return translate_task_to_wire(obj, s_ctx, default_inputs=None), None, version
+
     def _build_env_dict(self, *, sync_sys_paths: bool = True) -> Dict[str, str]:
         """Assemble the runtime env dict from runner config.
 
@@ -507,6 +547,8 @@ class _Runner:
             env["USER_LOG_LEVEL"] = str(self._user_log_level or user_logger.getEffectiveLevel())
         if self._reset_root_logger:
             env["FLYTE_RESET_ROOT_LOGGER"] = "1"
+        if not self._wrap_root_handlers:
+            env["FLYTE_WRAP_ROOT_HANDLERS"] = "0"
         if self._debug:
             env["_F_E_VS"] = "1"
 
@@ -813,6 +855,22 @@ class _Runner:
                 resp = await get_client().run_service.create_run(create_req)
             return Run(pb2=resp.run, _preserve_original_types=self._preserve_original_types)
         except ConnectError as e:
+            from flyte._internal.controllers.remote._org_limits import (
+                org_entitlement_required,
+                org_limit_exceeded,
+                resource_exhausted,
+            )
+
+            if (org_limit := org_limit_exceeded(e)) is not None:
+                # The org is at a hard limit; no retry can clear it.
+                raise org_limit from e
+            if (exhausted := resource_exhausted(e, prefix="Failed to create run: ")) is not None:
+                # The org is at a quota such as max_queue_depth or max_concurrent_runs ("retry later"): the
+                # user waits for runs to drain. Not an SDK failure; the message names the limit.
+                raise exhausted from e
+            if (entitlement := org_entitlement_required(e)) is not None:
+                # The org's plan doesn't include something the run needs.
+                raise entitlement from e
             if e.code == Code.UNAVAILABLE:
                 raise flyte.errors.RuntimeSystemError(
                     "SystemUnavailableError",
@@ -1002,8 +1060,20 @@ class _Runner:
             version=spec.task_version,
         ).fetch.aio()
 
+        # Run spec: the trigger's registered spec is the floor (that is what a scheduled fire
+        # uses); runner overrides merge on top, provenance is per-run.
+        spawn_parent = self._resolve_spawn_parent()
+        relation = (spawn_parent, "spawn") if spawn_parent is not None else None
+        run_spec = self._apply_overrides(spec.run_spec, relation=relation, deployed_target=True)
+
+        # The trigger's offloaded inputs live in the bucket of the pool its registered queue maps
+        # to. A run placed on another queue (with_runcontext(queue=...)) may execute in a different
+        # pool and cannot read them there, so they are read back and re-uploaded via the new queue.
+        queue_changed = (run_spec.queue or "") != (spec.run_spec.queue or "")
+
         # Inputs. Three cases: inline literals (backend without input offloading), offloaded
-        # literals (read back only when something has to be merged into them), or none.
+        # literals (read back only when something has to be merged into them or they must move
+        # pools), or none.
         proto_inputs: task_common_pb2.Inputs | None = None
         offloaded_input_data = None
         base_inputs: task_common_pb2.Inputs | None = None
@@ -1011,7 +1081,7 @@ class _Runner:
             case "inputs":
                 base_inputs = spec.inputs
             case "offloaded_input_data":
-                if kwargs:
+                if kwargs or queue_changed:
                     from ._internal.runtime.io import load_inputs
 
                     base_inputs = (await load_inputs(spec.offloaded_input_data.uri)).proto_inputs
@@ -1039,18 +1109,16 @@ class _Runner:
                 inputs={k: v for k, v in iface.inputs.items() if k in kwargs},
                 outputs={},
                 _remote_defaults=iface._remote_defaults,
+                _remote_input_types=iface._remote_input_types,
             )
             converted = await convert_from_native_to_inputs_binding_artifacts(
                 reduced_iface, (), kwargs, custom_context=self._custom_context
             )
             assert base_inputs is not None
-            overrides = {lit.name: lit.value for lit in converted.proto_inputs.literals}
-            merged = [
-                task_common_pb2.NamedLiteral(name=lit.name, value=overrides.pop(lit.name, lit.value))
-                for lit in base_inputs.literals
-            ]
-            # An input the trigger never bound (left to the task default) still has to land.
-            merged += [task_common_pb2.NamedLiteral(name=name, value=v) for name, v in overrides.items()]
+            from ._internal.runtime.convert import overlay_named_literals
+
+            # An input the trigger never bound (left to the task default) still lands.
+            merged = overlay_named_literals(base_inputs.literals, converted.proto_inputs.literals)
             # Context: the trigger's registered context (custom_context, and the kickoff-time input
             # marker on scheduled triggers) is the floor; this call's custom_context wins per key.
             context = {kv.key: kv.value for kv in base_inputs.context}
@@ -1071,12 +1139,6 @@ class _Runner:
                 context.update(self._custom_context)
                 del proto_inputs.context[:]
                 proto_inputs.context.extend(literals_pb2.KeyValuePair(key=k, value=v) for k, v in context.items())
-
-        # Run spec: the trigger's registered spec is the floor (that is what a scheduled fire
-        # uses); runner overrides merge on top, provenance is per-run.
-        spawn_parent = self._resolve_spawn_parent()
-        relation = (spawn_parent, "spawn") if spawn_parent is not None else None
-        run_spec = self._apply_overrides(spec.run_spec, relation=relation, deployed_target=True)
 
         run_id, project_id = self._resolve_run_target(trigger_name.project, trigger_name.domain, trigger_name.org)
         return await self._submit_remote(
@@ -1123,7 +1185,11 @@ class _Runner:
             if isinstance(_env.image, Image):
                 _env.image = resolve_code_bundle_layer(_env.image, self._copy_files, pathlib.Path(cfg.root_dir))
 
-        image_cache = await build_images.aio(cast(Environment, obj.parent_env()), seed_cache=_ambient_image_cache())
+        image_cache = await build_images.aio(
+            cast(Environment, obj.parent_env()),
+            seed_cache=_ambient_image_cache(),
+            queue=self._effective_queue(obj) or None,
+        )
 
         code_bundle = None
         if self._name is not None:
@@ -1684,6 +1750,7 @@ class _Runner:
                 inputs={k: v for k, v in iface.inputs.items() if k in inputs},
                 outputs={},
                 _remote_defaults=iface._remote_defaults,
+                _remote_input_types=iface._remote_input_types,
             )
             changes_every_input = len(reduced_iface.inputs) == len(iface.inputs)
         else:
@@ -1772,15 +1839,11 @@ class _Runner:
                     f"input of {run_name}/{action_name} explicitly instead.",
                 )
             else:
-                overrides = {lit.name: lit.value for lit in converted.proto_inputs.literals}
-                merged = [
-                    task_common_pb2.NamedLiteral(name=lit.name, value=overrides.pop(lit.name, lit.value))
-                    for lit in proto_inputs.literals
-                ]
-                # An input the source run never carried (e.g. added since) still has to land.
-                merged += [task_common_pb2.NamedLiteral(name=name, value=v) for name, v in overrides.items()]
+                from ._internal.runtime.convert import overlay_named_literals
+
+                # An input the source run never carried (e.g. added since) still lands.
                 proto_inputs = task_common_pb2.Inputs(
-                    literals=merged,
+                    literals=overlay_named_literals(proto_inputs.literals, converted.proto_inputs.literals),
                     context=converted.proto_inputs.context or proto_inputs.context,
                 )
 
@@ -1797,6 +1860,17 @@ class _Runner:
         )
         run_spec = self._apply_overrides(
             base_run_spec, relation=relation, force_rerun_actions=force_rerun_actions, task_spec=task_spec
+        )
+        from ._internal.runtime.convert import prepare_new_run_inputs
+
+        # A rerun or recover never carries a fork's overrides key. The source inputs URI points into
+        # the bucket of the source run's pool: a rerun on another queue may execute in a different
+        # pool, so read the inputs back and let _submit_remote upload them via the new queue.
+        proto_inputs, offloaded_input_data = await prepare_new_run_inputs(
+            proto_inputs,
+            offloaded_input_data,
+            base_run_spec,
+            read_back=(run_spec.queue or "") != (base_run_spec.queue or ""),
         )
         return await self._submit_remote(
             task_spec=task_spec,
@@ -1834,6 +1908,7 @@ def with_runcontext(
     log_format: LogFormat = "console",
     user_log_level: int | None = None,
     reset_root_logger: bool = False,
+    wrap_root_handlers: bool = True,
     disable_run_cache: bool = False,
     queue: Optional[str] = None,
     max_action_concurrency: int | None = None,
@@ -1906,12 +1981,17 @@ def with_runcontext(
         log_format: Optional Log format to set for the run. If not provided, it will be set to the default log format
         reset_root_logger: If True, replace the root logger's handlers with Flyte's own, so lines
             from third-party libraries that propagate to the root logger are formatted the same way
-            as Flyte's (JSON when `log_format` is `json`, otherwise Rich or plain console). Defaults
-            to False, which leaves those handlers in place and instead wraps each one so its output
-            carries the run and action context. Can also be turned on with the environment variable
-            `FLYTE_RESET_ROOT_LOGGER=1`.
+            as Flyte's (JSON when `log_format` is `json`, otherwise Rich or plain console). Python
+            warnings are logged through it too. Defaults to False, which leaves those handlers in
+            place and instead wraps each one so its output carries the run and action context. Can
+            also be turned on with the environment variable `FLYTE_RESET_ROOT_LOGGER=1`.
+        wrap_root_handlers: Controls that wrapping. Defaults to True. Set it to False to leave
+            handlers Flyte did not create completely untouched, which an application that owns its
+            root-handler formatting -- emitting structured JSON, say -- needs in order to keep that
+            output parseable. Propagates to the task pods as `FLYTE_WRAP_ROOT_HANDLERS=0`. Ignored
+            when `reset_root_logger` is True.
         disable_run_cache: Optional If true, the run cache will be disabled. This is useful for testing purposes.
-        queue: Optional The queue to use for the run. This is used to specify the cluster to use for the run.
+        queue: Optional queue for the run and its remote image builds. Overrides the task queue.
         max_action_concurrency: Optional Maximum number of actions that can run concurrently within this run.
             Only applies to remote runs. If not provided, the platform default (configurable via the
             `run.max_action_concurrency` setting at org/domain/project scope) applies. Must be 0
@@ -1982,6 +2062,7 @@ def with_runcontext(
         log_format=log_format,
         user_log_level=user_log_level,
         reset_root_logger=reset_root_logger,
+        wrap_root_handlers=wrap_root_handlers,
         disable_run_cache=disable_run_cache,
         queue=queue,
         max_action_concurrency=max_action_concurrency,

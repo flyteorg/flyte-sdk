@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sys
 from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, List, cast
+from typing import TYPE_CHECKING, Any, Dict, List, cast
 
 import rich_click as click
 from typing_extensions import get_args
@@ -16,10 +17,12 @@ from .._sentry import capture_exception, count
 from .._task import TaskTemplate
 from ..errors import RuntimeSystemError
 from ..models import NativeInterface
-from ..remote import Run
 from ..syncify import syncify
 from . import _common as common
 from ._params import to_click_option
+
+if TYPE_CHECKING:
+    from ..remote import Run
 
 RUN_REMOTE_CMD = "deployed-task"
 RUN_PYTHON_SCRIPT_CMD = "python-script"
@@ -334,7 +337,34 @@ class RunArguments:
                 ["--queue"],
                 type=str,
                 default=None,
-                help="Queue (cluster) to send the run to. Overrides any queue set on the task.",
+                help="Queue for the run and its remote image builds. Overrides any queue set on the task.",
+            )
+        },
+    )
+    custom_context: List[str] = field(
+        default_factory=list,
+        metadata={
+            "click.option": click.Option(
+                ["--custom-context"],
+                type=str,
+                multiple=True,
+                help="Custom context to propagate to every action in the run, readable in tasks via "
+                "`flyte.get_custom_context()`. Format: KEY=VALUE. Can be specified multiple times, "
+                "e.g. `--custom-context experiment=calibration`. Takes precedence over "
+                "`--custom-context-from-env` for the same key.",
+            )
+        },
+    )
+    custom_context_from_env: List[str] = field(
+        default_factory=list,
+        metadata={
+            "click.option": click.Option(
+                ["--custom-context-from-env"],
+                type=str,
+                multiple=True,
+                help="Add a local environment variable to the run's custom context. Format: VAR (key is VAR) "
+                "or KEY=VAR. Fails if VAR is not set. Can be specified multiple times. Custom context is "
+                "stored as run metadata, so do not use it for secrets.",
             )
         },
     )
@@ -372,12 +402,58 @@ class RunArguments:
             parsed[key] = value
         return parsed
 
+    def parsed_custom_context(self) -> Dict[str, str] | None:
+        """
+        Merge `--custom-context-from-env` and `--custom-context` entries into a dict
+        (returns None if neither is provided). `--custom-context` wins on key conflicts.
+        """
+        import os
+
+        from .._internal.runtime.convert import HIDDEN_CONTEXT_KEYS
+
+        if not self.custom_context and not self.custom_context_from_env:
+            return None
+        parsed: Dict[str, str] = {}
+        for item in self.custom_context_from_env:
+            key, _, var = item.partition("=")
+            if not var:
+                var = key
+            if not key or not var:
+                raise click.BadParameter(f"Invalid --custom-context-from-env value {item!r}: expected VAR or KEY=VAR.")
+            if var not in os.environ:
+                raise click.BadParameter(
+                    f"Invalid --custom-context-from-env value {item!r}: environment variable {var!r} is not set."
+                )
+            parsed[key] = os.environ[var]
+        for item in self.custom_context:
+            if "=" not in item:
+                raise click.BadParameter(f"Invalid --custom-context value {item!r}: expected KEY=VALUE.")
+            key, value = item.split("=", 1)
+            if not key:
+                raise click.BadParameter(f"Invalid --custom-context value {item!r}: key must not be empty.")
+            parsed[key] = value
+        reserved = sorted(set(parsed) & HIDDEN_CONTEXT_KEYS)
+        if reserved:
+            raise click.BadParameter(f"Custom context key(s) {reserved} are reserved by Flyte.")
+        return parsed
+
     @classmethod
     def options(cls) -> List[click.Option]:
         """
         Return the set of base parameters added to run subcommand.
         """
         return [common.get_option_from_metadata(f.metadata) for f in fields(cls) if f.metadata]
+
+
+def _parse_in_upload_queue(parse, ctx: click.Context, args: List[str], queue: str | None) -> List[str]:
+    """Parse with `queue` as the upload queue. No queue parses as before, without importing it."""
+    if not queue:
+        return parse(ctx, args)
+
+    from flyte._upload_queue import upload_queue
+
+    with upload_queue(queue):
+        return parse(ctx, args)
 
 
 class RunTaskCommand(common.BoolFlagValueHintMixin, click.RichCommand):
@@ -451,6 +527,7 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
                 env_vars=self.run_args.parsed_env_vars(),
                 max_action_concurrency=self.run_args.max_action_concurrency,
                 labels=self.run_args.parsed_labels(),
+                custom_context=self.run_args.parsed_custom_context(),
                 queue=self.run_args.queue,
                 tracked=self.run_args.tracked,
                 tracked_strict=self.run_args.tracked_strict,
@@ -477,6 +554,8 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
         console.print(common.get_panel("Local Success", content, config.output_format))
 
     async def _render_remote_success(self, console, result, config):
+        from ..remote import Run
+
         if not (isinstance(result, Run) and result.action):
             return
 
@@ -517,6 +596,7 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
                 debug=self.run_args.debug,
                 env_vars=self.run_args.parsed_env_vars(),
                 labels=self.run_args.parsed_labels(),
+                custom_context=self.run_args.parsed_custom_context(),
                 queue=self.run_args.queue,
                 tracked=self.run_args.tracked,
                 tracked_strict=self.run_args.tracked_strict,
@@ -554,6 +634,14 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
             return
         # Main entry point remains very thin
         asyncio.run(self._execute_and_render(ctx, config))
+
+    def parse_args(self, ctx: click.Context, args: List[str]) -> List[str]:
+        # Local File/Dir/DataFrame inputs are uploaded while click converts them, before the run is
+        # submitted: upload them to the storage of the queue the run lands on (`--queue`, else the
+        # task's), as the run does with the code bundle, not to the project/domain default.
+        return _parse_in_upload_queue(
+            super().parse_args, ctx, args, self.run_args.queue or getattr(self.obj, "queue", None)
+        )
 
     def get_params(self, ctx: click.Context) -> List[click.Parameter]:
         # Note this function may be called multiple times by click.
@@ -692,12 +780,13 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
                 env_vars=self.run_args.parsed_env_vars(),
                 max_action_concurrency=self.run_args.max_action_concurrency,
                 labels=self.run_args.parsed_labels(),
+                custom_context=self.run_args.parsed_custom_context(),
                 queue=self.run_args.queue,
             )
             result = await execution_context.run.aio(task, **ctx.params)
         except Exception as e:
-            console.print(f"[red]✕ Execution failed:[/red] {e}")
-            return
+            console.print(common.get_panel("Exception", f"[red]✕ Execution failed:[/red] {e}", config.output_format))
+            sys.exit(1)
 
         # 3. UI Branching
         if self.run_args.local:
@@ -713,6 +802,8 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
         console.print(common.get_panel("Local Success", content, config.output_format))
 
     async def _render_remote_success(self, console, result, config):
+        from ..remote import Run
+
         if not (isinstance(result, Run) and result.action):
             return
 
@@ -752,6 +843,11 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
         self._validate_required_params(ctx)
         # Main entry point remains very thin
         asyncio.run(self._execute_and_render(ctx, config))
+
+    def parse_args(self, ctx: click.Context, args: List[str]) -> List[str]:
+        # As RunTaskCommand.parse_args: local File/Dir/DataFrame inputs go to the storage of the
+        # `--queue` the run is sent to (a deployed task carries no queue of its own).
+        return _parse_in_upload_queue(super().parse_args, ctx, args, self.run_args.queue)
 
     def get_params(self, ctx: click.Context) -> List[click.Parameter]:
         # Note this function may be called multiple times by click.

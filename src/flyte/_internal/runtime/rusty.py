@@ -13,6 +13,7 @@ from flyte._internal.runtime.taskrunner import extract_download_run_upload
 from flyte._logging import logger
 from flyte._task import TaskTemplate
 from flyte._utils import adjust_sys_path
+from flyte._utils.asyncify import wait_for_thread_on_cancel
 from flyte.models import ActionID, CheckpointPaths, CodeBundle, PathRewrite, RawDataPath
 
 _F_PATH_REWRITE = "_F_PATH_REWRITE"
@@ -81,7 +82,7 @@ def load_task_from_code_bundle(resolver: str, resolver_args: List[str]) -> TaskT
 
 
 async def create_controller(
-    endpoint: str = "host.docker.internal:8090",
+    endpoint: str | None = None,
     insecure: bool = False,
     api_key: str | None = None,
 ) -> Controller:
@@ -89,10 +90,17 @@ async def create_controller(
     Creates a controller instance for remote operations.
 
     Args:
-        endpoint:
-        insecure:
+        endpoint: The control plane endpoint, used when the platform names none. Without an api
+            key (which carries its own endpoint), the platform's `_U_EP_OVERRIDE` wins over it:
+            callers such as the reusable-worker executor pass a local default
+            (`host.docker.internal:8090`) whenever they have no api key, which in a task pod that
+            authenticates another way (workload identity) is never the right endpoint.
+        insecure: Plaintext channel, for the caller's endpoint; with `_U_EP_OVERRIDE` it comes from
+            the platform (`_U_INSECURE`) instead.
         api_key:
     """
+    if api_key is None and os.getenv("_U_EP_OVERRIDE"):
+        endpoint, insecure = None, False
     logger.info(f"[rusty] Creating controller with endpoint {endpoint}")
     import flyte.errors
     from flyte._initialize import init_in_cluster
@@ -180,21 +188,24 @@ async def run_task(
             logger.info(f"[rusty] Using path rewrite: {path_rewrite}")
 
     try:
-        await contextual_run(
-            extract_download_run_upload,
-            task,
-            action=ActionID(name=name, org=org, project=project, domain=domain, run_name=run_name),
-            version=version,
-            controller=controller,
-            raw_data_path=RawDataPath(path=raw_data_path, path_rewrite=path_rewrite),
-            output_path=output_path,
-            run_base_dir=run_base_dir,
-            checkpoint_paths=CheckpointPaths(prev_checkpoint_path=prev_checkpoint, checkpoint_path=checkpoint_path),
-            code_bundle=code_bundle,
-            input_path=input_path,
-            image_cache=ImageCache.from_transport(image_cache) if image_cache else None,
-            run_start_time=run_start_time,
-        )
+        # Tasks share this process: an aborted sync task must hold its slot until its thread returns, or the
+        # executor's cleanup timeout restarts the process.
+        with wait_for_thread_on_cancel():
+            await contextual_run(
+                extract_download_run_upload,
+                task,
+                action=ActionID(name=name, org=org, project=project, domain=domain, run_name=run_name),
+                version=version,
+                controller=controller,
+                raw_data_path=RawDataPath(path=raw_data_path, path_rewrite=path_rewrite),
+                output_path=output_path,
+                run_base_dir=run_base_dir,
+                checkpoint_paths=CheckpointPaths(prev_checkpoint_path=prev_checkpoint, checkpoint_path=checkpoint_path),
+                code_bundle=code_bundle,
+                input_path=input_path,
+                image_cache=ImageCache.from_transport(image_cache) if image_cache else None,
+                run_start_time=run_start_time,
+            )
     except asyncio.CancelledError as e:
         logger.error(f"[rusty] Task cancellation received: {e!s}")
         raise
