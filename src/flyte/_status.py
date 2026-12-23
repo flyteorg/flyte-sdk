@@ -4,7 +4,10 @@ import contextvars
 import re
 import sys
 from contextlib import contextmanager
-from typing import Generator, Literal
+from typing import TYPE_CHECKING, Generator, Literal
+
+if TYPE_CHECKING:
+    from rich.text import Text
 
 OutputMode = Literal["rich", "plain"]
 
@@ -41,9 +44,19 @@ def _auto_detect_mode() -> OutputMode:
 _URL_RE = re.compile(r"(https?://\S+)")
 
 
-def _linkify(message: str) -> str:
-    """Wrap bare URLs in Rich [link] markup so they are clickable in terminals that support OSC 8."""
-    return _URL_RE.sub(r"[link=\1]\1[/link]", message)
+def _linkify(message: str) -> Text:
+    """Render the message as plain text with bare URLs made clickable (OSC 8).
+
+    The message is not parsed as Rich markup: it carries user and server text such as
+    `flyte[pandas]` or `[/data/in.csv]`, which markup would drop or reject with `MarkupError`.
+    """
+    from rich.style import Style
+    from rich.text import Text
+
+    text = Text(message)
+    for match in _URL_RE.finditer(message):
+        text.stylize(Style(link=match.group(1)), match.start(1), match.end(1))
+    return text
 
 
 class StatusProxy:
@@ -94,6 +107,7 @@ class StatusProxy:
 
     def _emit_rich(self, level: str, message: str) -> None:
         from rich.console import Console
+        from rich.text import Text
 
         console = Console(stderr=True)
         icons = {
@@ -105,8 +119,9 @@ class StatusProxy:
         depth = _depth_var.get()
         indent = "  " * (depth + 1)
         icon = icons.get(level, "")
-        message = _linkify(message)
-        console.print(f"{indent}{icon} {message}", highlight=False, soft_wrap=True)
+        line = Text.from_markup(f"{indent}{icon} ")
+        line.append_text(_linkify(message))
+        console.print(line, highlight=False, soft_wrap=True)
 
     def _emit_plain(self, level: str, message: str) -> None:
         prefixes = {"step": ">>", "success": "OK", "info": "--", "warn": "!!"}

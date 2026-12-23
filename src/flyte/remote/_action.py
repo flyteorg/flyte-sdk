@@ -32,6 +32,7 @@ from flyteidl2.task import common_pb2
 from flyteidl2.workflow import run_definition_pb2, run_service_pb2
 from flyteidl2.workflow.run_service_pb2 import WatchActionDetailsResponse
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
 from flyte import types
@@ -713,8 +714,8 @@ class Action(ToJSONMixin):
                         details = await self.details.aio()
                         error_message = details.error_info.message if details.error_info else ""
                         console.print(
-                            f"[bold red]Action '{self.name}' in Run '{self.run_name}'"
-                            f" exited unsuccessfully in state {self.phase} with error: {error_message}[/bold red]"
+                            f"[bold red]Action '{self.name}' in Run '{self.run_name}' exited unsuccessfully"
+                            f" in state {self.phase} with error: {escape(error_message)}[/bold red]"
                         )
                 else:
                     if self.pb2.status.phase == phase_pb2.ACTION_PHASE_SUCCEEDED:
@@ -806,9 +807,10 @@ class Action(ToJSONMixin):
             console.print(f"[bold green]Run '{self.run_name}' completed successfully.[/bold green]")
         else:
             error_message = ad.error_info.message if ad.error_info else ""
+            # The error is task output, not markup: unescaped, `[columns]` is dropped and `[/data/x]` raises.
             console.print(
                 f"[bold red]Run '{self.run_name}' exited unsuccessfully in state {ad.phase}"
-                f" with error: {error_message}[/bold red]"
+                f" with error: {escape(error_message)}[/bold red]"
             )
 
     def _report_done_plain(self, ad: ActionDetails) -> None:
