@@ -1,15 +1,17 @@
 import asyncio
-from typing import Optional, Union, cast
+import enum
+import types
+from typing import Any, Optional, Union, cast, get_args, get_origin
 
 from flyteidl2.common import identifier_pb2
 from flyteidl2.common import run_pb2 as common_run_pb2
-from flyteidl2.core import interface_pb2, literals_pb2
+from flyteidl2.core import interface_pb2, literals_pb2, types_pb2
 from flyteidl2.task import common_pb2, run_pb2, task_definition_pb2
 from google.protobuf.timestamp_pb2 import Timestamp
 from google.protobuf.wrappers_pb2 import BoolValue
 
 import flyte.types
-from flyte import Cron, FixedRate, OnArtifact, Trigger, TriggeredArtifact, TriggerTime
+from flyte import Cron, FixedRate, OnArtifact, Trigger, TriggeredArtifact, TriggeredPartition, TriggerTime
 
 # Reserved Inputs.context key carrying the kickoff-time input arg name. Defined in convert (where the
 # runtime fills the input from run_start_time); re-exported here since this module sets it at
@@ -42,6 +44,36 @@ def _to_schedule(m: Union[Cron, FixedRate], kickoff_arg_name: str | None = None)
         )
 
 
+def _coerce_to_declared_type(v: Any, python_type: Any) -> Any:
+    """
+    Reshape a trigger default input so it converts under the type recovered from the task's
+    literal type by TypeEngine.guess_python_type.
+
+    The recovered type is only a stand-in for the user's real annotation: an enum comes back as a
+    DynamicEnum whose members are the wire names, so the user's own enum members are not in it.
+    Converting them by name (what goes on the wire for an enum anyway) avoids that. Union
+    conversion is strict about types, so an int for a float is widened as plain conversion would,
+    and a tuple for a list is read as the list it stands for.
+    """
+    if v is None:
+        return v
+    origin = get_origin(python_type)
+    args = get_args(python_type)
+    if isinstance(python_type, enum.EnumMeta):
+        return v.name if isinstance(v, enum.Enum) else v
+    if python_type is float:
+        return float(v) if isinstance(v, int) and not isinstance(v, bool) else v
+    if origin is list and args and isinstance(v, (list, tuple)):
+        return [_coerce_to_declared_type(x, args[0]) for x in v]
+    if origin is dict and len(args) == 2 and isinstance(v, dict):
+        return {k: _coerce_to_declared_type(x, args[1]) for k, x in v.items()}
+    if origin in (Union, types.UnionType):
+        variants = [a for a in args if a is not type(None)]
+        if len(variants) == 1:
+            return _coerce_to_declared_type(v, variants[0])
+    return v
+
+
 async def process_default_inputs(
     default_inputs: dict,
     task_name: str,
@@ -72,7 +104,29 @@ async def process_default_inputs(
                 f"Available inputs: {list(variables_dict.keys())}"
             )
         else:
-            literal_coros.append(flyte.types.TypeEngine.to_literal(v, type(v), variables_dict[k].type))
+            literal_type = variables_dict[k].type
+            # The runtime type of the value is not always enough to convert it faithfully:
+            #   - container types lose their element annotations (e.g. list[int] becomes list)
+            #   - None carries no information about which union variant it inhabits, so it
+            #     would serialize to a bare NONE scalar with no union tag, which cannot be
+            #     read back unambiguously (e.g. for `list[str] | None`).
+            # In both cases the declared type, recovered from the literal type, is authoritative.
+            value = v
+            # A tuple is the same case as a list: its runtime type would pickle it into an
+            # untagged binary that the task cannot decode as the declared list.
+            python_type = type(v)
+            tuple_for_list = isinstance(v, tuple) and literal_type.HasField("collection_type")
+            if isinstance(v, (list, dict)) or tuple_for_list or literal_type.HasField("union_type"):
+                try:
+                    python_type = flyte.types.TypeEngine.guess_python_type(literal_type)
+                except ValueError:
+                    # TypeEngine.guess_python_type raises ValueError when no transformer can
+                    # reverse the literal type. Fall back to the runtime type so such an input
+                    # keeps converting exactly as it does today instead of failing the deploy.
+                    python_type = type(v)
+                else:
+                    value = _coerce_to_declared_type(v, python_type)
+            literal_coros.append(flyte.types.TypeEngine.to_literal(value, python_type, literal_type))
             keys.append(k)
 
     final_literals: list[literals_pb2.Literal] = cast(
@@ -145,6 +199,7 @@ async def to_task_trigger(
 
     kickoff_arg_name = None
     artifact_arg_name = None
+    partition_input_args: dict[str, str] = {}
     default_inputs = {}
     if t.inputs:
         for k, v in t.inputs.items():
@@ -152,6 +207,8 @@ async def to_task_trigger(
                 kickoff_arg_name = k
             elif v is TriggeredArtifact:
                 artifact_arg_name = k
+            elif isinstance(v, TriggeredPartition):
+                partition_input_args[k] = v.key
             else:
                 default_inputs[k] = v
 
@@ -170,6 +227,24 @@ async def to_task_trigger(
             f"must be an input to the task, but not found in task {task_name}. "
             f"Available inputs: {list(variables_dict.keys())}"
         )
+    for arg in partition_input_args:
+        if arg not in variables_dict:
+            raise ValueError(
+                f"For an artifact trigger, the TriggeredPartition input '{arg}' "
+                f"must be an input to the task, but not found in task {task_name}. "
+                f"Available inputs: {list(variables_dict.keys())}"
+            )
+        # The fire step writes a datetime literal for the time partition and a string for
+        # a string partition; anything else would only fail at fire time, in the backend.
+        # The registry schema is not known here, so either type is accepted for any key.
+        literal_type = variables_dict[arg].type
+        simple = literal_type.simple if literal_type.HasField("simple") else None
+        if simple not in (types_pb2.SimpleType.DATETIME, types_pb2.SimpleType.STRING):
+            got = types_pb2.SimpleType.Name(simple) if simple is not None else "not a simple type"
+            raise ValueError(
+                f"For an artifact trigger, the TriggeredPartition input '{arg}' of task {task_name} must be "
+                f"typed datetime (for the time partition) or str (for a string partition); it is {got}."
+            )
 
     literals = await process_default_inputs(default_inputs, task_name, task_inputs, task_default_inputs)
 
@@ -203,6 +278,8 @@ async def to_task_trigger(
                 artifact_name=t.automation.name,
                 version=t.automation.version or "",
                 input_arg=artifact_arg_name or "",
+                partitions=dict(t.automation.partitions or {}),
+                partition_input_args=partition_input_args,
             ),
         )
     else:
@@ -213,14 +290,26 @@ async def to_task_trigger(
             schedule=_to_schedule(t.automation, kickoff_arg_name=kickoff_arg_name),
         )
 
+    spec = task_definition_pb2.TaskTriggerSpec(
+        active=t.auto_activate,
+        run_spec=run_spec,
+        inputs=common_pb2.Inputs(literals=literals, context=context_kvs),
+        description=t.description,
+    )
+    if t.task_version:
+        # setattr until the pinned flyteidl2 ships TaskTriggerSpec.task_version; an older package
+        # has no such field and protobuf raises AttributeError.
+        try:
+            setattr(spec, "task_version", t.task_version)
+        except AttributeError as e:
+            raise RuntimeError(
+                f"Trigger '{t.name}' pins task_version, which needs a newer flyteidl2 package. "
+                "Upgrade flyteidl2 (or flyte) to use pinned triggers."
+            ) from e
+
     return task_definition_pb2.TaskTrigger(
         name=t.name,
-        spec=task_definition_pb2.TaskTriggerSpec(
-            active=t.auto_activate,
-            run_spec=run_spec,
-            inputs=common_pb2.Inputs(literals=literals, context=context_kvs),
-            description=t.description,
-        ),
+        spec=spec,
         automation_spec=automation_spec,
     )
 
@@ -234,6 +323,7 @@ async def offload_trigger_inputs(
     task_version: str,
     task_name: Optional[str] = None,
     task_spec: Optional[task_definition_pb2.TaskSpec] = None,
+    queue: Optional[str] = None,
 ) -> Optional[common_run_pb2.OffloadedInputData]:
     """Offload trigger inputs out-of-band via DataProxy and return the URI + hash, or None.
 
@@ -251,6 +341,9 @@ async def offload_trigger_inputs(
     Pass `task_spec` when the task is not yet registered (deploy path: the task is being created in
     the same request, so a `task_id` lookup would 404). Pass `task_name` to reference an
     already-registered task by id (`remote.Trigger.create` path).
+
+    `queue` is the queue the triggered runs will be placed on (the trigger's `RunSpec.queue`): the
+    upload is routed to that queue's cluster pool so the fired run can read its inputs back.
     """
     from connectrpc.code import Code
     from connectrpc.errors import ConnectError
@@ -261,6 +354,9 @@ async def offload_trigger_inputs(
     req = dataproxy_service_pb2.UploadInputsRequest(
         inputs=inputs,
         project_id=identifier_pb2.ProjectIdentifier(organization=org, name=project, domain=domain),
+        # Every run the trigger creates reads these inputs, so the backend must keep them for as
+        # long as the trigger exists rather than with the data of a single run.
+        for_trigger=True,
     )
     if task_spec is not None:
         req.task_spec.CopyFrom(task_spec)
@@ -274,7 +370,13 @@ async def offload_trigger_inputs(
         raise ValueError("offload_trigger_inputs requires either task_spec or task_name")
 
     try:
-        resp = await get_client().dataproxy_service.upload_trigger(req)
+        if queue:
+            from flyte._upload_queue import upload_queue
+
+            with upload_queue(queue):
+                resp = await get_client().dataproxy_service.upload_trigger(req)
+        else:
+            resp = await get_client().dataproxy_service.upload_trigger(req)
     except ConnectError as e:
         if e.code == Code.UNIMPLEMENTED:
             # Zero trust is not enabled on the backend; fall back to inline trigger inputs.

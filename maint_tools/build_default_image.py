@@ -18,10 +18,18 @@ async def build_flyte_image(registry: str | None = None, name: str | None = None
         name:     e.g. "my-flyte-image".
         builder:  e.g. "local" or "remote".
     """
-    from flyte._image import _detect_python_version
+    from flyte._image import _detect_python_version, _ssh_extra_requirements
     from flyte._version import __version__
 
-    default_image = Image.from_debian_base(registry=registry, name=name, install_flyte=False).with_local_v2()
+    # The published image must ship ssh debug's server, so fail rather than silently leave it out.
+    ssh_requirements = _ssh_extra_requirements()
+    if not ssh_requirements:
+        raise RuntimeError("Could not read flyte's `ssh` extra from its metadata; is flyte installed?")
+    default_image = (
+        Image.from_debian_base(registry=registry, name=name, install_flyte=False)
+        .with_pip_packages(*ssh_requirements)
+        .with_local_v2()
+    )
     if os.getenv("_F_USE_RUST_CONTROLLER", "").lower() in ("1", "true", "yes"):
         default_image = default_image.with_local_rs_controller()
     suffix = __version__ if __version__.startswith("v") else f"v{__version__}".replace("+", "-")
@@ -71,11 +79,17 @@ async def build_flyte_connector_image(
                 project_install_mode="install_project",
                 extra_args="--no-sources",
             )
+            .with_uv_project(
+                pyproject_file=(Path(__file__).parent.parent / "plugins/slurm/pyproject.toml"),
+                pre=True,
+                project_install_mode="install_project",
+                extra_args="--no-sources",
+            )
             .with_local_v2()
         )
     else:
         default_image = Image.from_debian_base(registry=registry, name=name).with_pip_packages(
-            "flyteplugins-bigquery", "flyteplugins-snowflake", "flyteplugins-databricks"
+            "flyteplugins-bigquery", "flyteplugins-snowflake", "flyteplugins-databricks", "flyteplugins-slurm"
         )
     suffix = __version__ if __version__.startswith("v") else f"v{__version__}".replace("+", "-")
     python_version = _detect_python_version()

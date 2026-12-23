@@ -30,6 +30,40 @@ use crate::{
 };
 
 /// Determine if an InformerError is retryable
+/// What a watch stream the server ended cleanly reports (a retryable StreamError).
+const STREAM_ENDED: &str = "watch stream ended by the server";
+
+/// A random duration between half of `delay` and `delay`, so clients whose
+/// streams a server restart ended together do not reconnect together.
+fn jittered(delay: Duration) -> Duration {
+    let half = delay / 2;
+    let extra = u64::try_from(half.as_millis()).unwrap_or(u64::MAX);
+    half.saturating_add(Duration::from_millis(fastrand::u64(0..=extra)))
+}
+
+/// How long a stream must stay up, having delivered, to count as healthy.
+const HEALTHY_WATCH: Duration = Duration::from_secs(30);
+
+/// Whether a watch stream that just ended was healthy, so its end (a server
+/// restart, a load balancer's idle timeout, a maximum stream age) starts a
+/// fresh retry budget instead of spending a long-lived run's. It must have
+/// delivered (the service sends the children's state as soon as a stream
+/// opens) AND stayed up HEALTHY_WATCH: a service that accepts streams and
+/// ends them at once, even after a message, is still backed off from and,
+/// after MAX_RETRIES, given up on.
+fn healthy_stream(delivered: bool, lasted: Duration) -> bool {
+    delivered && lasted >= HEALTHY_WATCH
+}
+
+/// Sleep `backoff`, unless `token` is cancelled first. False when cancelled:
+/// a stop() during a reconnect's backoff returns at once, not after it.
+async fn backoff_unless_cancelled(token: &CancellationToken, backoff: Duration) -> bool {
+    select! {
+        _ = token.cancelled() => false,
+        _ = time::sleep(backoff) => true,
+    }
+}
+
 fn is_retryable_error(err: &InformerError) -> bool {
     match err {
         // Retryable gRPC and stream errors
@@ -64,6 +98,11 @@ pub struct Informer {
     /// buffers, so a completion that fires before anyone claims the receiver is
     /// not lost -- the later await resolves immediately.
     completion_waiters: Arc<RwLock<HashMap<String, oneshot::Receiver<()>>>>,
+    /// Ready channels, registered with the completion channels: fired on an
+    /// action's first address, or when it goes terminal without one. Parked the
+    /// same way, so a ready that fires before the wait is claimed is not lost.
+    ready_events: Arc<RwLock<HashMap<String, oneshot::Sender<()>>>>,
+    ready_waiters: Arc<RwLock<HashMap<String, oneshot::Receiver<()>>>>,
     cancellation_token: CancellationToken,
     watch_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
 }
@@ -87,6 +126,8 @@ impl Informer {
             is_ready: Arc::new(AtomicBool::new(false)),
             completion_events: Arc::new(RwLock::new(HashMap::new())),
             completion_waiters: Arc::new(RwLock::new(HashMap::new())),
+            ready_events: Arc::new(RwLock::new(HashMap::new())),
+            ready_waiters: Arc::new(RwLock::new(HashMap::new())),
             cancellation_token: CancellationToken::new(),
             watch_handle: Arc::new(RwLock::new(None)),
         }
@@ -201,23 +242,26 @@ impl Informer {
         }
     }
 
-    async fn watch_actions(&self) -> Result<(), InformerError> {
+    /// `delivered` is set once the stream delivers a message: the watch task
+    /// counts a stream as healthy only if it did.
+    async fn watch_actions(&self, delivered: &AtomicBool) -> Result<(), InformerError> {
         let action_id = ActionIdentifier {
             name: self.parent_action_name.clone(),
             run: Some(self.run_id.clone()),
         };
 
         if let Some(actions_client) = self.actions_client.as_ref() {
-            self.watch_via_actions_service(actions_client.clone(), action_id)
+            self.watch_via_actions_service(actions_client.clone(), action_id, delivered)
                 .await
         } else {
-            self.watch_via_state_service(action_id).await
+            self.watch_via_state_service(action_id, delivered).await
         }
     }
 
     async fn watch_via_state_service(
         &self,
         action_id: ActionIdentifier,
+        delivered: &AtomicBool,
     ) -> Result<(), InformerError> {
         let request = WatchRequest {
             filter: Some(watch_request::Filter::ParentActionId(action_id)),
@@ -243,6 +287,7 @@ impl Informer {
                 result = stream.message() => {
                     match result {
                         Ok(Some(response)) => {
+                            delivered.store(true, Ordering::Relaxed);
                             match self.handle_watch_response(response).await {
                                 Ok(Some(action)) => self.send_to_shared_queue(action).await?,
                                 Ok(None) => {
@@ -255,7 +300,13 @@ impl Informer {
                             }
                         }
                         Ok(None) => {
-                            debug!("Stream received empty message, maybe no more messages? Repeating watch loop.");
+                            // The server ended the stream. `message()` now returns
+                            // Ok(None) at once on every call, so looping here spins
+                            // the worker forever without yielding (and starves every
+                            // task queued behind it). Return a retryable error: the
+                            // watch task reconnects after its backoff.
+                            warn!("Watch stream for {} ended by the server; reconnecting", self.parent_action_name);
+                            return Err(InformerError::StreamError(STREAM_ENDED.into()));
                         }
                         Err(e) => {
                             error!("Error receiving message from stream: {:?}", e);
@@ -271,6 +322,7 @@ impl Informer {
         &self,
         mut actions_client: ActionsClient,
         action_id: ActionIdentifier,
+        delivered: &AtomicBool,
     ) -> Result<(), InformerError> {
         let request = WatchForUpdatesRequest {
             filter: Some(watch_for_updates_request::Filter::ParentActionId(action_id)),
@@ -298,6 +350,7 @@ impl Informer {
                 result = stream.message() => {
                     match result {
                         Ok(Some(response)) => {
+                            delivered.store(true, Ordering::Relaxed);
                             match self.handle_actions_watch_response(response).await {
                                 Ok(Some(action)) => self.send_to_shared_queue(action).await?,
                                 Ok(None) => {
@@ -310,7 +363,13 @@ impl Informer {
                             }
                         }
                         Ok(None) => {
-                            debug!("Stream received empty message, maybe no more messages? Repeating watch loop.");
+                            // The server ended the stream. `message()` now returns
+                            // Ok(None) at once on every call, so looping here spins
+                            // the worker forever without yielding (and starves every
+                            // task queued behind it). Return a retryable error: the
+                            // watch task reconnects after its backoff.
+                            warn!("Watch stream for {} ended by the server; reconnecting", self.parent_action_name);
+                            return Err(InformerError::StreamError(STREAM_ENDED.into()));
                         }
                         Err(e) => {
                             error!("Error receiving message from stream: {:?}", e);
@@ -353,6 +412,11 @@ impl Informer {
             waiters.remove(action_name);
         }
 
+        // Dropping the ready sender wakes a waiter (with a closed channel)
+        // rather than stranding it.
+        self.ready_events.write().await.remove(action_name);
+        self.ready_waiters.write().await.remove(action_name);
+
         debug!("Removed action and completion event for {}", action_name);
         dropped_action
     }
@@ -364,6 +428,20 @@ impl Informer {
     pub async fn take_completion_waiter(&self, action_name: &str) -> Option<oneshot::Receiver<()>> {
         let mut waiters = self.completion_waiters.write().await;
         waiters.remove(action_name)
+    }
+
+    /// Claim the ready receiver for `action_name`, if one is still parked.
+    pub async fn take_ready_waiter(&self, action_name: &str) -> Option<oneshot::Receiver<()>> {
+        self.ready_waiters.write().await.remove(action_name)
+    }
+
+    /// Fire the ready event for `action_name`, at most once. A waiter that has
+    /// already given up is not an error.
+    pub async fn fire_ready_event(&self, action_name: &str) {
+        if let Some(ready_tx) = self.ready_events.write().await.remove(action_name) {
+            debug!("Firing ready event for action: {}", action_name);
+            let _ = ready_tx.send(());
+        }
     }
 
     pub async fn submit_action(&self, action: Action) -> Result<(), ControllerError> {
@@ -395,6 +473,15 @@ impl Informer {
                 slot.insert(done_tx);
                 let mut waiters = self.completion_waiters.write().await;
                 waiters.insert(action_name.clone(), done_rx);
+                let (ready_tx, ready_rx) = oneshot::channel();
+                self.ready_events
+                    .write()
+                    .await
+                    .insert(action_name.clone(), ready_tx);
+                self.ready_waiters
+                    .write()
+                    .await
+                    .insert(action_name.clone(), ready_rx);
                 debug!("Registered completion channel for action {}", action_name);
             } else {
                 debug!(
@@ -414,6 +501,8 @@ impl Informer {
 
     pub async fn fire_completion_event(&self, action_name: &str) -> Result<(), ControllerError> {
         info!("Firing completion event for action: {}", action_name);
+        // A terminal action is also done waiting to be ready.
+        self.fire_ready_event(action_name).await;
         let mut completion_events = self.completion_events.write().await;
         if let Some(done_tx) = completion_events.remove(action_name) {
             done_tx.send(()).map_err(|_| {
@@ -563,7 +652,12 @@ impl InformerCache {
                     );
                 }
 
-                let watch_result = me.watch_actions().await;
+                let started = time::Instant::now();
+                let delivered = AtomicBool::new(false);
+                let watch_result = me.watch_actions(&delivered).await;
+                if healthy_stream(delivered.load(Ordering::Relaxed), started.elapsed()) {
+                    retries = 0;
+                }
                 match watch_result {
                     Ok(()) => {
                         // Clean exit (should only happen on cancellation)
@@ -594,7 +688,15 @@ impl InformerCache {
                             let backoff = MIN_BACKOFF_SECS * 2_f64.powi((retries - 1) as i32);
                             let backoff = backoff.min(MAX_BACKOFF_SECS);
                             warn!("Backing off for {:.2}s before retry", backoff);
-                            time::sleep(Duration::from_secs_f64(backoff)).await;
+                            let wait = jittered(Duration::from_secs_f64(backoff));
+                            if !backoff_unless_cancelled(&me.cancellation_token, wait).await {
+                                info!(
+                                    "Watch cancelled during backoff for {}, exiting without retry",
+                                    me.parent_action_name
+                                );
+                                last_error = None;
+                                break;
+                            }
                         }
                     }
                     Err(err) => {
@@ -769,7 +871,229 @@ mod tests {
         });
     }
 
+    /// An informer that never connects: enough to exercise its channels.
+    fn offline_informer() -> (Informer, mpsc::Receiver<Action>) {
+        let (tx, rx) = mpsc::channel::<Action>(64);
+        let channel = Endpoint::from_static("http://localhost:1").connect_lazy();
+        let run_id = RunIdentifier {
+            name: "r1".into(),
+            ..Default::default()
+        };
+        let informer = Informer::new(
+            StateClient::Plain(StateServiceClient::new(channel)),
+            None,
+            run_id,
+            "a0".into(),
+            tx,
+        );
+        (informer, rx)
+    }
+
+    fn session(name: &str) -> Action {
+        Action::new_from_update(
+            "a0".into(),
+            ActionUpdate {
+                action_id: Some(ActionIdentifier {
+                    name: name.into(),
+                    run: Some(RunIdentifier {
+                        name: "r1".into(),
+                        ..Default::default()
+                    }),
+                }),
+                phase: flyteidl2::flyteidl::common::ActionPhase::Queued as i32,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn ready_fired_before_the_wait_is_claimed_is_not_lost() {
+        let (informer, _rx) = offline_informer();
+        informer.submit_action(session("s1")).await.unwrap();
+        informer.fire_ready_event("s1").await;
+        // Firing twice is harmless.
+        informer.fire_ready_event("s1").await;
+        let ready = informer.take_ready_waiter("s1").await.expect("parked");
+        assert!(ready.await.is_ok());
+        assert!(informer.take_ready_waiter("s1").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn completion_also_fires_ready() {
+        let (informer, _rx) = offline_informer();
+        informer.submit_action(session("s1")).await.unwrap();
+        informer.fire_completion_event("s1").await.unwrap();
+        let ready = informer.take_ready_waiter("s1").await.expect("parked");
+        assert!(ready.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn remove_wakes_a_ready_waiter() {
+        let (informer, _rx) = offline_informer();
+        informer.submit_action(session("s1")).await.unwrap();
+        let ready = informer.take_ready_waiter("s1").await.expect("parked");
+        informer.remove_action("s1").await;
+        // Woken with a closed channel rather than left hanging.
+        assert!(ready.await.is_err());
+    }
+
     // cargo test --lib informer::tests:test_informer -- --nocapture --show-output
+    /// A StateService whose Watch stream ends at once, as a server restart
+    /// ends every open watch.
+    struct EndingWatch;
+
+    #[tonic::async_trait]
+    impl flyteidl2::flyteidl::workflow::state_service_server::StateService for EndingWatch {
+        async fn put(
+            &self,
+            _: tonic::Request<flyteidl2::flyteidl::workflow::PutRequest>,
+        ) -> Result<tonic::Response<flyteidl2::flyteidl::workflow::PutResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("put"))
+        }
+        async fn get(
+            &self,
+            _: tonic::Request<flyteidl2::flyteidl::workflow::GetRequest>,
+        ) -> Result<tonic::Response<flyteidl2::flyteidl::workflow::GetResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("get"))
+        }
+        type WatchStream = std::pin::Pin<
+            Box<
+                dyn tonic::codegen::tokio_stream::Stream<
+                        Item = Result<flyteidl2::flyteidl::workflow::WatchResponse, tonic::Status>,
+                    > + Send,
+            >,
+        >;
+        async fn watch(
+            &self,
+            _: tonic::Request<flyteidl2::flyteidl::workflow::WatchRequest>,
+        ) -> Result<tonic::Response<Self::WatchStream>, tonic::Status> {
+            Ok(tonic::Response::new(Box::pin(
+                tonic::codegen::tokio_stream::empty(),
+            )))
+        }
+    }
+
+    /// A watch stream the server ends must come back as a retryable error,
+    /// not spin: before the fix `stream.message()` returned Ok(None) at once
+    /// forever and the loop never yielded, freezing the runtime it shared.
+    #[test]
+    fn a_stream_the_server_ends_returns_a_retryable_error() {
+        // The server on its own runtime and thread.
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                drop(listener);
+                addr_tx.send(addr).unwrap();
+                tonic::transport::Server::builder()
+                    .add_service(flyteidl2::flyteidl::workflow::state_service_server::StateServiceServer::new(EndingWatch))
+                    .serve(addr)
+                    .await
+                    .unwrap();
+            });
+        });
+        let addr = addr_rx.recv().unwrap();
+        // The watch on another: the regression is a spin that never yields,
+        // which no timer on its own runtime can interrupt. Judge it from here.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let r = rt.block_on(async move {
+                let channel = loop {
+                    if let Ok(c) = Endpoint::from_shared(format!("http://{addr}"))
+                        .unwrap()
+                        .connect()
+                        .await
+                    {
+                        break c;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                };
+                let (tx, _rx) = mpsc::channel::<Action>(4);
+                let run_id = RunIdentifier {
+                    org: "o".into(),
+                    project: "p".into(),
+                    domain: "d".into(),
+                    name: "r".into(),
+                };
+                let informer = Informer::new(
+                    StateClient::Plain(StateServiceClient::new(channel)),
+                    None,
+                    run_id,
+                    "a0".into(),
+                    tx,
+                );
+                informer.watch_actions(&AtomicBool::new(false)).await
+            });
+            let _ = done_tx.send(r);
+        });
+        let r = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("watch_actions spun on a stream the server ended instead of returning");
+        let err = r.expect_err("an ended stream is an error the watch task retries");
+        assert!(matches!(err, InformerError::StreamError(_)), "{err:?}");
+        assert!(is_retryable_error(&err));
+    }
+
+    #[test]
+    fn only_a_stream_that_delivered_and_stayed_up_resets_the_retries() {
+        assert!(healthy_stream(true, HEALTHY_WATCH));
+        // A message, then an immediate clean end, every time: still a failure.
+        assert!(!healthy_stream(true, Duration::from_secs(1)));
+        // Up for an hour without a message: the service never sent state.
+        assert!(!healthy_stream(false, Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn reconnects_are_jittered_between_half_and_all_of_the_backoff() {
+        for _ in 0..200 {
+            let d = jittered(Duration::from_secs(8));
+            assert!(
+                d >= Duration::from_secs(4) && d <= Duration::from_secs(8),
+                "{d:?}"
+            );
+        }
+        assert_eq!(jittered(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_stop_during_backoff_returns_at_once() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let token = CancellationToken::new();
+            let t = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                t.cancel();
+            });
+            let started = std::time::Instant::now();
+            assert!(!backoff_unless_cancelled(&token, Duration::from_secs(30)).await);
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                started.elapsed()
+            );
+            // Uncancelled, it is just the sleep.
+            assert!(
+                backoff_unless_cancelled(&CancellationToken::new(), Duration::from_millis(10))
+                    .await
+            );
+        });
+    }
+
     #[test]
     fn test_informer() {
         init_tracing();
