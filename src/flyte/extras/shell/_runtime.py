@@ -442,8 +442,7 @@ def create(
 
             1. `bash` (4+) at `/bin/bash` — the generated preamble
                uses bash-only features (arrays, `$'\\x1e'` ANSI-C
-               quoting, `read -ra`, `$((..))` arith, `<<<`
-               here-strings, `set -o pipefail`).
+               quoting, `$((..))` arith, `set -o pipefail`).
             2. **No custom ENTRYPOINT.** ContainerTask passes the bash
                invocation via `CMD`; if the image sets
                `ENTRYPOINT=["..."]`, docker prepends it and the

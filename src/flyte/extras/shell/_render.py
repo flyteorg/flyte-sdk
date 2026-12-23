@@ -49,10 +49,14 @@ def _render_command(
 
         if name not in dict_decoded:
             dict_decoded.add(name)
+            # Split on the separator with parameter expansion rather than `read`:
+            # `read` stops at the first newline and drops a trailing empty field,
+            # which would lose the rest of the dict or an empty last value.
             preamble_lines.append(
                 f"{arr_var}=(); "
                 f'if [ -n "${{{val_var}}}" ]; then '
-                f"IFS=$'\\x1e' read -ra {arr_var} <<< \"${{{val_var}}}\"; "
+                f"_sep=$'\\x1e'; _rest=\"${{{val_var}}}${{_sep}}\"; "
+                f'while [ -n "$_rest" ]; do {arr_var}+=("${{_rest%%"$_sep"*}}"); _rest="${{_rest#*"$_sep"}}"; done; '
                 f"fi"
             )
         return arr_var
