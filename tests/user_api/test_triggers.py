@@ -543,3 +543,25 @@ def test_triggered_partition_requires_on_artifact():
         inputs={"raw": flyte.TriggeredArtifact, "day": flyte.TriggeredPartition("date")},
     )
     assert ok.inputs["day"] == flyte.TriggeredPartition("date")
+
+
+def test_on_artifact_source_scope_and_partition_names():
+    automation = flyte.OnArtifact(
+        "raw_events",
+        "v1",
+        {"project": "partition-project", "domain": "partition-domain"},
+        project="producer",
+        domain="production",
+        region="us",
+    )
+    assert automation.project == "producer"
+    assert automation.domain == "production"
+    assert automation.version == "v1"
+    assert automation.partitions == {
+        "project": "partition-project",
+        "domain": "partition-domain",
+        "region": "us",
+    }
+    default = flyte.OnArtifact("raw_events")
+    assert default.project is None
+    assert default.domain is None
