@@ -11,6 +11,14 @@ if TYPE_CHECKING:
 
 PRIMARY_CONTAINER_DEFAULT_NAME = "primary"
 
+SharedGPUType = Literal["T4 shared", "L4 shared", "A10G shared", "A10 shared", "L40S shared"]
+"""
+Shared GPU devices. A "<model> shared" device requests time-sliced (or MPS) capacity: a share of one
+physical GPU on a node pool that advertises the shared accelerator for that model, so several tasks
+can run on the same GPU at once. A plain "<model>" request never lands on such a pool, and a shared
+device takes no partition.
+"""
+
 GPUType = Literal[
     "A2",
     "A10",
@@ -18,15 +26,18 @@ GPUType = Literal[
     "A100",
     "A100_80G",
     "B200",
+    "B300",
     "H100",
     "H200",
     "L4",
     "L40s",
     "T4",
+    "T4g",
     "V100",
     "RTX_PRO_4500",
     "RTX_PRO_6000",
     "GB10",
+    SharedGPUType,
 ]
 GPUQuantity = Literal[1, 2, 3, 4, 5, 6, 7, 8]
 A100Parts = Literal["1g.5gb", "2g.10gb", "3g.20gb", "4g.20gb", "7g.40gb"]
@@ -47,6 +58,15 @@ Partitions for NVIDIA H100 GPU (80GB HBM3).
 H200Parts = Literal["1g.18gb", "1g.35gb", "2g.35gb", "3g.71gb", "4g.71gb", "7g.141gb"]
 """
 Partitions for NVIDIA H200 GPU (141GB HBM3e).
+"""
+
+RTXPro6000Parts = Literal["1g.24gb", "2g.48gb", "4g.96gb"]
+"""
+Partitions for NVIDIA RTX PRO 6000 Blackwell Server Edition (96GB GDDR7).
+
+The +gfx and +me profiles are left out because the partition becomes a Kubernetes node label
+value, and label values cannot contain "+". The -me profiles are left out until the backend can
+parse them.
 """
 
 TPUType = Literal["V5E", "V5P", "V6E"]
@@ -70,6 +90,11 @@ Slices for Google Cloud TPU v6e.
 NeuronType = Literal["Inf1", "Inf2", "Trn1", "Trn1n", "Trn2", "Trn2u"]
 
 AMD_GPUType = Literal["MI100", "MI210", "MI250", "MI250X", "MI300A", "MI300X", "MI325X", "MI350X", "MI355X"]
+AMD_GPUQuantity = Literal[1, 8]
+"""
+AMD GPU counts accepted by `AMD_GPU()` and the `"<type>:<count>"` strings: one GPU or a full 8-GPU node.
+Use `Device(quantity=..., device_class="AMD_GPU", device=...)` for any other count.
+"""
 
 HABANA_GAUDIType = Literal["Gaudi1"]
 
@@ -129,6 +154,14 @@ Accelerators = Literal[
     "B200:6",
     "B200:7",
     "B200:8",
+    "B300:1",
+    "B300:2",
+    "B300:3",
+    "B300:4",
+    "B300:5",
+    "B300:6",
+    "B300:7",
+    "B300:8",
     # H100
     "H100:1",
     "H100:2",
@@ -190,6 +223,14 @@ Accelerators = Literal[
     "T4:6",
     "T4:7",
     "T4:8",
+    "T4g:1",
+    "T4g:2",
+    # Shared (time-sliced or MPS) GPUs
+    "T4 shared:1",
+    "L4 shared:1",
+    "A10G shared:1",
+    "A10 shared:1",
+    "L40S shared:1",
     # Trn1
     "Trn1:1",
     "Trn1:4",
@@ -242,22 +283,31 @@ Accelerators = Literal[
     "Inf2:12",
     # MI100
     "MI100:1",
+    "MI100:8",
     # MI210
     "MI210:1",
+    "MI210:8",
     # MI250
     "MI250:1",
+    "MI250:8",
     # MI250X
     "MI250X:1",
+    "MI250X:8",
     # MI300A
     "MI300A:1",
+    "MI300A:8",
     # MI300X
     "MI300X:1",
+    "MI300X:8",
     # MI325X
     "MI325X:1",
+    "MI325X:8",
     # MI350X
     "MI350X:1",
+    "MI350X:8",
     # MI355X
     "MI355X:1",
+    "MI355X:8",
     # Habana Gaudi
     "Gaudi1:1",
     # Apple Silicon (devbox-local)
@@ -327,15 +377,19 @@ class Device:
 
 
 def GPU(
-    device: GPUType, quantity: GPUQuantity, partition: A100Parts | A100_80GBParts | H100Parts | H200Parts | None = None
+    device: GPUType,
+    quantity: GPUQuantity,
+    partition: A100Parts | A100_80GBParts | H100Parts | H200Parts | RTXPro6000Parts | None = None,
 ) -> Device:
     """
     Create a GPU device instance.
 
     Args:
-        device: The type of GPU (e.g., "T4", "A100").
+        device: The type of GPU (e.g., "T4", "A100"). A "<model> shared" device such as "T4 shared"
+            requests time-sliced (or MPS) capacity on a pool that advertises the shared accelerator.
         quantity: The number of GPUs of this type.
         partition: The partition of the GPU (e.g., "1g.5gb", "2g.10gb" for gpus) or ("1x1", ... for tpus).
+            A shared device takes no partition.
 
     Returns:
         Device instance.
@@ -345,6 +399,11 @@ def GPU(
     device = _normalize_gpu_type(device)  # type: ignore[assignment]  # ty: ignore[invalid-assignment]
     if device not in get_args(GPUType):
         raise ValueError(f"Invalid GPU type: {device}. Must be one of {get_args(GPUType)}")
+    if partition is not None and device in get_args(SharedGPUType):
+        raise ValueError(
+            f"A shared GPU takes no partition, got {partition!r} for {device}. "
+            "Request a plain device to use a MIG partition."
+        )
     if partition is not None and device == "A100":
         if partition not in get_args(A100Parts):
             raise ValueError(f"Invalid partition for A100: {partition}. Must be one of {get_args(A100Parts)}")
@@ -357,6 +416,11 @@ def GPU(
     elif partition is not None and device == "H200":
         if partition not in get_args(H200Parts):
             raise ValueError(f"Invalid partition for H200: {partition}. Must be one of {get_args(H200Parts)}")
+    elif partition is not None and device == "RTX_PRO_6000":
+        if partition not in get_args(RTXPro6000Parts):
+            raise ValueError(
+                f"Invalid partition for RTX_PRO_6000: {partition}. Must be one of {get_args(RTXPro6000Parts)}"
+            )
     return Device(device=device, quantity=quantity, partition=partition, device_class="GPU")
 
 
@@ -401,20 +465,29 @@ def Neuron(device: NeuronType) -> Device:
     return Device(device=device, quantity=1, device_class="NEURON")
 
 
-def AMD_GPU(device: AMD_GPUType) -> Device:
+def AMD_GPU(device: AMD_GPUType, quantity: AMD_GPUQuantity = 1) -> Device:
     """
     Create an AMD GPU device instance.
+
+    The same as the `gpu="<device>:<quantity>"` string form, e.g. `AMD_GPU("MI355X", 8)` is `gpu="MI355X:8"`.
 
     Args:
         device: Device type (e.g., "MI100", "MI210", "MI250", "MI250X", "MI300A", "MI300X", "MI325X", "MI350X",
             "MI355X").
+        quantity: The number of AMD GPUs of this type: 1, or 8 for a full 8-GPU node. Defaults to 1. For any
+            other count, use `Device(quantity=..., device_class="AMD_GPU", device=...)`.
 
     Returns:
         Device instance.
     """
     if device not in get_args(AMD_GPUType):
         raise ValueError(f"Invalid AMD GPU type: {device}. Must be one of {get_args(AMD_GPUType)}")
-    return Device(device=device, quantity=1, device_class="AMD_GPU")
+    if quantity not in get_args(AMD_GPUQuantity):
+        raise ValueError(
+            f"Invalid AMD GPU quantity: {quantity}. AMD GPUs are requested as 1 or a full 8-GPU node, "
+            f"so quantity must be one of {get_args(AMD_GPUQuantity)}."
+        )
+    return Device(device=device, quantity=quantity, device_class="AMD_GPU")
 
 
 def HABANA_GAUDI(device: HABANA_GAUDIType) -> Device:
@@ -561,8 +634,13 @@ class Resources:
             - `Device`: Advanced config via `GPU()`, `TPU()`, or `Device()` for partitioning
               and custom device types. See `GPU`, `TPU`, `Device` for details.
 
-            Supported GPU types include A2, T4, L4, L40s, A10, A10G, A100, A100_80G, B200, H100, H200, V100.
-            GPU partitioning (MIG) is available on A100, A100_80G, H100, and H200.
+            Supported GPU types include A2, T4, L4, L40s, A10, A10G, A100, A100_80G, B200, H100, H200, V100,
+            RTX_PRO_4500, RTX_PRO_6000, and GB10.
+            AMD GPUs (MI100, MI210, MI250, MI250X, MI300A, MI300X, MI325X, MI350X, MI355X) take 1 or a full
+            8-GPU node, e.g. `"MI355X:8"` or `AMD_GPU("MI355X", 8)`; other counts need `Device(...)`.
+            GPU partitioning (MIG) is available on A100, A100_80G, H100, H200, and RTX_PRO_6000.
+            Time-sliced (or MPS) shares come from `GPU("T4 shared", 1)` and the other
+            `SharedGPUType` devices.
         disk: Ephemeral disk storage as a string with Kubernetes units
             (e.g., `"10Gi"`, `"100Gi"`, `"1Ti"`). Automatically cleaned up when the task completes.
         shm: Shared memory (`/dev/shm`) allocation. Useful for ML data loading

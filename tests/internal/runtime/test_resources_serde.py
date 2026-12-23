@@ -1,3 +1,5 @@
+from typing import get_args
+
 import pytest
 from flyteidl2.core import tasks_pb2
 
@@ -8,7 +10,7 @@ from flyte._internal.runtime.resources_serde import (
     get_proto_extended_resources,
     get_proto_resources,
 )
-from flyte._resources import GPU, Resources
+from flyte._resources import AMD_GPU, GPU, Device, GPUType, Resources, SharedGPUType
 
 
 def test_cpu_single():
@@ -53,6 +55,12 @@ def test_gpu_int():
         "A100_80G:2",
         "L4:1",
         "L40s:2",
+        "T4g:1",
+        "B300:8",
+        "B200:8",
+        "H200:8",
+        "A2:1",
+        "GB10:1",
     ],
 )
 def test_gpu_accelerator_mapping(gpu_str):
@@ -149,6 +157,14 @@ def test_gpu_partition_size():
     assert acc.partition_size == "1g.5gb"
 
 
+def test_gpu_partition_size_rtx_pro_6000():
+    res = Resources(gpu=GPU("RTX_PRO_6000", 1, partition="1g.24gb"))
+    acc = _get_gpu_extended_resource_entry(res)
+    assert acc is not None
+    assert acc.device == "nvidia-rtx-pro-6000"
+    assert acc.partition_size == "1g.24gb"
+
+
 def test_device_class_with_fallback():
     """Test that unknown device_class falls back to NVIDIA_GPU"""
     from flyte._resources import Device
@@ -172,3 +188,54 @@ def test_accelerator_map_with_fallback():
     acc = _get_gpu_extended_resource_entry(res)
     assert acc is not None
     assert acc.device == "CustomGPU-X1000"  # Should use original device string as fallback
+
+
+def test_every_gpu_type_has_a_device_mapping():
+    # Every dedicated GPU the SDK accepts must normalize to a node label; shared GPUs are sent as is.
+    missing = set(get_args(GPUType)) - set(get_args(SharedGPUType)) - set(ACCELERATOR_DEVICE_MAP)
+    assert not missing
+
+
+@pytest.mark.parametrize("device", ["T4 shared", "L4 shared", "A10G shared", "A10 shared", "L40S shared"])
+def test_gpu_shared_device_string(device):
+    # Sent as is, with no partition. The backend maps "T4 shared" to the nvidia-tesla-t4-shared node
+    # label, so the node selector and toleration target the shared pool and never the plain one.
+    res = Resources(gpu=GPU(device, 2))
+    ext = get_proto_extended_resources(res)
+    assert ext is not None
+    acc = ext.gpu_accelerator
+    assert acc.device == device
+    assert device not in ACCELERATOR_DEVICE_MAP
+    assert acc.device_class == tasks_pb2.GPUAccelerator.NVIDIA_GPU
+    assert acc.WhichOneof("partition_size_value") is None
+
+
+def test_gpu_shared_accelerator_string():
+    acc = _get_gpu_extended_resource_entry(Resources(gpu="T4 shared:1"))
+    assert acc is not None
+    assert acc.device == "T4 shared"
+
+
+@pytest.mark.parametrize(
+    "gpu",
+    [
+        "MI355X:8",
+        AMD_GPU("MI355X", 8),
+        Device(quantity=8, device_class="AMD_GPU", device="MI355X"),
+    ],
+)
+def test_amd_gpu_multi_quantity_to_proto(gpu):
+    """Every spelling of 8x MI355X serializes to an AMD accelerator with a GPU request of 8"""
+    res = Resources(gpu=gpu)
+
+    proto = get_proto_resources(res)
+    assert proto is not None
+    gpu_entries = [e for e in proto.requests if e.name == tasks_pb2.Resources.ResourceName.GPU]
+    assert len(gpu_entries) == 1
+    assert gpu_entries[0].value == "8"
+
+    ext = get_proto_extended_resources(res)
+    assert ext is not None
+    assert ext.gpu_accelerator.device == "MI355X"
+    assert ext.gpu_accelerator.device_class == tasks_pb2.GPUAccelerator.AMD_GPU
+    assert not ext.gpu_accelerator.partition_size

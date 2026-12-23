@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import itertools
 import json
 import logging
 import os
@@ -11,17 +12,12 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType, ModuleType
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional, Sequence
 
-import rich.box
 import rich.repr
 import rich_click as click
 from click import exceptions as click_exceptions
 from rich.console import Console
-from rich.panel import Panel
-from rich.pretty import pretty_repr
-from rich.table import Table
-from rich.traceback import Traceback
 
 import flyte
 import flyte.errors
@@ -29,6 +25,9 @@ from flyte._logging import LogFormat
 from flyte.config import Config
 
 if TYPE_CHECKING:
+    from rich.panel import Panel
+    from rich.table import Table
+
     from flyte.cli._run import RunArguments
 
 OutputFormat = Literal["table", "json", "table-simple", "json-raw"]
@@ -206,6 +205,11 @@ class InvokeBaseMixin:
         try:
             return super().invoke(ctx)  # type: ignore
         except ConnectError as e:
+            from flyte._internal.controllers.remote._org_limits import org_refusal
+
+            if (refusal := org_refusal(e)) is not None:
+                # An org limit or entitlement refusal: say which, the numbers, and where to raise it.
+                raise click.ClickException(str(refusal)) from e
             if e.code == Code.UNAUTHENTICATED:
                 raise click.ClickException(f"Authentication failed. Please check your credentials. {e.message}")
             if e.code == Code.NOT_FOUND:
@@ -225,6 +229,12 @@ class InvokeBaseMixin:
             raise click.ClickException(f"RPC error invoking command: {e!s}") from e
         except flyte.errors.InitializationError as e:
             raise click.ClickException(f"Initialization failed. Pass remote config for CLI. (Reason: {e})")
+        except (flyte.errors.OrgLimitExceededError, flyte.errors.OrgEntitlementRequiredError) as e:
+            raise click.ClickException(str(e)) from e
+        except flyte.errors.ResourceExhaustedError as e:
+            if e.org_limit is None:
+                raise click.ClickException(f"{e.kind} failure, {e.code}. {e}") from e
+            raise click.ClickException(str(e)) from e
         except flyte.errors.BaseRuntimeError as e:
             raise click.ClickException(f"{e.kind} failure, {e.code}. {e}") from e
         except click_exceptions.Exit as e:
@@ -234,14 +244,68 @@ class InvokeBaseMixin:
             # Do not raise an error if no arguments are passed, just show the help message.
             # https://github.com/pallets/click/pull/1489
             return None
+        except click_exceptions.UsageError:
+            # Usage errors from a subcommand already say what is wrong and point at its --help.
+            # Wrapping them would drop that and prefix "Error invoking command" once per group.
+            raise
         except Exception as e:
             if ctx.obj and ctx.obj.log_level and ctx.obj.log_level <= logging.DEBUG:
                 # If the user has requested verbose output, print the full traceback
+                from rich.traceback import Traceback
+
                 console = get_console()
                 console.print(Traceback.from_exception(type(e), e, e.__traceback__))
                 exit(1)
             else:
                 raise click.ClickException(f"Error invoking command: {e}") from e
+
+
+# Values someone might try to pass to a boolean flag, as in `--block False`.
+_BOOL_WORDS = frozenset({"true", "false", "t", "f", "yes", "no", "y", "n", "on", "off", "1", "0"})
+
+
+def bool_flag_value_hint(params: Iterable[click.Parameter], args: Sequence[str]) -> str | None:
+    """
+    Explain how to set a boolean flag when `args` pass it a value, as in `--block False`.
+
+    Boolean task inputs are flags, so click leaves the value behind and reports it as an unexpected
+    extra argument without saying which option it belonged to. Returns None when no flag in `args`
+    is followed by a boolean word.
+    """
+    flags: dict[str, click.Option] = {}
+    for p in params:
+        if isinstance(p, click.Option) and p.is_flag and not p.count:
+            for opt in p.opts:
+                flags[opt] = p
+    for flag, value in itertools.pairwise(args):
+        option = flags.get(flag)
+        if option is None or value.lower() not in _BOOL_WORDS:
+            continue
+        if option.secondary_opts:
+            how = f"Pass '{option.opts[0]}' for True or '{option.secondary_opts[0]}' for False."
+        else:
+            how = f"Pass '{option.opts[0]}' for True, or leave it out for False."
+        return f"'{flag}' is a boolean flag and does not take a value, so '{value}' was not used. {how}"
+    return None
+
+
+class BoolFlagValueHintMixin(click.Command):
+    """
+    Adds a hint to click's "Got unexpected extra argument" error when the extra argument is a value
+    passed to a boolean flag, for commands whose options are built from task inputs. List it before
+    the concrete command class, as in `class RunTaskCommand(BoolFlagValueHintMixin, click.RichCommand)`.
+    """
+
+    def parse_args(self, ctx: click.Context, args: List[str]) -> List[str]:
+        # click consumes `args` while parsing, so keep a copy to inspect if parsing fails.
+        original = list(args)
+        try:
+            return super().parse_args(ctx, args)
+        except click.UsageError as e:
+            hint = bool_flag_value_hint(self.get_params(ctx), original)
+            if hint is None:
+                raise
+            raise click.UsageError(f"{e.message}\n{hint}", ctx=e.ctx) from e
 
 
 class CommandBase(InvokeBaseMixin, click.RichCommand):
@@ -407,8 +471,15 @@ class FileGroup(GroupBase):
         raise NotImplementedError
 
 
+# Columns whose values are all at most this long (booleans, phases, small counts) are never
+# folded when the table is too wide for the terminal. Folding them only splits a word like
+# "False" across two lines and saves almost no space.
+_SHORT_VALUE_WIDTH = 10
+
+
 def _table_format(table: Table, vals: Iterable[Any]) -> Table:
     headers = None
+    rows: List[List[str]] = []
     has_rich_repr = False
     for p in vals:
         if hasattr(p, "__rich_repr__"):
@@ -418,21 +489,42 @@ def _table_format(table: Table, vals: Iterable[Any]) -> Table:
         o = list(p.__rich_repr__()) if has_rich_repr else p
         if headers is None:
             headers = [k for k, _ in o]
-            for h in headers:
-                if "name" in h.casefold():
-                    # Keep name/identifier columns on a single line for readability,
-                    # since they are often used to copy-paste or reference specific resources
-                    table.add_column(h.capitalize(), no_wrap=True)
-                else:
-                    table.add_column(h.capitalize(), overflow="fold")
-        table.add_row(*[str(v) for _, v in o])
+        rows.append([str(v) for _, v in o])
+
+    headers = headers or []
+    longest = [max((_text_width(row[i]) for row in rows if i < len(row)), default=0) for i in range(len(headers))]
+    # Each column costs its content plus two cells of padding and one of border.
+    natural_width = sum(max(len(h), n) + 3 for h, n in zip(headers, longest)) + 1
+    too_wide = natural_width > get_console().width
+
+    for h, n in zip(headers, longest):
+        if "name" in h.casefold():
+            # Keep name/identifier columns on a single line for readability,
+            # since they are often used to copy-paste or reference specific resources
+            table.add_column(h.capitalize(), no_wrap=True)
+        elif too_wide and n <= _SHORT_VALUE_WIDTH:
+            # Pin short columns to the width of their values, so only the header folds and
+            # the wider columns give up the space instead.
+            table.add_column(h.capitalize(), overflow="fold", width=max(n, 1))
+        else:
+            table.add_column(h.capitalize(), overflow="fold")
+    for row in rows:
+        table.add_row(*row)
     return table
+
+
+def _text_width(value: str) -> int:
+    return max((len(line) for line in value.splitlines()), default=0)
 
 
 def format(title: str, vals: Iterable[Any], of: OutputFormat = "table") -> Table | Any:
     """
     Get a table from a list of values.
     """
+    import rich.box
+    from rich.pretty import pretty_repr
+    from rich.table import Table
+
     match of:
         case "table-simple":
             return _table_format(Table(title, box=None), vals)
@@ -469,6 +561,8 @@ def get_panel(title: str, renderable: Any, of: OutputFormat = "table") -> Panel:
     """
     if of in ["table-simple", "json", "json-raw"]:
         return renderable
+    from rich.panel import Panel
+
     return Panel.fit(
         renderable,
         title=f"[{PREFERRED_ACCENT_COLOR}]{title}[/{PREFERRED_ACCENT_COLOR}]",

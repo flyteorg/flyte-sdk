@@ -13,9 +13,11 @@ from flyte._image import (
     CopyConfig,
     Image,
     UVScript,
+    _detect_python_version,
     _get_base_registry,
     _get_configured_registry,
     _get_push_registry,
+    _ssh_extra_requirements,
     resolve_code_bundle_layer,
 )
 from flyte._internal.imagebuild.docker_builder import PipAndRequirementsHandler
@@ -207,6 +209,42 @@ def test_install_flyte_false_builds_full_image():
     assert img.registry is None
 
 
+@pytest.mark.parametrize("sdk_version", ["2.15.0", "2.15.0.dev1+gabc1234"], ids=["released", "dev"])
+def test_default_image_rejects_python_below_minimum(sdk_version):
+    """The installed flyte neither runs on a Python below the minimum nor has a published image for it."""
+    with patch("flyte._version.__version__", sdk_version):
+        with pytest.raises(
+            ValueError, match=r"not available for Python 3\.10.*Python 3\.11 or newer.*2\.14 releases.*2\.14\.1"
+        ):
+            Image.from_debian_base(python_version=(3, 10))
+
+
+def test_default_image_error_names_a_last_release_only_when_known():
+    """The hint about the last release applies to the Python version that was asked for, or is left out."""
+    with pytest.raises(ValueError) as exc_info:
+        Image.from_debian_base(python_version=(3, 9))
+    message = str(exc_info.value)
+    assert "not available for Python 3.9" in message
+    assert "flyte_version" not in message
+
+
+def test_default_image_allows_old_python_with_explicit_flyte_version():
+    """An explicit flyte_version selects an older release, whose image can exist for that Python."""
+    img = Image.from_debian_base(python_version=(3, 10), flyte_version="2.14.1")
+    assert img.uri == "ghcr.io/flyteorg/flyte:py3.10-v2.14.1"
+
+
+def test_default_image_allows_minimum_python():
+    img = Image.from_debian_base(python_version=(3, 11))
+    assert img.python_version == (3, 11)
+
+
+def test_default_image_without_flyte_allows_old_python():
+    """install_flyte=False leaves installing flyte to the caller, so the Python version is not checked."""
+    img = Image.from_debian_base(python_version=(3, 10), install_flyte=False)
+    assert img.base_image == "python:3.10-slim-trixie"
+
+
 def test_image_from_uv_script():
     script_path = Path(__file__).parent / "resources" / "sample_uv_script.py"
     img = Image.from_uv_script(script_path, name="uvtest", registry="localhost", python_version=(3, 12))
@@ -323,7 +361,7 @@ def test_image_uri_consistency_for_uvscript():
     img = Image.from_uv_script(
         "./agent_simulation_loadtest.py", name="flyte", registry="ghcr.io/flyteorg", python_version=(3, 12)
     )
-    assert img.base_image == "python:3.12-slim-bookworm", "Base image should be python:3.12-slim-bookworm"
+    assert img.base_image == "python:3.12-slim-trixie", "Base image should be python:3.12-slim-trixie"
 
 
 def test_poetry_project_validate_missing_pyproject():
@@ -1159,6 +1197,35 @@ def test_from_ref_name_is_not_cloned():
     assert image._is_cloned is False
 
 
+@pytest.mark.parametrize("base", [None, ""])
+def test_from_base_without_uri_is_lenient_at_definition_time(base):
+    """Image definitions also run inside the task container, so `from_base` itself must not raise."""
+    Image.from_base(base)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("base", [None, ""])
+def test_from_base_without_uri_raises_user_error_on_uri(base):
+    """A missing base image URI is a user error, not an SDK crash (FLYTE-SDK-8Z)."""
+    from flyte.errors import ImageBuildError
+
+    img = Image.from_base(base)  # type: ignore[arg-type]
+    with pytest.raises(ImageBuildError, match=r"`Image\.from_base\(\)` was given `None` or an empty string"):
+        _ = img.uri
+
+
+def test_from_base_uri_returns_base_image():
+    assert Image.from_base("ghcr.io/example/my-image:1.0").uri == "ghcr.io/example/my-image:1.0"
+
+
+def test_cloned_image_without_name_raises_user_error_on_uri():
+    """`clone()` without a name on a nameless image is reachable via public API; report it as a user error."""
+    from flyte.errors import ImageBuildError
+
+    img = Image.from_base("ghcr.io/example/my-image:1.0").clone(registry="ghcr.io/example")
+    with pytest.raises(ImageBuildError, match=r"Pass `name=` when calling `clone\(\)`"):
+        _ = img.uri
+
+
 def test_default_image_dev_mode_pypi_fallback(monkeypatch):
     """
     In dev mode with no local dist folder, the default image should install
@@ -1245,3 +1312,69 @@ def test_debian_base_image_gets_configured_registry(no_ambient_registry):
         img = Image.from_debian_base(name="my-app").with_pip_packages("requests")
     assert img.registry == "cfg.registry.io/team"
     assert img.uri.startswith("cfg.registry.io/team/my-app:")
+
+
+@pytest.fixture
+def fresh_python_version_warning(monkeypatch):
+    """Reset the once-per-process flag and capture the flyte logger's warnings."""
+    import flyte._image as image_module
+    import flyte._logging as flyte_logging
+
+    monkeypatch.setattr(image_module, "_warned_python_version_inferred", False)
+    monkeypatch.delenv("FLYTE_INTERNAL_EXECUTION_PROJECT", raising=False)
+    warning = MagicMock()
+    monkeypatch.setattr(flyte_logging.logger, "warning", warning)
+    return warning
+
+
+def test_from_debian_base_warns_once_when_python_version_is_inferred(fresh_python_version_warning):
+    import sys
+
+    first = Image.from_debian_base()
+    Image.from_debian_base(name="another")
+
+    assert fresh_python_version_warning.call_count == 1
+    message = fresh_python_version_warning.call_args.args[0]
+    major, minor = sys.version_info[:2]
+    assert f"Python {major}.{minor} from the local interpreter" in message
+    assert f"python_version=({major}, {minor})" in message
+    # The behavior is unchanged: the local interpreter's version is still used.
+    assert first.python_version == (major, minor)
+
+
+def test_from_debian_base_with_python_version_does_not_warn(fresh_python_version_warning):
+    image = Image.from_debian_base(python_version=(3, 12))
+    assert image.python_version == (3, 12)
+    fresh_python_version_warning.assert_not_called()
+
+
+def test_python_version_warning_is_skipped_inside_a_task_container(fresh_python_version_warning, monkeypatch):
+    monkeypatch.setenv("FLYTE_INTERNAL_EXECUTION_PROJECT", "p")
+    Image.from_debian_base()
+    fresh_python_version_warning.assert_not_called()
+
+
+def test_default_auto_image_does_not_warn(fresh_python_version_warning):
+    import flyte
+
+    env = flyte.TaskEnvironment(name="auto_image_env")
+
+    @env.task
+    def noop() -> None: ...
+
+    assert noop.image.python_version == _detect_python_version()
+    fresh_python_version_warning.assert_not_called()
+
+
+def test_ssh_extra_requirements_come_from_flytes_metadata():
+    """The `ssh` extra is read from flyte's metadata, without its `extra == "ssh"` marker."""
+    reqs = _ssh_extra_requirements()
+    assert any(r.startswith("asyncssh") for r in reqs)
+    assert not any(";" in r for r in reqs)
+
+
+def test_ssh_extra_requirements_empty_without_flyte_metadata():
+    from importlib.metadata import PackageNotFoundError
+
+    with patch("importlib.metadata.requires", side_effect=PackageNotFoundError("flyte")):
+        assert _ssh_extra_requirements() == ()
