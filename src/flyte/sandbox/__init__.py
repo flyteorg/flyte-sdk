@@ -8,14 +8,16 @@ Warning: Experimental feature: alpha — APIs may change without notice.
 
 **1. Orchestration sandbox** — powered by Monty
 Runs pure Python *orchestration logic* (control flow, routing, aggregation)
-with zero overhead. The Monty runtime enforces strong restrictions:
-no imports, no IO, no network access, microsecond startup.  Used via
+with negligible overhead. The Monty runtime enforces strong restrictions:
+no filesystem, network or OS access and only a small pure-Python subset of
+the standard library.  Used via
 `@env.sandbox.orchestrator` or `flyte.sandbox.orchestrator_from_str()`.
 
 Sandboxed orchestrators are:
 
 - **Side-effect free**: No filesystem, network, or OS access
-- **Microsecond startup**: No container spin-up — runs in the same process
+- **Near-instant startup**: No container spin-up — code runs on a pooled
+  Monty worker subprocess that is spawned once and reused
 - **Multiplexable**: Many orchestrators run safely on the same Python process
 
 Example:
@@ -130,30 +132,26 @@ Notes:
   `packages` argument.
 """
 
+from typing import TYPE_CHECKING, Any
+
 from ._api import orchestrate_local, orchestrator_from_str
-from ._code_sandbox import ImageConfig, create, sandbox_environment
 from ._code_task import CodeTaskTemplate
 from ._config import SandboxedConfig
 from ._task import SandboxedTaskTemplate
 
 ORCHESTRATOR_SYNTAX_PROMPT = """\
 CRITICAL — Sandbox syntax restrictions (Monty runtime):
-- No imports allowed. All available functions are provided directly.
-- No subscript assignment: `d[key] = value` and `l[i] = value` are FORBIDDEN.
-- Reading subscripts is OK: `x = d[key]` and `x = l[i]` work fine.
-- Build lists with .append() and list literals, NOT by index assignment.
-- Build dicts ONLY as literals: {"k": v, ...}. Never mutate them after creation.
-- To aggregate data, use lists of tuples/dicts, not mutating a dict.
-- No `class` definitions.
-- No `with` statements.
-- No `try`/`except` blocks.
-- No walrus operator (`:=`).
-- No `yield` or `yield from` (generators).
-- No `global` or `nonlocal` declarations.
-- No set literals or set comprehensions.
+- The sandbox runs a Python subset. All available functions are provided directly; call them \
+synchronously (no `await`).
+- Imports: only a small pure-Python subset of the standard library is available \
+(math, json, re, datetime, collections, itertools, functools). No third-party packages, \
+and no os/time/random/statistics.
+- No clock: `datetime.now()` and `date.today()` raise. Take dates as inputs; date arithmetic \
+and parsing work.
+- No `yield` / `yield from` (generator functions). Generator expressions are fine inside \
+sum()/any()/all()/list(), but do NOT call next() on one — use a for loop with break.
 - No `del` statements.
-- No augmented assignment: `x += 1` is FORBIDDEN. Use `x = x + 1` instead.
-- No `assert` statements.
+- No filesystem, network or OS access.
 - The last expression in your code is the return value.
 
 Type restrictions:
@@ -162,8 +160,7 @@ Type restrictions:
 - Opaque IO handle types (pass-through only, cannot be inspected): File, Dir, DataFrame.
 - Optional[T] and Union of allowed types are permitted.
 - Custom classes, dataclasses, Pydantic models, and any other user-defined types are NOT allowed.
-- set and frozenset are allowed as function parameter/return types but set literals and \
-set comprehensions are not supported in code.
+- set and frozenset are allowed as function parameter/return types.
 
 Built-in functions:
 - `flyte_map(task_name, *iterables, concurrency=0, group_name=None, return_exceptions=True)` \
@@ -171,6 +168,25 @@ Built-in functions:
 string (e.g. `"double"`). Returns a list of results. Mirrors `flyte.map` semantics including \
 concurrency limits and exception handling. Example: `flyte_map("double", items)` or \
 `flyte_map("add", xs, ys, concurrency=4)`."""
+
+if TYPE_CHECKING:
+    from ._code_sandbox import ImageConfig, create, sandbox_environment
+
+# The code sandbox defines the `sandbox-runtime` TaskEnvironment at module level, and every
+# TaskEnvironment registers itself on creation. Importing it eagerly here meant that anything
+# importing `flyte.sandbox` (including `flyte.orchestrator`) registered `sandbox-runtime`, so
+# `flyte deploy --all` tried to build its image even when the code sandbox was never used.
+# Load it only when one of its names is accessed.
+_CODE_SANDBOX_EXPORTS = frozenset({"ImageConfig", "create", "sandbox_environment"})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _CODE_SANDBOX_EXPORTS:
+        from . import _code_sandbox
+
+        return getattr(_code_sandbox, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ORCHESTRATOR_SYNTAX_PROMPT",

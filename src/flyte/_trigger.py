@@ -631,6 +631,23 @@ TriggeredArtifact = _triggered_artifact()
 
 @rich.repr.auto
 @dataclass(frozen=True)
+class TriggeredPartition:
+    """
+    Bind one partition value of the triggering artifact version to a task input of
+    an artifact trigger: `inputs={"day": flyte.TriggeredPartition("date")}` supplies
+    the new version's `date` partition (a datetime for the time partition, a string
+    for a string partition).
+    """
+
+    key: str
+
+    def __post_init__(self):
+        if not self.key:
+            raise ValueError("TriggeredPartition requires a non-empty partition key")
+
+
+@rich.repr.auto
+@dataclass(frozen=True, init=False)
 class OnArtifact:
     """
     Artifact-based automation for use with `Trigger`: fire a run whenever a new
@@ -638,7 +655,8 @@ class OnArtifact:
 
     Bind the triggering artifact to a task input with the `flyte.TriggeredArtifact`
     sentinel in the trigger's `inputs` (analogous to `flyte.TriggerTime` for
-    schedules). Other inputs may carry regular default values.
+    schedules), and a partition value of it with `flyte.TriggeredPartition("date")`.
+    Other inputs may carry regular default values.
 
     Example:
 
@@ -652,24 +670,54 @@ class OnArtifact:
     @env.task(triggers=[retrain])
     async def validate(model: File, threshold: float) -> str:
         ...
+
+    # Fire per partition: only US versions, passing the day being published.
+    daily = flyte.Trigger(
+        name="clean_us",
+        automation=flyte.OnArtifact("raw_events", region="us"),
+        inputs={"raw": flyte.TriggeredArtifact, "day": flyte.TriggeredPartition("date")},
+    )
     ```
 
     Args:
         name: Name of the artifact to watch, scoped to the task's project/domain (required).
         version: Optional exact version pin — fire only when precisely this version is
             created. Default `None` fires on any new version.
+        partitions: Fire only for versions whose string partitions carry every one of
+            these key/value pairs, e.g. `{"region": "us"}`. Also accepted as keyword
+            arguments: `OnArtifact("raw_events", region="us")`.
     """
 
     name: str
     version: str | None = None
+    partitions: Mapping[str, str] | None = None
 
-    def __post_init__(self):
-        if not self.name:
+    def __init__(
+        self,
+        name: str,
+        version: str | None = None,
+        partitions: Mapping[str, str] | None = None,
+        **partition_kwargs: str,
+    ):
+        if not name:
             raise ValueError("OnArtifact requires a non-empty artifact name")
+        merged: dict[str, str] = {**(partitions or {}), **partition_kwargs}
+        for k, v in merged.items():
+            if not isinstance(v, str):
+                raise TypeError(
+                    f"OnArtifact partition {k!r} must be a string value, got {type(v).__name__}; "
+                    "partition triggers match string partitions only"
+                )
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "version", version)
+        object.__setattr__(self, "partitions", merged or None)
 
     def __str__(self):
         version = f"@{self.version}" if self.version else ""
-        return f"Artifact Trigger: on new version of {self.name}{version}"
+        parts = ""
+        if self.partitions:
+            parts = " [" + ", ".join(f"{k}={v}" for k, v in self.partitions.items()) + "]"
+        return f"Artifact Trigger: on new version of {self.name}{version}{parts}"
 
 
 @rich.repr.auto
@@ -755,11 +803,15 @@ class FixedRate:
 @dataclass(frozen=True)
 class Trigger:
     """
-    Specification for a scheduled trigger that can be associated with any Flyte task.
+    Specification for a trigger that can be associated with any Flyte task.
 
-    Triggers run tasks on a schedule (cron or fixed-rate). They are set only in the
-    `@env.task` decorator via the `triggers` parameter. The same `Trigger` object
-    can be associated with multiple tasks.
+    A trigger is a named, pre-bound launch configuration for a task (default inputs,
+    queue, env vars, notifications, ...). It may optionally carry an *automation*
+    that fires it on a schedule (`Cron`/`FixedRate`) or when a new artifact version
+    is published (`OnArtifact`). A trigger with no automation is fired only
+    on demand (for example from the UI or via the API). Triggers are set only in
+    the `@env.task` decorator via the `triggers` parameter. The same `Trigger`
+    object can be associated with multiple tasks.
 
     Predefined convenience constructors are available: `Trigger.hourly()`,
     `Trigger.daily()`, `Trigger.weekly()`, `Trigger.monthly()`, and
@@ -782,7 +834,9 @@ class Trigger:
 
     Args:
         name: Unique name for the trigger (required).
-        automation: Schedule type — `Cron(...)` or `FixedRate(...)` (required).
+        automation: What fires the trigger — `Cron(...)`, `FixedRate(...)` or
+            `OnArtifact(...)`. `None` (default) means the trigger has no automation
+            and is only fired on demand.
         description: Human-readable description (max 255 characters). Default `""`.
         auto_activate: Whether to activate the trigger automatically on deployment.
             Default `True`.
@@ -804,10 +858,26 @@ class Trigger:
         annotations: Kubernetes annotations to attach to triggered runs.
         custom_context: Metadata propagated through the entire task hierarchy of
             triggered runs. Readable inside any task via `flyte.ctx().custom_context`.
+        task_version: Pin the trigger to this version of the task. `None` (default) means the
+            trigger follows the task: every `flyte deploy` points it at the version being
+            deployed. When set, deploying other versions leaves the trigger on this version,
+            while the rest of its spec (automation, inputs, activation, run settings) is still
+            updated from code. The version must already be deployed (or be the one being
+            deployed). Promote or roll back by changing the pin and redeploying.
+
+    Example (keep a production entrypoint on a released version while CI deploys pre-releases):
+
+    ```python
+    prod = flyte.Trigger(name="prod", automation=flyte.Cron("0 6 * * *"), task_version="v1.4.0")
+
+    @env.task(triggers=[prod])
+    async def entrypoint() -> None:
+        ...
+    ```
     """
 
     name: str
-    automation: Union[Cron, FixedRate, OnArtifact]
+    automation: Union[Cron, FixedRate, OnArtifact, None] = None
     description: str = ""
     auto_activate: bool = True
     inputs: Dict[str, Any] | None = None
@@ -820,12 +890,15 @@ class Trigger:
     annotations: Mapping[str, str] | None = None
     notifications: NamedRule | Notification | Tuple[Notification, ...] | None = None
     custom_context: Mapping[str, str] | None = None
+    task_version: str | None = None
 
     def __post_init__(self):
         if not self.name:
             raise ValueError("Trigger name cannot be empty")
-        if self.automation is None:
-            raise ValueError("Automation cannot be None")
+        if self.task_version is not None and not self.task_version.strip():
+            raise ValueError(f"Trigger '{self.name}' task_version cannot be empty; use None to follow the task.")
+        if self.task_version is not None and len(self.task_version) > 63:
+            raise ValueError(f"Trigger '{self.name}' task_version must be at most 63 characters.")
         if self.inputs:
             artifact_args = [k for k, v in self.inputs.items() if v is TriggeredArtifact]
             if len(artifact_args) > 1:
@@ -838,10 +911,18 @@ class Trigger:
                     f"Trigger '{self.name}' binds TriggeredArtifact to input '{artifact_args[0]}' "
                     "but its automation is not OnArtifact."
                 )
-            if isinstance(self.automation, OnArtifact) and any(v is TriggerTime for v in self.inputs.values()):
+            partition_args = [k for k, v in self.inputs.items() if isinstance(v, TriggeredPartition)]
+            if partition_args and not isinstance(self.automation, OnArtifact):
+                raise ValueError(
+                    f"Trigger '{self.name}' binds TriggeredPartition to input '{partition_args[0]}' "
+                    "but its automation is not OnArtifact."
+                )
+            if not isinstance(self.automation, (Cron, FixedRate)) and any(
+                v is TriggerTime for v in self.inputs.values()
+            ):
                 raise ValueError(
                     f"Trigger '{self.name}' uses TriggerTime, which is only available on "
-                    "schedule (Cron/FixedRate) triggers, not OnArtifact triggers."
+                    "schedule (Cron/FixedRate) triggers."
                 )
         if self.max_action_concurrency is not None and (
             self.max_action_concurrency < 0 or self.max_action_concurrency == 1

@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import flyte
+from flyte._image import _detect_python_version
 from flyte._run_python_script import (
     _build_dataclass_from_dict,
     _build_script_runner_task,
@@ -302,12 +303,12 @@ class TestRunPythonScriptImage:
     def test_default_image_is_debian_base(self, script, mock_remote):
         with patch.object(flyte.Image, "from_debian_base", wraps=flyte.Image.from_debian_base) as spy:
             run_python_script(script, image=None)
-            spy.assert_called_once_with(name="python-script-runner")
+            spy.assert_called_once_with(python_version=_detect_python_version(), name="python-script-runner")
 
     def test_packages_list_builds_image_with_pip(self, script, mock_remote):
         with patch.object(flyte.Image, "from_debian_base", wraps=flyte.Image.from_debian_base) as spy:
             run_python_script(script, image=["torch", "numpy"])
-            spy.assert_called_once_with(name="python-script-runner")
+            spy.assert_called_once_with(python_version=_detect_python_version(), name="python-script-runner")
 
     def test_custom_image_passed_through(self, script, mock_remote):
         custom_img = flyte.Image.from_debian_base(name="custom-img")
@@ -613,6 +614,7 @@ class TestRunPythonScriptClustered:
         assert env.runtime.rdzv_backend == "static"
         assert env.failure_policy.max_restarts == 0
         assert env.failure_policy.restart_on_host_maintenance is False
+        assert env.failure_policy.resume_after_preemption is False
 
     def test_clustered_custom_runtime_and_failure_policy(self, script, mock_remote):
         import flyte.clustered
@@ -623,7 +625,9 @@ class TestRunPythonScriptClustered:
             replicas=1,
             nproc_per_node=1,
             runtime=flyte.clustered.TorchRun(rdzv_backend="c10d", max_restarts=3),
-            failure_policy=flyte.clustered.ClusterFailurePolicy(max_restarts=5, restart_on_host_maintenance=True),
+            failure_policy=flyte.clustered.ClusterFailurePolicy(
+                max_restarts=5, restart_on_host_maintenance=True, resume_after_preemption=True
+            ),
             ttl_seconds_after_finished=120,
         )
 
@@ -633,6 +637,7 @@ class TestRunPythonScriptClustered:
         assert env.runtime.max_restarts == 3
         assert env.failure_policy.max_restarts == 5
         assert env.failure_policy.restart_on_host_maintenance is True
+        assert env.failure_policy.resume_after_preemption is True
         assert env.ttl_seconds_after_finished == 120
 
     def test_resolver_gets_clustered_marker(self, script, mock_remote):
