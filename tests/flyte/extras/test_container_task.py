@@ -1,10 +1,31 @@
+import inspect
 import pathlib
 
 import pytest
+from kubernetes.client import V1Container, V1PodSpec
 
 import flyte
+from flyte._internal.runtime.convert import convert_upload_default_inputs
 from flyte.extras import ContainerTask
 from flyte.io import File
+
+
+@pytest.mark.asyncio
+async def test_inputs_are_required_and_not_serialized_as_none_defaults():
+    task = ContainerTask(
+        name="required-inputs",
+        image="alpine:latest",
+        command=["true"],
+        inputs={"spec": str, "context": str, "target_image": str},
+    )
+
+    assert task.interface.inputs == {
+        "spec": (str, inspect.Parameter.empty),
+        "context": (str, inspect.Parameter.empty),
+        "target_image": (str, inspect.Parameter.empty),
+    }
+    assert task.interface.required_inputs() == ["spec", "context", "target_image"]
+    assert await convert_upload_default_inputs(task.interface) == []
 
 
 def test_bad_incorrect_type_in_command():
@@ -245,3 +266,200 @@ def test_render_command_lowercases_bool_template_inputs():
     )
 
     assert commands == ["true", "false"]
+
+
+def _discovery_version(task) -> str:
+    from flyte._internal.runtime.task_serde import get_proto_task
+    from flyte.models import SerializationContext
+
+    flyte.TaskEnvironment.from_task(f"env_{id(task)}", task)
+    return get_proto_task(task, SerializationContext(version="v1")).metadata.discovery_version
+
+
+def _container(command=("echo", "hello"), arguments=None, image="alpine:3.19", cache="auto", **kwargs):
+    return ContainerTask(
+        name="cache_version_task",
+        image=image,
+        command=list(command),
+        arguments=arguments,
+        inputs={"x": str},
+        cache=cache,
+        **kwargs,
+    )
+
+
+def test_auto_cache_version_is_stable_for_identical_container_tasks():
+    assert _discovery_version(_container()) == _discovery_version(_container())
+
+
+def test_auto_cache_version_ignores_function_body_policy_empty_hash():
+    # FunctionBodyPolicy has no function to hash and would yield sha256("") for every container task.
+    import hashlib
+
+    assert _discovery_version(_container()) != hashlib.sha256(b"").hexdigest()
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"command": ("echo", "goodbye")},
+        {"arguments": ["--flag"]},
+        {"image": "ubuntu:24.04"},
+        {"input_data_dir": "/var/in"},
+        {"output_data_dir": "/var/out"},
+        {"metadata_format": "YAML"},
+        {"file_input_layout": "NAMED_DIR"},
+        {"data_loading": False},
+    ],
+)
+def test_auto_cache_version_changes_with_what_the_container_runs(changed):
+    assert _discovery_version(_container()) != _discovery_version(_container(**changed))
+
+
+def test_override_cache_version_is_respected():
+    task = _container(cache=flyte.Cache(behavior="override", version_override="pinned"))
+    assert _discovery_version(task) == "pinned"
+
+
+def test_disabled_cache_is_left_disabled():
+    task = _container(cache="disable")
+    assert not task.cache.is_enabled()
+
+
+def test_custom_cache_policies_are_kept():
+    class SaltPolicy:
+        def get_version(self, salt, params):
+            return "custom"
+
+    task = _container(cache=flyte.Cache(behavior="auto", policies=[SaltPolicy()]))
+    assert [type(p).__name__ for p in task.cache.policies] == ["ContainerBodyPolicy", "SaltPolicy"]
+
+
+def test_auto_image_versions_by_the_resolved_base_image(monkeypatch):
+    # The version must follow the base image that image="auto" resolves to, not the literal "auto".
+    from flyte import Image
+
+    first = _discovery_version(_container(image="auto"))
+    assert first == _discovery_version(_container(image="auto"))
+    monkeypatch.setattr(Image, "from_debian_base", classmethod(lambda cls, **kw: Image.from_base("debian:other")))
+    assert _discovery_version(_container(image="auto")) != first
+
+
+def test_cache_policy_does_not_reference_the_task():
+    # A Cache copied onto another task must not stay bound to this one.
+    task = _container()
+    policy = task.cache.policies[0]
+    assert all(value is not task for value in vars(policy).values())
+
+
+def _overridable(**kwargs) -> ContainerTask:
+    return ContainerTask(
+        name="overridable",
+        image="alpine:latest",
+        command=["/bin/sh", "-c", "true"],
+        arguments=["--flag"],
+        inputs={"a": str},
+        outputs={"b": str},
+        input_data_dir="/in",
+        output_data_dir="/out",
+        metadata_format="YAML",
+        **kwargs,
+    )
+
+
+def test_override_changes_only_what_it_names():
+    task = _overridable(retries=1)
+    resources = flyte.Resources(cpu="2", memory="4Gi")
+
+    overridden = task.override(resources=resources)
+
+    assert isinstance(overridden, ContainerTask)
+    assert overridden is not task
+    assert overridden.resources == resources
+    assert task.resources is None
+    assert overridden.retries == task.retries
+    assert overridden.interface == task.interface
+    assert overridden.image == task.image
+
+
+def test_override_keeps_what_the_container_runs():
+    overridden = _overridable().override(env_vars={"A": "1"})
+
+    assert overridden.env_vars == {"A": "1"}
+    assert overridden.container_args(None) == ["/bin/sh", "-c", "true", "--flag"]
+    assert overridden._input_data_dir == pathlib.Path("/in")
+    assert overridden._output_data_dir == pathlib.Path("/out")
+    assert overridden._metadata_format == "YAML"
+
+
+def test_override_takes_a_pod_template():
+    pod_template = flyte.PodTemplate(pod_spec=V1PodSpec(containers=[V1Container(name="primary")]))
+
+    assert _overridable().override(pod_template=pod_template).pod_template is pod_template
+
+
+def test_override_normalizes_as_the_constructor_does():
+    assert _overridable().override(retries=3).retries == flyte.RetryStrategy(count=3)
+
+
+def test_override_keeps_the_parent_environment():
+    task = _overridable()
+    env = flyte.TaskEnvironment.from_task("override-env", task)
+
+    overridden = task.override(short_name="renamed")
+
+    assert overridden.short_name == "renamed"
+    assert overridden.parent_env() is env
+    assert overridden.parent_env_name == "override-env"
+
+
+def test_override_keeps_the_cache_version():
+    task = _overridable(cache="auto")
+
+    overridden = task.override(env_vars={"A": "1"})
+
+    assert _discovery_version(overridden) == _discovery_version(task)
+    assert [type(p).__name__ for p in overridden.cache.policies] == ["ContainerBodyPolicy"]
+
+
+def test_override_to_auto_cache_versions_by_what_the_container_runs():
+    """The default "auto" policy hashes a Python function body, which a container task doesn't have."""
+    overridden = _overridable().override(cache="auto")
+
+    assert _discovery_version(overridden) == _discovery_version(_overridable(cache="auto"))
+
+
+def test_override_rejects_a_field_that_does_not_exist():
+    with pytest.raises(TypeError, match="not_a_field"):
+        _overridable().override(not_a_field=1)
+
+
+def test_data_loading_disabled_emits_no_data_config():
+    task = ContainerTask(name="nodl", image="alpine:latest", command=["true"], outputs={"x": str}, data_loading=False)
+    assert task.data_loading_config(None) is None
+
+
+@pytest.mark.parametrize("data_loading", [True, False])
+def test_data_loading_reaches_the_k8s_pod_of_a_pod_template_task(data_loading):
+    from kubernetes.client import V1Container, V1PodSpec
+
+    from flyte._internal.runtime.task_serde import translate_task_to_wire
+    from flyte.models import SerializationContext
+
+    task = ContainerTask(
+        name="pod_template_task",
+        image="alpine:latest",
+        command=["true"],
+        outputs={"x": str},
+        data_loading=data_loading,
+        pod_template=flyte.PodTemplate(
+            primary_container_name="main", pod_spec=V1PodSpec(containers=[V1Container(name="main")])
+        ),
+    )
+    flyte.TaskEnvironment.from_task(f"data_loading_{str(data_loading).lower()}", task)
+    sctx = SerializationContext(version="v", project="p", domain="d", org="o", code_bundle=None)
+    template = translate_task_to_wire(task, sctx).task_template
+    assert not template.HasField("container")
+    assert template.k8s_pod.HasField("data_config") is data_loading
+    if data_loading:
+        assert template.k8s_pod.data_config.enabled

@@ -108,6 +108,18 @@ class DeployArguments:
             )
         },
     )
+    queue: str | None = field(
+        default=None,
+        metadata={
+            "click.option": click.Option(
+                ["--queue"],
+                type=str,
+                default=None,
+                help="Deploy every environment to this queue, overriding the `queue` configured in code. "
+                "The code bundle and trigger inputs are uploaded to that queue's cluster pool.",
+            )
+        },
+    )
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "DeployArguments":
@@ -167,9 +179,12 @@ class DeployEnvCommand(click.RichCommand):
     def invoke(self, ctx: click.Context):
         from flyte._status import status
 
-        obj: CLIConfig = ctx.obj
         status.step(f"Deploying environment: {self.env_name}")
-        obj.init(
+        # Same five arguments this used to pass to `ctx.obj.init` directly, routed through the
+        # helper so a context without a config of its own gets one instead of raising
+        # `AttributeError: 'NoneType' object has no attribute 'init'` (FLYTE-SDK-8N).
+        obj: CLIConfig = common.initialize_config(
+            ctx=ctx,
             project=self.deploy_args.project,
             domain=self.deploy_args.domain,
             root_dir=self.deploy_args.root_dir,
@@ -182,6 +197,7 @@ class DeployEnvCommand(click.RichCommand):
                 dry_run=self.deploy_args.dry_run,
                 copy_style=self.deploy_args.copy_style,
                 version=self.deploy_args.version,
+                queue=self.deploy_args.queue or None,
             )
 
         common.print_output(
@@ -207,9 +223,11 @@ class DeployEnvRecursiveCommand(click.Command):
         from flyte._environment import list_loaded_environments
         from flyte._utils import load_python_modules
 
-        obj: CLIConfig = ctx.obj
-        # Now start connection and deploy all environments
-        common.initialize_config(
+        # Take the config `initialize_config` hands back rather than reading `ctx.obj`: the
+        # context has no config of its own when this command was reached without going through
+        # the top-level group callback, and every use below would then be against None
+        # (FLYTE-SDK-8N).
+        obj: CLIConfig = common.initialize_config(
             ctx=ctx,
             project=self.deploy_args.project,
             domain=self.deploy_args.domain,
@@ -254,6 +272,7 @@ class DeployEnvRecursiveCommand(click.Command):
                 dry_run=self.deploy_args.dry_run,
                 copy_style=self.deploy_args.copy_style,
                 version=self.deploy_args.version,
+                queue=self.deploy_args.queue or None,
             )
 
         common.print_output(
@@ -409,6 +428,13 @@ To deploy a specific version, use the `--version` flag:
 
 ```bash
 flyte deploy --version v1.0.0 hello.py my_env
+```
+
+To deploy every environment (and its triggers) to one queue, overriding the `queue` set in code,
+use the `--queue` flag. The code bundle and trigger inputs are uploaded to that queue's cluster pool:
+
+```bash
+flyte deploy --queue gpu-pool hello.py my_env
 ```
 
 To preview what would be deployed without actually deploying, use the `--dry-run` flag:

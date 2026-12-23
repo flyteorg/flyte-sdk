@@ -174,6 +174,8 @@ class TestCreate:
 
         tctx = MagicMock()
         tctx.action = ActionID(name="a0", run_name="r1", project="proj", domain="dev", org="test-org")
+        # TaskContext pins task_action to action outside a @trace step.
+        tctx.task_action = tctx.action
         tctx.attempt_number = 3
 
         ctx = internal_ctx()
@@ -184,7 +186,10 @@ class TestCreate:
         req = client.artifact_service.create_artifact.await_args[0][0]
         source = req.spec.source
         assert source.WhichOneof("source") == "task_action"
-        # Scope fields are left empty; the server inherits the artifact's scope.
+        # The run's scope is sent: flyteidl2's RunIdentifier requires it, so an
+        # empty scope fails request validation before the server could inherit.
+        run = source.task_action.action.run
+        assert (run.org, run.project, run.domain) == ("test-org", "proj", "dev")
         assert source.task_action.action.run.name == "r1"
         assert source.task_action.action.name == "a0"
         assert source.task_action.attempt == 3
@@ -232,6 +237,39 @@ class TestSourceDisplay:
         pb2 = await _stored_artifact("v")
         assert Artifact(pb2=pb2).source == ""
 
+    @pytest.mark.asyncio
+    async def test_source_run_url_task_action(self):
+        pb2 = await _stored_artifact("v")
+        pb2.spec.source.task_action.action.run.name = "r1"
+        client = MagicMock()
+        client.console.run_url.return_value = "https://console/runs/r1"
+        with patch("flyte.remote._artifact.get_client", return_value=client):
+            assert Artifact(pb2=pb2).source_run_url == "https://console/runs/r1"
+        client.console.run_url.assert_called_once_with(project="proj", domain="dev", run_name="r1")
+
+    @pytest.mark.asyncio
+    async def test_source_run_url_none_without_task_action(self):
+        pb2 = await _stored_artifact("v")
+        pb2.spec.source.external_ref = "hf://org/model"
+        assert Artifact(pb2=pb2).source_run_url is None
+
+    @pytest.mark.asyncio
+    async def test_source_action_url_task_action(self):
+        pb2 = await _stored_artifact("v")
+        pb2.spec.source.task_action.action.run.name = "r1"
+        pb2.spec.source.task_action.action.name = "a0"
+        client = MagicMock()
+        client.console.action_url.return_value = "https://console/runs/r1?i=a0"
+        with patch("flyte.remote._artifact.get_client", return_value=client):
+            assert Artifact(pb2=pb2).source_action_url == "https://console/runs/r1?i=a0"
+        client.console.action_url.assert_called_once_with(project="proj", domain="dev", run_name="r1", action_name="a0")
+
+    @pytest.mark.asyncio
+    async def test_source_action_url_none_without_task_action(self):
+        pb2 = await _stored_artifact("v")
+        pb2.spec.source.external_ref = "hf://org/model"
+        assert Artifact(pb2=pb2).source_action_url is None
+
 
 class TestGet:
     @pytest.mark.asyncio
@@ -248,7 +286,7 @@ class TestGet:
         req = client.artifact_service.get_artifact.await_args[0][0]
         assert req.name.name == "my_artifact"
         assert not req.HasField("version")
-        assert await result.to_python() == "hello"
+        assert await result.to_python.aio() == "hello"
 
     @pytest.mark.asyncio
     async def test_get_pinned_version(self):
@@ -372,7 +410,16 @@ class TestToPython:
     @pytest.mark.asyncio
     async def test_round_trip_guesses_type(self):
         artifact = Artifact(pb2=await _stored_artifact("round-trip"))
-        assert await artifact.to_python() == "round-trip"
+        assert await artifact.to_python.aio() == "round-trip"
+
+    def test_callable_synchronously(self):
+        # Regression: to_python was a plain coroutine, so sync callers got a coroutine back
+        # instead of the value. It is syncified like the other Artifact methods now.
+        import asyncio
+
+        artifact = Artifact(pb2=asyncio.run(_stored_artifact("sync")))
+        assert artifact.to_python() == "sync"
+        assert artifact.to_python(str) == "sync"
 
 
 class TestCoerceToLiteral:
@@ -396,12 +443,12 @@ class TestCoerceToLiteral:
     @pytest.mark.asyncio
     async def test_no_type_returns_stored_literal(self):
         artifact = Artifact(pb2=await _stored_artifact("as-is"))
-        assert await artifact.coerce_to_literal() is artifact.pb2.spec.value
+        assert await artifact.coerce_to_literal.aio() is artifact.pb2.spec.value
 
     @pytest.mark.asyncio
     async def test_coerces_and_stamps_identity(self):
         artifact = await self._file_artifact()
-        lit = await artifact.coerce_to_literal(File)
+        lit = await artifact.coerce_to_literal.aio(File)
         assert lit.scalar.blob.uri == "s3://bucket/weights.pt"
         assert lit.artifact_id == artifact.artifact_version_id
 
@@ -410,7 +457,7 @@ class TestCoerceToLiteral:
         from typing import Optional
 
         artifact = await self._file_artifact()
-        lit = await artifact.coerce_to_literal(Optional[File])
+        lit = await artifact.coerce_to_literal.aio(Optional[File])
         assert lit.scalar.WhichOneof("value") == "union"
         assert lit.scalar.union.value.scalar.blob.uri == "s3://bucket/weights.pt"
         assert lit.artifact_id == artifact.artifact_version_id
@@ -421,7 +468,7 @@ class TestCoerceToLiteral:
 
         artifact = await self._file_artifact()
         with pytest.raises(TypeTransformerFailedError):
-            await artifact.coerce_to_literal(str)
+            await artifact.coerce_to_literal.aio(str)
 
     @pytest.mark.asyncio
     async def test_prefers_stored_stamp_over_record_id(self):
@@ -435,7 +482,7 @@ class TestCoerceToLiteral:
             version="stamped-by-service",
         )
         artifact.pb2.spec.value.artifact_id.CopyFrom(stamped)
-        lit = await artifact.coerce_to_literal(File)
+        lit = await artifact.coerce_to_literal.aio(File)
         assert lit.artifact_id.version == "stamped-by-service"
 
 
@@ -493,3 +540,70 @@ class TestListNames:
             got = [g async for g in Artifact.list_names.aio(limit=2)]
 
         assert len(got) == 2
+
+
+class TestCreateParents:
+    """`create(parents=...)` and metadata-protocol seeding land on
+    `ArtifactSpec.parent_artifacts` with the same shapes as declarations."""
+
+    @staticmethod
+    def _client():
+        client = MagicMock()
+
+        async def _create(req):
+            return artifact_service_pb2.CreateArtifactResponse(artifact=await _stored_artifact("v"))
+
+        client.artifact_service.create_artifact = AsyncMock(side_effect=_create)
+        return client
+
+    @pytest.mark.asyncio
+    async def test_explicit_parents(self):
+        client = self._client()
+        p1, p2, p3 = _patched(client)
+        with p1, p2, p3:
+            await Artifact.create.aio(
+                _payload(),
+                name="child",
+                version="v2",
+                parents=["v1", artifacts.ArtifactVersionId(key=artifacts.ArtifactKey(name="base"), version="v0")],
+            )
+        req = client.artifact_service.create_artifact.await_args[0][0]
+        assert [p.version for p in req.spec.parent_artifacts] == ["v1", "v0"]
+        assert not req.spec.parent_artifacts[0].HasField("key")
+        assert req.spec.parent_artifacts[1].key.name == "base"
+
+    @pytest.mark.asyncio
+    async def test_no_parents_leaves_field_empty(self):
+        client = self._client()
+        p1, p2, p3 = _patched(client)
+        with p1, p2, p3:
+            await Artifact.create.aio(_payload(), name="solo", version="v1")
+        req = client.artifact_service.create_artifact.await_args[0][0]
+        assert len(req.spec.parent_artifacts) == 0
+
+    @pytest.mark.asyncio
+    async def test_wrapper_metadata_seeds_parents(self):
+        client = self._client()
+        md = artifacts.Metadata(name="wrapped", version="2.0", parents=("v1",))
+        p1, p2, p3 = _patched(client)
+        with p1, p2, p3:
+            await Artifact.create.aio(artifacts.new(_payload(), md))
+        req = client.artifact_service.create_artifact.await_args[0][0]
+        assert [p.version for p in req.spec.parent_artifacts] == ["v1"]
+
+    @pytest.mark.asyncio
+    async def test_duck_metadata_seeds_and_hash_versions(self):
+        # A protocol-carrying value (no wrapper) seeds name/parents, and
+        # version_from_content resolves to the literal's content hash.
+        class DuckFile(File):
+            def get_artifact_metadata(self):
+                return artifacts.Metadata(name="ducked", parents=("v1",), version_from_content=True)
+
+        client = self._client()
+        p1, p2, p3 = _patched(client)
+        with p1, p2, p3:
+            await Artifact.create.aio(DuckFile(path="s3://bucket/w.pt", hash="cafe"), python_type=File)
+        req = client.artifact_service.create_artifact.await_args[0][0]
+        assert req.artifact_id.name.name == "ducked"
+        assert req.artifact_id.version == "cafe"
+        assert [p.version for p in req.spec.parent_artifacts] == ["v1"]

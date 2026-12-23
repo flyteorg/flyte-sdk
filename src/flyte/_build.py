@@ -9,7 +9,7 @@ from ._image import Image
 
 if TYPE_CHECKING:
     from flyte import remote
-    from flyte._internal.imagebuild.image_builder import RunIdentifierData
+    from flyte._internal.image_cache import RunIdentifierData
 
 
 @dataclass
@@ -41,6 +41,7 @@ async def build(
     dry_run: bool = False,
     force: bool = False,
     wait: bool = True,
+    queue: str | None = None,
 ) -> ImageBuild:
     """
     Build an image. The existing async context will be used.
@@ -52,6 +53,10 @@ async def build(
             sets overwrite_cache=True on the build run.
         wait: Wait for the build to finish. If wait is False, the function will return immediately and the build will
             run in the background.
+        queue: Queue of the cluster pool a remote build is for (the current run's queue when None):
+            the image is looked up there, its spec and context are uploaded to storage that pool
+            reads, the build run goes to that queue, and it is cached for that queue. Ignored by
+            the local builders.
     Returns:
         An ImageBuild object containing the image URI and optionally the remote run that kicked off the build.
 
@@ -66,4 +71,4 @@ async def build(
     """
     from flyte._internal.imagebuild.image_builder import ImageBuildEngine
 
-    return await ImageBuildEngine.build(image, dry_run=dry_run, force=force, wait=wait)
+    return await ImageBuildEngine.build(image, dry_run=dry_run, force=force, wait=wait, queue=queue)
