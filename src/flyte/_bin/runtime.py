@@ -229,7 +229,7 @@ def _run_action(
             logger.warning(f"Could not parse --run-start-time {run_start_time!r}; falling back to epoch.")
             parsed_run_start_time = epoch_run_start_time
 
-    logger.warning(f"Flyte runtime started for action {name} with run name {run_name}")
+    logger.info(f"Flyte runtime started for action {name} with run name {run_name}")
 
     ssh_debug = os.getenv(FLYTE_ENABLE_SSH_KEY, "").lower() in ("1", "true", "yes")
     if ssh_debug and name == "a0":
@@ -335,7 +335,7 @@ def _run_action(
                 await asyncio.to_thread(attachment.close)
 
     asyncio.run(_run_and_stop())
-    logger.warning(f"Flyte runtime completed for action {name} with run name {run_name}")
+    logger.info(f"Flyte runtime completed for action {name} with run name {run_name}")
     for h in logger.handlers:
         h.flush()
     sys.stdout.flush()
