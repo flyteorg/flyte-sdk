@@ -4,11 +4,13 @@ dynamic = ["version"]
 description = "BigQuery plugin for flyte"
 readme = "README.md"
 authors = [{ name = "Kevin Su", email = "pingsutw@users.noreply.github.com" }]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "flyte[connector]",
     "google-cloud-bigquery",
     "google-cloud-bigquery-storage",
+    "pandas",
+    "pyarrow",
 ]
 
 [dependency-groups]

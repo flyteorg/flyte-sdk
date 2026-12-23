@@ -130,7 +130,7 @@ async def _run_and_wait(task_fn, test_name: str, **kwargs):
     print(f"  Run URL: {run.url}")
 
     run.wait()
-    detail = await run.action.details()
+    detail = await run.action.details.aio()
     if detail.error_info:
         raise RuntimeError(f"Run failed with error: {detail.error_info.message}")
 
@@ -405,7 +405,7 @@ async def test_advanced_hash_root_action(flyte_client):
         run = await flyte.with_runcontext(log_level=logging.DEBUG).run.aio(main, df=build_input())
         print(f"\n[test_advanced_hash_root_action] Run {i}: {run.url}")
         run.wait()
-        detail = await run.action.details()
+        detail = await run.action.details.aio()
         if detail.error_info:
             raise RuntimeError(f"Run {i} failed with error: {detail.error_info.message}")
         results.append(run.outputs()[0])
@@ -618,6 +618,15 @@ async def test_clustered_failure_cascade(flyte_client):
     from examples.clustered.failure_cascade import train_with_crash
 
     await _run_and_wait(train_with_crash, "test_clustered_failure_cascade")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_clustered_jax_allgather(flyte_client):
+    """Test the clustered.jax_allgather example: JaxRun runtime, one JAX process per pod, CPU all-gather."""
+    from examples.clustered.jax_allgather import allgather_ranks
+
+    await _run_and_wait(allgather_ranks, "test_clustered_jax_allgather")
 
 
 # =============================================================================

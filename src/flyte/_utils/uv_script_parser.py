@@ -4,8 +4,6 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Dict, List, Optional
 
-import toml
-
 
 @dataclass
 class ToolUVConfig:
@@ -25,19 +23,34 @@ def _extract_uv_metadata_block(text: str) -> str | None:
     match = pattern.search(text)
     if not match:
         return None
-    lines = [line.lstrip("# ").rstrip() for line in match.group(1).splitlines()]
+    # Per PEP 723, each block line is "# <content>" or a bare "#": strip only that prefix so
+    # full-line TOML comments ("#   # note") stay comments.
+    lines = [
+        (line.removeprefix("# ") if line.startswith("# ") else line.removeprefix("#")).rstrip()
+        for line in match.group(1).splitlines()
+    ]
     return "\n".join(lines)
 
 
-@lru_cache
 def parse_uv_script_file(path: pathlib.Path) -> UVScriptMetadata:
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"File not found: {path}")
 
+    # Parsing is cached because the image hash re-reads the script repeatedly, but the
+    # cache is keyed on the file's mtime and size as well as its path: an edited script
+    # must produce new metadata, or a dependency change would not rebuild the image.
+    stat = path.stat()
+    return _parse_uv_script_file(path, stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache
+def _parse_uv_script_file(path: pathlib.Path, mtime_ns: int, size: int) -> UVScriptMetadata:
     text = path.read_text(encoding="utf-8")
     raw_header = _extract_uv_metadata_block(text)
     if raw_header is None:
         raise ValueError("No uv metadata block found")
+
+    import toml
 
     try:
         data = toml.loads(raw_header)
