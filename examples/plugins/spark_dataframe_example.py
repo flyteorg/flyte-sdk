@@ -1,9 +1,8 @@
 import collections
 from typing import Annotated, OrderedDict, Type, cast
 
-import pyspark
 from flyteplugins.spark.task import Spark
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession
 
 import flyte
 from flyte.io import File
@@ -12,7 +11,7 @@ image = (
     flyte.Image.from_base("apache/spark-py:v3.4.0")
     .clone(
         name="spark",
-        python_version=(3, 10),
+        python_version=(3, 11),
         registry="ghcr.io/flyteorg",
         extendable=True,
         platform=("linux/amd64", "linux/arm64"),
@@ -57,7 +56,7 @@ columns = kwtypes(name=str, age=int)
 
 
 @spark_env.task
-async def sum_of_all_ages(sd: Annotated[pyspark.sql.DataFrame, columns]) -> int:
+async def sum_of_all_ages(sd: Annotated[DataFrame, columns]) -> int:
     """
     This task computes the sum of all ages in the provided Spark DataFrame.
     """

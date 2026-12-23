@@ -6,7 +6,53 @@ import random
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
 
-RETRYABLE_CODES = frozenset({Code.UNAVAILABLE, Code.RESOURCE_EXHAUSTED, Code.INTERNAL})
+from flyte._logging import logger
+
+RETRYABLE_CODES = frozenset({Code.UNAVAILABLE, Code.INTERNAL})
+
+
+def _is_org_rps_refusal(e: ConnectError) -> bool:
+    """Whether e is the gateway refusing a call because the org is over a per-second request-rate limit
+    (inventory_rps, create_run_rps, runtime_rps). The token bucket refills within about a second, so retrying works.
+    RESOURCE_EXHAUSTED for any other limit (max_concurrent_runs, ...) means "wait for runs to drain" and must surface.
+
+    With the interceptors' defaults (4 attempts, waits of about 0.5s, 1s and 2s, each jittered by +/-50%) a refused
+    caller keeps trying for about 3.5s, a few refills of the bucket; the jitter spreads concurrent callers out.
+    """
+    if e.code != Code.RESOURCE_EXHAUSTED:
+        return False
+    from flyte._internal.controllers.remote._org_limits import _org_limit
+
+    limit = _org_limit(e)
+    return limit is not None and limit.limit.endswith("_rps")
+
+
+def _is_retryable(e: Exception) -> bool:
+    """Whether an error raised through the interceptor chain is transient and worth retrying.
+
+    Besides transient RPC codes, this covers AuthenticationTransientError: the token endpoint answered 5xx/429
+    while the auth interceptor (which sits inside this one) was refreshing credentials.
+    """
+    from ..errors import AuthenticationTransientError
+
+    if isinstance(e, ConnectError):
+        return e.code in RETRYABLE_CODES or _is_org_rps_refusal(e)
+    return isinstance(e, AuthenticationTransientError)
+
+
+def _log_retry(ctx, e: Exception, delay: float, attempt: int, max_attempts: int) -> None:
+    method = getattr(getattr(ctx, "method", None), "name", "rpc")
+    code = e.code if isinstance(e, ConnectError) else type(e).__name__
+    message = e.message if isinstance(e, ConnectError) else str(e)
+    logger.debug(
+        "%s failed (code=%s): %s; retrying in %.1fs (attempt %d/%d)",
+        method,
+        code,
+        message,
+        delay,
+        attempt + 1,
+        max_attempts,
+    )
 
 
 class RetryUnaryInterceptor:
@@ -29,10 +75,12 @@ class RetryUnaryInterceptor:
         for attempt in range(self._max_attempts):
             try:
                 return await call_next(request, ctx)
-            except ConnectError as e:
-                if e.code not in RETRYABLE_CODES or attempt == self._max_attempts - 1:
+            except Exception as e:
+                if not _is_retryable(e) or attempt == self._max_attempts - 1:
                     raise
-                await asyncio.sleep(backoff * (0.5 + random.random()))
+                delay = backoff * (0.5 + random.random())
+                _log_retry(ctx, e, delay, attempt, self._max_attempts)
+                await asyncio.sleep(delay)
                 backoff = min(backoff * self._multiplier, self._max_backoff)
 
 
@@ -58,8 +106,10 @@ class RetryServerStreamInterceptor:
                 async for response in call_next(request, ctx):
                     yield response
                 return  # Stream completed successfully
-            except ConnectError as e:
-                if e.code not in RETRYABLE_CODES or attempt == self._max_attempts - 1:
+            except Exception as e:
+                if not _is_retryable(e) or attempt == self._max_attempts - 1:
                     raise
-                await asyncio.sleep(backoff * (0.5 + random.random()))
+                delay = backoff * (0.5 + random.random())
+                _log_retry(ctx, e, delay, attempt, self._max_attempts)
+                await asyncio.sleep(delay)
                 backoff = min(backoff * self._multiplier, self._max_backoff)

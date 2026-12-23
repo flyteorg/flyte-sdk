@@ -14,7 +14,7 @@ import flyte
 from flyte._initialize import ensure_client, get_client, get_init_config
 from flyte._internal.runtime import trigger_serde
 from flyte._sentry import track_operation
-from flyte.syncify import syncify
+from flyte.syncify import syncify, syncify_compat
 
 from ._common import ToJSONMixin
 from ._task import Task, TaskDetails
@@ -29,6 +29,11 @@ def _describe_automation(automation: common_pb2.TriggerAutomationSpec) -> str:
     """
     if automation.type == common_pb2.TriggerAutomationSpecType.TYPE_NONE:
         return "none"
+    if automation.type == common_pb2.TriggerAutomationSpecType.TYPE_ARTIFACT:
+        artifact = automation.artifact
+        version = f"@{artifact.version}" if artifact.version else ""
+        bind = f" -> {artifact.input_arg}" if artifact.input_arg else ""
+        return f"on artifact: {artifact.artifact_name}{version}{bind}"
     if automation.type != common_pb2.TriggerAutomationSpecType.TYPE_SCHEDULE:
         return common_pb2.TriggerAutomationSpecType.Name(automation.type)
 
@@ -159,8 +164,9 @@ class Trigger(ToJSONMixin):
         """
         Create a new trigger in the Flyte platform.
 
-        :param trigger: The flyte.Trigger object containing the trigger definition.
-        :param task_name: Optional name of the task to associate with the trigger.
+        Args:
+            trigger: The flyte.Trigger object containing the trigger definition.
+            task_name: Optional name of the task to associate with the trigger.
         """
         ensure_client()
         cfg = get_init_config()
@@ -198,6 +204,7 @@ class Trigger(ToJSONMixin):
                 domain=cfg.domain,
                 task_name=task_name,
                 task_version=task.version,
+                queue=task_trigger.spec.run_spec.queue or None,
             )
 
         spec = trigger_definition_pb2.TriggerSpec(
@@ -378,13 +385,15 @@ class Trigger(ToJSONMixin):
             trigger_name=self.name,
         )
 
+    @syncify_compat
     async def get_details(self) -> TriggerDetails:
         """
         Get detailed information about this trigger.
+
+        Call it directly in sync code, or use `await trigger.get_details.aio()` in async code.
         """
         if not self.details:
-            details = await TriggerDetails.get.aio(name=self.pb2.id.name.name)
-            self.details = details
+            self.details = await TriggerDetails.get.aio(name=self.name, task_name=self.task_name)
         return self.details
 
     @property

@@ -5,6 +5,10 @@ and Flyte is the runtime underneath.
 
 - Each tool is a Flyte task — it runs as a durable child action (its own
   container/resources, with retries and caching) when the agent calls it.
+- Each model turn is recorded for replay (``durable=True``, the default): Flyte
+  traces Hermes's ``llm_execution`` middleware, the seam below the agent loop
+  where every provider call passes through, so a retried run replays completed
+  turns instead of re-calling the model.
 - The agent timeline (tool calls, AI messages) is rendered into the task report
   because the task is created with ``report=True``.
 - ``run_agent`` is async: ``await run_agent(...)`` from async tasks, while sync
@@ -19,12 +23,25 @@ import flyte
 
 from flyteplugins.agents.hermes import run_agent, run_agent_sync, tool
 
+# hermes-agent is installed from git because upstream stopped publishing to
+# PyPI. Its setup.py only builds a wheel when HERMES_NIX_BUILD=1, and its own
+# pins conflict on Pillow, so the install overrides Pillow the same way
+# upstream's lock does.
+HERMES_AGENT_INSTALL = [
+    "echo pillow==13.0.0 > /tmp/hermes-overrides.txt",
+    "HERMES_NIX_BUILD=1 uv pip install --override /tmp/hermes-overrides.txt"
+    " 'hermes-agent @ git+https://github.com/NousResearch/hermes-agent@v0.23.4'",
+]
+
 env = flyte.TaskEnvironment(
     "hermes-durable-agent",
     resources=flyte.Resources(cpu=1),
     secrets=[flyte.Secret(key="openai_api_key", as_env_var="OPENAI_API_KEY")],
-    image=flyte.Image.from_debian_base(name="hermes-durable-agent").with_local_v2_plugins(
-        ["flyteplugins-agents-core", "flyteplugins-agents-hermes"]
+    image=(
+        flyte.Image.from_debian_base(name="hermes-durable-agent", python_version=(3, 14))
+        .with_apt_packages("git")
+        .with_commands(HERMES_AGENT_INSTALL)
+        .with_local_v2_plugins(["flyteplugins-agents-core", "flyteplugins-agents-hermes"])
     ),
 )
 

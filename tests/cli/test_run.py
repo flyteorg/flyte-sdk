@@ -25,6 +25,7 @@ DATAFRAME_INPUTS_PY = RUN_TESTDATA / "dataframe_inputs.py"
 TUPLE_INPUTS_PY = RUN_TESTDATA / "tuple_inputs.py"
 TYPEDDICT_INPUTS_PY = RUN_TESTDATA / "typeddict_inputs.py"
 FILE_INPUT_PY = RUN_TESTDATA / "file_input.py"
+BOOL_INPUTS_PY = RUN_TESTDATA / "bool_inputs.py"
 PARQUET_FILE = RUN_TESTDATA / "df.parquet"
 
 
@@ -52,10 +53,21 @@ def test_run_arguments_max_action_concurrency_from_dict():
     assert RunArguments.from_dict({}).max_action_concurrency is None
 
 
-def test_run_command_has_no_recover_from_option():
-    """--recover-from is omitted until the backend ships (see TODO in _run.py)."""
+def test_run_command_has_no_recover_options():
+    """Recovery moved to the dedicated `flyte recover` verb (SDK-16)."""
     option_names = {decl for p in run.params for decl in p.opts}
     assert "--recover-from" not in option_names
+    assert "--force-rerun-action" not in option_names
+
+
+def test_run_arguments_have_no_recover_fields():
+    from dataclasses import fields
+
+    from flyte.cli._run import RunArguments
+
+    names = {f.name for f in fields(RunArguments)}
+    assert "recover_from" not in names
+    assert "force_rerun_action" not in names
 
 
 def test_run_command_has_queue_option():
@@ -114,6 +126,143 @@ def test_run_queue_defaults_to_none_in_runcontext(runner, monkeypatch):
     assert captured.get("queue") is None
 
 
+def test_run_arguments_parsed_custom_context(monkeypatch):
+    from flyte.cli._run import RunArguments
+
+    monkeypatch.setenv("WHEROBOTS_API_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("SOURCE_VAR", "from-env")
+    run_args = RunArguments(
+        custom_context=["experiment=calibration", "query=a=b", "override=explicit"],
+        custom_context_from_env=["WHEROBOTS_API_BASE_URL", "renamed=SOURCE_VAR", "override=SOURCE_VAR"],
+    )
+    assert run_args.parsed_custom_context() == {
+        "experiment": "calibration",
+        "query": "a=b",
+        "WHEROBOTS_API_BASE_URL": "https://api.example.com",
+        "renamed": "from-env",
+        "override": "explicit",
+    }
+    assert RunArguments().parsed_custom_context() is None
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"custom_context": ["no-equals"]},
+        {"custom_context": ["=value"]},
+        {"custom_context_from_env": ["FLYTE_TEST_UNSET_VAR"]},
+        {"custom_context_from_env": ["=VAR"]},
+    ],
+)
+def test_run_arguments_parsed_custom_context_rejects_invalid(monkeypatch, kwargs):
+    from flyte.cli._run import RunArguments
+
+    monkeypatch.delenv("FLYTE_TEST_UNSET_VAR", raising=False)
+    with pytest.raises(click.BadParameter):
+        RunArguments(**kwargs).parsed_custom_context()
+
+
+def test_run_arguments_parsed_custom_context_rejects_reserved_keys():
+    from flyte._internal.runtime.convert import RESERVED_CONTEXT_KEYS
+    from flyte.cli._run import RunArguments
+
+    for key in RESERVED_CONTEXT_KEYS:
+        with pytest.raises(click.BadParameter, match="reserved"):
+            RunArguments(custom_context=[f"{key}=x"]).parsed_custom_context()
+
+
+def test_run_custom_context_passed_to_runcontext(runner, monkeypatch):
+    captured = {}
+    _patch_with_runcontext(monkeypatch, captured)
+    monkeypatch.setenv("WHEROBOTS_ID_TOKEN", "tok")
+
+    cmd = [
+        "--custom-context",
+        "experiment=calibration",
+        "--custom-context-from-env",
+        "WHEROBOTS_ID_TOKEN",
+        "--local",
+        str(HELLO_WORLD_PY),
+        "say_hello",
+        "--name",
+        "World",
+    ]
+    result = runner.invoke(run, cmd)
+    assert result.exit_code == 0, result.output
+    assert captured.get("custom_context") == {"experiment": "calibration", "WHEROBOTS_ID_TOKEN": "tok"}
+
+
+def test_run_deployed_task_custom_context_passed_to_runcontext(monkeypatch):
+    from unittest.mock import patch
+
+    import flyte.remote
+    from flyte.cli._run import RunArguments, RunRemoteTaskCommand
+
+    captured = {}
+    _patch_with_runcontext(monkeypatch, captured)
+    cmd = RunRemoteTaskCommand(
+        task_name="fake.task",
+        run_args=RunArguments(project="p", domain="d", custom_context=["experiment=calibration"]),
+        version="v1",
+        name="fake.task",
+    )
+    ctx = click.Context(cmd)
+    with patch.object(flyte.remote.Task, "get"):
+        asyncio.run(cmd._execute_and_render(ctx, config=None))
+    assert captured.get("custom_context") == {"experiment": "calibration"}
+
+
+def test_run_command_has_version_option():
+    option_names = {decl for p in run.params for decl in p.opts}
+    assert "--version" in option_names
+
+
+def test_run_arguments_version_from_dict():
+    from flyte.cli._run import RunArguments
+
+    assert RunArguments.from_dict({"version": "v1.0.0"}).version == "v1.0.0"
+    assert RunArguments.from_dict({}).version is None
+
+
+def test_run_version_passed_to_runcontext(runner, monkeypatch):
+    captured = {}
+    _patch_with_runcontext(monkeypatch, captured)
+
+    cmd = ["--version", "v1.0.0", "--local", str(HELLO_WORLD_PY), "say_hello", "--name", "World"]
+    result = runner.invoke(run, cmd)
+    assert result.exit_code == 0, result.output
+    assert captured.get("version") == "v1.0.0"
+
+
+def test_run_version_defaults_to_none_in_runcontext(runner, monkeypatch):
+    captured = {}
+    _patch_with_runcontext(monkeypatch, captured)
+
+    cmd = ["--local", str(HELLO_WORLD_PY), "say_hello", "--name", "World"]
+    result = runner.invoke(run, cmd)
+    assert result.exit_code == 0, result.output
+    assert captured.get("version") is None
+
+
+def test_run_copy_style_none_needs_version(runner):
+    """`with_runcontext` requires a version for copy_style='none'; the CLI can now supply one."""
+    base = ["--copy-style", "none", "--local", str(HELLO_WORLD_PY), "say_hello", "--name", "World"]
+
+    without = runner.invoke(run, base)
+    assert without.exit_code != 0
+    assert "Version is required when copy_style is 'none'" in without.output
+
+    with_version = runner.invoke(run, ["--version", "v1.0.0", *base])
+    assert with_version.exit_code == 0, with_version.output
+
+
+def test_run_version_rejected_for_deployed_task(runner):
+    cmd = ["--version", "v1.0.0", "deployed-task", "my_env.my_task"]
+    result = runner.invoke(run, cmd)
+    assert result.exit_code != 0
+    assert "env.task:version" in result.output
+
+
 def test_run_max_action_concurrency_rejects_negative(runner):
     result = runner.invoke(run, ["--max-action-concurrency", "-1", str(HELLO_WORLD_PY), "say_hello"])
     assert result.exit_code != 0
@@ -147,55 +296,103 @@ def test_run_hello_world(runner):
             raise ve
 
 
-def test_run_command_has_rerun_from_option():
-    """--rerun-from is a visible option on `flyte run` (not hidden — rerun works today)."""
-    opt_names = {decl for p in run.params for decl in p.opts}
-    assert "--rerun-from" in opt_names
-    rerun_opt = next(p for p in run.params if "--rerun-from" in p.opts)
-    assert rerun_opt.hidden is False
+def test_run_remote_from_home_directory_warns(runner, monkeypatch, tmp_path):
+    """`flyte run` should warn (not fail) when the root directory is $HOME, per the caveat
+    documented in the quickstart guide: running from $HOME risks bundling the entire home folder.
 
+    Only ``--copy-style all`` walks the entire directory tree, so the warning is scoped to that
+    copy style.
 
-def test_run_rerun_from_routes_to_rerun(runner):
-    """`flyte run <file> <task> --rerun-from r` routes to runner.rerun(r, task_template=task).
-
-    The required `name` input is NOT demanded — inputs come from the prior run.
+    `--root-dir` (independent of where the task file itself lives, e.g. for monorepos) is used
+    here to simulate an effective root of $HOME without needing the CLI's file argument to
+    resolve relative to the real process cwd.
     """
-    from unittest import mock
+    monkeypatch.setenv("HOME", str(tmp_path))
 
-    from mock.mock import AsyncMock
+    captured = {}
+    _patch_with_runcontext(monkeypatch, captured)
 
-    runner_obj = mock.MagicMock()
-    runner_obj.rerun.aio = AsyncMock(return_value=mock.MagicMock())
-    runner_obj.run.aio = AsyncMock()
-
-    with mock.patch("flyte.with_runcontext", return_value=runner_obj):
-        cmd = ["--rerun-from", "r1", "--project", "p", "--domain", "d", str(HELLO_WORLD_PY), "say_hello"]
-        try:
-            result = runner.invoke(run, cmd)
-        except ValueError as ve:
-            if "I/O operation on closed file" in str(ve):
-                return
-            raise
-
-    assert result.exit_code == 0, result.output
-    runner_obj.rerun.aio.assert_awaited_once()
-    args, kwargs = runner_obj.rerun.aio.call_args
-    assert args[0] == "r1"
-    assert "task_template" in kwargs  # this local say_hello task is passed as the substitute code
-    runner_obj.run.aio.assert_not_awaited()
-
-
-def test_run_rerun_from_rejects_local(runner):
-    """--rerun-from cannot be combined with --local (rerun is remote-only)."""
-    cmd = ["--local", "--rerun-from", "r1", str(HELLO_WORLD_PY), "say_hello"]
+    cmd = [
+        "--project",
+        "p",
+        "--domain",
+        "d",
+        "--copy-style",
+        "all",
+        "--root-dir",
+        str(tmp_path),
+        str(HELLO_WORLD_PY),
+        "say_hello",
+        "--name",
+        "World",
+    ]
     try:
         result = runner.invoke(run, cmd)
     except ValueError as ve:
         if "I/O operation on closed file" in str(ve):
             return
         raise
-    assert result.exit_code != 0
-    assert "requires remote" in result.output.lower()
+
+    assert result.exit_code == 0, result.output
+    assert "⚠️" in result.output
+    assert "home directory" in result.output.lower()
+
+
+def test_run_local_from_home_directory_does_not_warn(runner, monkeypatch, tmp_path):
+    """Local runs never bundle code, so no warning is needed even from $HOME."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    cmd = [
+        "--local",
+        "--copy-style",
+        "all",
+        "--root-dir",
+        str(tmp_path),
+        str(HELLO_WORLD_PY),
+        "say_hello",
+        "--name",
+        "World",
+    ]
+    try:
+        result = runner.invoke(run, cmd)
+    except ValueError as ve:
+        if "I/O operation on closed file" in str(ve):
+            return
+        raise
+
+    assert result.exit_code == 0, result.output
+    assert "home directory" not in result.output.lower()
+
+
+def test_run_remote_from_home_directory_default_copy_style_does_not_warn(runner, monkeypatch, tmp_path):
+    """The default ``copy-style`` (``loaded_modules``) does not walk the whole directory tree,
+    so it doesn't warrant the home-directory warning."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    captured = {}
+    _patch_with_runcontext(monkeypatch, captured)
+
+    cmd = [
+        "--project",
+        "p",
+        "--domain",
+        "d",
+        "--root-dir",
+        str(tmp_path),
+        str(HELLO_WORLD_PY),
+        "say_hello",
+        "--name",
+        "World",
+    ]
+    try:
+        result = runner.invoke(run, cmd)
+    except ValueError as ve:
+        if "I/O operation on closed file" in str(ve):
+            return
+        raise
+
+    assert result.exit_code == 0, result.output
+    assert "home directory" not in result.output.lower()
 
 
 @pytest.mark.integration
@@ -1651,3 +1848,66 @@ def test_run_task_with_file_input_and_project(runner):
         raise ve
     finally:
         Path(tmp_path).unlink(missing_ok=True)
+
+
+def test_run_command_has_tracked_option():
+    """--tracked is a visible option on `flyte run` (tracked run reported to the control plane)."""
+    opt_names = {decl for p in run.params for decl in p.opts}
+    assert "--tracked" in opt_names
+
+
+def test_run_command_has_tracked_strict_option():
+    """--tracked-strict is a visible option on `flyte run`."""
+    opt_names = {decl for p in run.params for decl in p.opts}
+    assert "--tracked-strict" in opt_names
+
+
+def test_run_tracked_strict_requires_tracked(runner):
+    """--tracked-strict cannot be used without --tracked."""
+    cmd = ["--local", "--tracked-strict", str(HELLO_WORLD_PY), "say_hello"]
+    try:
+        result = runner.invoke(run, cmd)
+    except ValueError as ve:
+        if "I/O operation on closed file" in str(ve):
+            return
+        raise
+    assert result.exit_code != 0
+    assert "--tracked" in result.output
+
+
+def _flat(output: str) -> str:
+    """CLI output without ANSI colors, rich's panel borders and line wrapping."""
+    import re
+
+    return " ".join(re.sub(r"[│╭╮╰╯─]", " ", re.sub(r"\x1b\[[0-9;]*m", "", output)).split())
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["--block", "False"], "Pass '--block' for True, or leave it out for False."),
+        (["--block", "true"], "Pass '--block' for True, or leave it out for False."),
+        (["--verbose", "false"], "Pass '--verbose' for True or '--no-verbose' for False."),
+    ],
+)
+def test_run_bool_input_given_a_value_explains_the_flag(runner, args, expected):
+    # Boolean inputs are flags, so click used to report only "Got unexpected extra argument (False)".
+    result = runner.invoke(run, ["--local", str(BOOL_INPUTS_PY), "flags", *args])
+    assert result.exit_code != 0
+    assert "is a boolean flag and does not take a value" in _flat(result.output)
+    assert expected in _flat(result.output)
+    assert "Error invoking command" not in _flat(result.output)
+
+
+def test_run_bool_input_flags_still_work(runner, monkeypatch):
+    captured = {}
+    _patch_with_runcontext(monkeypatch, captured)
+    result = runner.invoke(run, ["--local", str(BOOL_INPUTS_PY), "flags", "--block", "--no-verbose"])
+    assert result.exit_code == 0, result.output
+
+
+def test_run_unexpected_extra_argument_without_bool_flag_has_no_hint(runner):
+    result = runner.invoke(run, ["--local", str(HELLO_WORLD_PY), "say_hello", "--name", "World", "extra"])
+    assert result.exit_code != 0
+    assert "unexpected extra argument" in _flat(result.output)
+    assert "boolean flag" not in _flat(result.output)

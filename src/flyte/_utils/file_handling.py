@@ -36,9 +36,13 @@ def update_hasher_for_source(
 ):
     """
     Incorporates a single file, or walks a directory tree, into the hasher (content + relative paths).
-    :param os.PathLike source:
-    :param ignore: Optional ignore instance whose is_ignored(abs_path) determines whether to skip a file.
-    :return None:
+
+    Args:
+        source (os.PathLike):
+        ignore: Optional ignore instance whose is_ignored(abs_path) determines whether to skip a file.
+
+    Returns:
+        None
     """
 
     def compute_digest_for_file(path: Union[str, os.PathLike[str]], rel_path: Union[str, os.PathLike[str]]) -> None:
@@ -62,6 +66,9 @@ def update_hasher_for_source(
         for root, dirnames, files in os.walk(str(source), topdown=True):
             if ignore:
                 dirnames[:] = [d for d in dirnames if not ignore.is_ignored(Path(os.path.join(root, d)))]
+            # os.walk lists entries in filesystem order (hash order on ext4, which differs per filesystem),
+            # so sort subdirectories as well as files to make the digest independent of the machine.
+            dirnames.sort()
             files.sort()
 
             for fname in files:

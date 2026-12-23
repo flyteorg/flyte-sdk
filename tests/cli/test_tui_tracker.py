@@ -418,66 +418,6 @@ class TestTrackerThreadSafety:
 
 
 # ---------------------------------------------------------------------------
-# TaskCallSequencer
-# ---------------------------------------------------------------------------
-
-
-class TestTaskCallSequencer:
-    def test_basic_sequencing(self):
-        from flyte._internal.controllers import TaskCallSequencer
-
-        s = TaskCallSequencer()
-        assert s.next_seq(type("T", (), {"name": "my_task"})(), "parent") == 1
-        assert s.next_seq(type("T", (), {"name": "my_task"})(), "parent") == 2
-        assert s.next_seq(type("T", (), {"name": "my_task"})(), "parent") == 3
-
-    def test_different_tasks_independent(self):
-        from flyte._internal.controllers import TaskCallSequencer
-
-        s = TaskCallSequencer()
-        assert s.next_seq(type("A", (), {"name": "task_a"})(), "p") == 1
-        assert s.next_seq(type("B", (), {"name": "task_b"})(), "p") == 1
-        assert s.next_seq(type("A", (), {"name": "task_a"})(), "p") == 2
-
-    def test_different_parents_independent(self):
-        from flyte._internal.controllers import TaskCallSequencer
-
-        s = TaskCallSequencer()
-        task = type("T", (), {"name": "t"})()
-        assert s.next_seq(task, "parent1") == 1
-        assert s.next_seq(task, "parent2") == 1
-
-    def test_clear(self):
-        from flyte._internal.controllers import TaskCallSequencer
-
-        s = TaskCallSequencer()
-        task = type("T", (), {"name": "t"})()
-        s.next_seq(task, "p1")
-        s.next_seq(task, "p1")
-        s.clear("p1")
-        assert s.next_seq(task, "p1") == 1
-
-    def test_function_uses_dunder_name(self):
-        from flyte._internal.controllers import TaskCallSequencer
-
-        s = TaskCallSequencer()
-
-        def my_func():
-            pass
-
-        assert s.next_seq(my_func, "p") == 1
-        assert s.next_seq(my_func, "p") == 2
-
-    def test_object_without_name_uses_id(self):
-        from flyte._internal.controllers import TaskCallSequencer
-
-        s = TaskCallSequencer()
-        obj = object()
-        assert s.next_seq(obj, "p") == 1
-        assert s.next_seq(obj, "p") == 2
-
-
-# ---------------------------------------------------------------------------
 # ActionTracker — group nesting
 # ---------------------------------------------------------------------------
 

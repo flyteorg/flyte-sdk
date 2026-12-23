@@ -1,3 +1,4 @@
+import re
 from unittest.mock import Mock, patch
 
 import pytest
@@ -278,6 +279,50 @@ def test_create_image_pull_secret_from_docker_config_all_registries(
     assert "ghcr.io" in config["auths"]
 
 
+@patch("flyte.remote.Secret.create")
+@patch("flyte.cli._common.CLIConfig", return_value=Mock())
+def test_create_image_pull_secret_from_file(mock_cli_config, mock_secret_create, runner: CliRunner, tmp_path):
+    """Test that --from-file stores a Docker config (e.g. a credHelpers-only one) as-is, without prompting."""
+    mock_secret_create.return_value = None
+
+    import json
+
+    config_file = tmp_path / "config.json"
+    test_config = {"auths": {}, "credHelpers": {"123456789012.dkr.ecr.us-east-1.amazonaws.com": "ecr-login"}}
+    config_bytes = json.dumps(test_config).encode()
+    config_file.write_bytes(config_bytes)
+
+    result = runner.invoke(
+        main,
+        ["create", "secret", "my_secret", "--type", "image_pull", "--from-file", str(config_file)],
+    )
+
+    assert result.exit_code == 0, result.stderr
+    mock_secret_create.assert_called_once_with(
+        name="my_secret", value=config_bytes, type="image_pull", cluster_pool=None
+    )
+
+
+@patch("flyte.remote.Secret.create")
+@patch("flyte.cli._common.CLIConfig", return_value=Mock())
+def test_create_image_pull_secret_from_file_invalid_json(
+    mock_cli_config, mock_secret_create, runner: CliRunner, tmp_path
+):
+    """Test that --from-file rejects a file that isn't JSON."""
+    config_file = tmp_path / "config.json"
+    config_file.write_text("not json")
+
+    result = runner.invoke(
+        main,
+        ["create", "secret", "my_secret", "--type", "image_pull", "--from-file", str(config_file)],
+    )
+
+    assert result.exit_code != 0
+    # rich wraps the error in a box; collapse the borders and line breaks before matching
+    assert "not a valid Docker config JSON file" in re.sub(r"[\s│]+", " ", result.stderr)
+    mock_secret_create.assert_not_called()
+
+
 def test_create_image_pull_secret_invalid_combination_registry_and_from_docker_config(runner: CliRunner):
     """Test that --registry and --from-docker-config are mutually exclusive."""
     result = runner.invoke(
@@ -486,3 +531,94 @@ def test_create_config_non_interactive_skips_inference(runner: CliRunner, tmp_pa
     with open(outpath) as f:
         d = yaml.safe_load(f)
     assert "registry" not in d.get("image", {})
+
+
+def test_create_config_with_local_tracked(runner: CliRunner, tmp_path):
+    """Test that --local-tracked writes the local.tracked field to the config YAML."""
+    outpath = str(tmp_path / "config.yaml")
+    result = runner.invoke(
+        main,
+        [
+            "create",
+            "config",
+            "--endpoint",
+            "dns:///test.example.com",
+            "--local-tracked",
+            "-o",
+            outpath,
+            "--force",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    with open(outpath) as f:
+        d = yaml.safe_load(f)
+    assert d["local"]["tracked"] is True
+
+
+def test_create_config_devbox(runner: CliRunner, tmp_path):
+    """Test that --devbox writes the full devbox config (endpoint, insecure, project, domain, builder)."""
+    outpath = str(tmp_path / "config.yaml")
+    result = runner.invoke(main, ["create", "config", "--devbox", "-o", outpath, "--force"])
+    assert result.exit_code == 0, result.output
+    with open(outpath) as f:
+        d = yaml.safe_load(f)
+    assert d["admin"]["endpoint"] == "dns:///localhost:30080"
+    assert d["admin"]["insecure"] is True
+    assert d["task"]["project"] == "flytesnacks"
+    assert d["task"]["domain"] == "development"
+    assert d["image"]["builder"] == "local"
+    # The devbox resolves its own push registry; no registry should be written or prompted for.
+    assert "registry" not in d["image"]
+
+
+def test_create_config_devbox_explicit_flags_override(runner: CliRunner, tmp_path):
+    """Test that explicit flags override the --devbox defaults."""
+    outpath = str(tmp_path / "config.yaml")
+    result = runner.invoke(
+        main,
+        [
+            "create",
+            "config",
+            "--devbox",
+            "--project",
+            "my_project",
+            "--domain",
+            "staging",
+            "-o",
+            outpath,
+            "--force",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    with open(outpath) as f:
+        d = yaml.safe_load(f)
+    assert d["admin"]["endpoint"] == "dns:///localhost:30080"
+    assert d["admin"]["insecure"] is True
+    assert d["task"]["project"] == "my_project"
+    assert d["task"]["domain"] == "staging"
+
+
+def test_create_config_devbox_rejects_explicit_endpoint(runner: CliRunner, tmp_path):
+    """Test that --devbox and --endpoint are mutually exclusive."""
+    outpath = str(tmp_path / "config.yaml")
+    result = runner.invoke(
+        main,
+        ["create", "config", "--devbox", "--endpoint", "example.com", "-o", outpath, "--force"],
+    )
+    assert result.exit_code != 0
+    # rich_click wraps and colorizes the error panel; strip ANSI codes and newlines before matching.
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output).replace("\n", " ")
+    assert "--devbox already implies --endpoint" in re.sub(r"\s+", " ", plain)
+
+
+def test_click_choices_match_the_literal_types():
+    """_create.py repeats these Literal values so that loading it does not import their modules."""
+    from typing import get_args
+
+    from flyte.artifacts import CardFormat, CardType
+    from flyte.cli import _create
+    from flyte.remote import SecretTypes
+
+    assert _create.CARD_FORMATS == get_args(CardFormat)
+    assert _create.CARD_TYPES == get_args(CardType)
+    assert _create.SECRET_TYPES == get_args(SecretTypes)

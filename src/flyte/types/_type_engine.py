@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import collections.abc
 import copy
 import dataclasses
 import datetime
@@ -12,6 +13,7 @@ import os
 import sys
 import textwrap
 import threading
+import types
 import typing
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -32,14 +34,12 @@ from google.protobuf.struct_pb2 import ListValue as _ListValue
 from google.protobuf.struct_pb2 import Struct as _Struct
 from mashumaro.codecs.json import JSONDecoder, JSONEncoder
 from mashumaro.codecs.msgpack import MessagePackDecoder, MessagePackEncoder
-from mashumaro.jsonschema.models import Context, JSONSchema
-from mashumaro.jsonschema.plugins import BasePlugin
-from mashumaro.jsonschema.schema import Instance
 from mashumaro.mixins.json import DataClassJSONMixin
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 from pydantic.json_schema import GenerateJsonSchema
 from typing_extensions import Annotated, get_args, get_origin
 
+import flyte.artifacts._wrapper
 import flyte.storage as storage
 from flyte._logging import logger
 from flyte._utils.helpers import load_proto_from_file
@@ -182,7 +182,7 @@ class TypeTransformerFailedError(TypeError, AssertionError, ValueError): ...
 
 class TypeTransformer(typing.Generic[T]):
     """
-    Base transformer type that should be implemented for every python native type that can be handled by flytekit
+    Base transformer type that should be implemented for every Python native type that Flyte can handle.
     """
 
     def __init__(self, name: str, t: Type[T], enable_type_assertions: bool = True):
@@ -217,11 +217,10 @@ class TypeTransformer(typing.Generic[T]):
             raise TypeTransformerFailedError(f"Value '{obj}' is not of container type {origin}")
 
     def assert_type(self, t: Type[T], v: T):
-        if sys.version_info >= (3, 10):
-            import types
+        import types
 
-            if isinstance(t, types.GenericAlias):
-                return self.isinstance_generic(v, t)
+        if isinstance(t, types.GenericAlias):
+            return self.isinstance_generic(v, t)
 
         if not hasattr(t, "__origin__") and not isinstance(v, t):
             raise TypeTransformerFailedError(f"Expected value of type {t} but got '{v}' of type {type(v)}")
@@ -246,9 +245,11 @@ class TypeTransformer(typing.Generic[T]):
         Implementers should refrain from using type(python_val) instead rely on the passed in python_type. If these
         do not match (or are not allowed) the Transformer implementer should raise an AssertionError, clearly stating
         what was the mismatch
-        :param python_val: The actual value to be transformed
-        :param python_type: The assumed type of the value (this matches the declared type on the function)
-        :param expected: Expected Literal Type
+
+        Args:
+            python_val: The actual value to be transformed
+            python_type: The assumed type of the value (this matches the declared type on the function)
+            expected: Expected Literal Type
         """
         raise NotImplementedError(f"Conversion to Literal for python type {python_type} not implemented")
 
@@ -256,8 +257,10 @@ class TypeTransformer(typing.Generic[T]):
     async def to_python_value(self, lv: Literal, expected_python_type: Type[T]) -> Optional[T]:
         """
         Converts the given Literal to a Python Type. If the conversion cannot be done an AssertionError should be raised
-        :param lv: The received literal Value
-        :param expected_python_type: Expected native python type that should be returned
+
+        Args:
+            lv: The received literal Value
+            expected_python_type: Expected native python type that should be returned
         """
         raise NotImplementedError(
             f"Conversion to python value expected type {expected_python_type} from literal not implemented"
@@ -541,6 +544,63 @@ def _walk_enum_fields(data: dict, model_type: Type[BaseModel], *, to_names: bool
     return result
 
 
+def _strip_computed_fields(tp: typing.Any, data: typing.Any) -> typing.Any:
+    """Drop `@computed_field` values from serialized data before it is validated as `tp`.
+
+    `model_dump_json()` includes computed fields, so they are kept in stored outputs and shown in the UI. Pydantic
+    treats them as extra inputs when it reads the model back, which fails for models with `extra="forbid"`, and
+    computes them again anyway. Stripping them on read also handles outputs that are already stored.
+
+    Ported from flytekit's helper of the same name so both SDKs read the same payloads the same way. A key that is
+    a real field or field alias is never dropped, and values are never changed.
+    """
+    origin = get_origin(tp)
+    if origin is typing.Annotated:
+        return _strip_computed_fields(get_args(tp)[0], data)
+    if origin is typing.Union or origin is types.UnionType:
+        candidates = [arg for arg in get_args(tp) if arg is not type(None)]
+        # With several candidate types it isn't known which one the data is for, so leave it as it is.
+        return _strip_computed_fields(candidates[0], data) if len(candidates) == 1 else data
+
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        if issubclass(tp, RootModel):
+            return _strip_computed_fields(tp.model_fields["root"].annotation, data)
+        if not isinstance(data, dict):
+            return data
+        field_types = {}
+        for name, info in tp.model_fields.items():
+            for key in (name, info.alias, info.validation_alias):
+                if isinstance(key, str):
+                    field_types[key] = info.annotation
+        computed_keys: set[str] = set()
+        for name, computed_info in tp.model_computed_fields.items():
+            computed_keys.update(key for key in (name, computed_info.alias) if isinstance(key, str))
+        return {
+            key: _strip_computed_fields(field_types[key], value) if key in field_types else value
+            for key, value in data.items()
+            if key in field_types or key not in computed_keys
+        }
+
+    args = get_args(tp)
+    if not args:
+        return data
+    # Lists come from JSON or msgpack; tuples from model_dump() in python mode (see PydanticWrappingTransformer).
+    if isinstance(data, (list, tuple)):
+        if origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                return [_strip_computed_fields(args[0], item) for item in data]
+            # Leave a wrong-length value untouched: zip would truncate it and hide the length error from validation.
+            if len(args) != len(data):
+                return data
+            return [_strip_computed_fields(arg, item) for arg, item in zip(args, data)]
+        if isinstance(origin, type) and issubclass(origin, collections.abc.Iterable):
+            return [_strip_computed_fields(args[0], item) for item in data]
+    if isinstance(data, dict) and isinstance(origin, type) and issubclass(origin, collections.abc.Mapping):
+        if len(args) == 2:
+            return {key: _strip_computed_fields(args[1], value) for key, value in data.items()}
+    return data
+
+
 class CustomPydanticJsonSchemaGenerator(GenerateJsonSchema):
     """Custom JSON schema generator that uses enum member names instead of values.
 
@@ -592,7 +652,9 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         # working since UnionTransformer delegates here and catches TypeTransformerFailedError.
         if isinstance(python_val, dict):
             try:
-                python_val = python_type.model_validate(python_val, strict=False, context={"deserialize": True})
+                python_val = python_type.model_validate(
+                    _strip_computed_fields(python_type, python_val), strict=False, context={"deserialize": True}
+                )
             except Exception as e:
                 raise TypeTransformerFailedError(f"Failed to coerce dict into {python_type}: {e}") from e
 
@@ -601,6 +663,8 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         # and prevents deadlocks when @model_serializer tries to run async code via loop_manager.
         await _invoke_lazy_uploaders(python_val)
 
+        # Keep computed fields in the output so they stay in stored results and the UI; they are
+        # stripped again on the read side before validation (see _strip_computed_fields).
         json_str = python_val.model_dump_json()
         dict_obj = json.loads(json_str)
         dict_obj = _walk_enum_fields(dict_obj, type(python_val), to_names=True)
@@ -611,6 +675,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         if binary_idl_object.tag == MESSAGEPACK:
             dict_obj = msgpack.loads(binary_idl_object.value, strict_map_key=False)
             dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
+            dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
             python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
             return python_val
         else:
@@ -629,6 +694,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         json_str = _json_format.MessageToJson(lv.scalar.generic)
         dict_obj = json.loads(json_str)
         dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
+        dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
         python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
         return python_val
 
@@ -652,18 +718,47 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         raise ValueError(f"PydanticTransformer cannot reverse {literal_type}")
 
 
+# The `$defs` entries on the current resolution path, keyed by `(id(defs), name)`. Only the current path is held, so
+# repeated sibling references to one definition still resolve; only a definition that refers back to itself stops.
+_RefPath = typing.FrozenSet[typing.Tuple[int, str]]
+
+
+def _is_non_object_def(ref_schema: typing.Dict[str, typing.Any]) -> bool:
+    """A `$defs` entry with no `properties`, such as a named type alias (PEP 695 `type Uri = str`)."""
+    return "properties" not in ref_schema
+
+
+def _resolve_non_object_ref(
+    name: str,
+    defs: typing.Dict[str, typing.Any],
+    resolve: typing.Callable[[typing.Dict[str, typing.Any], _RefPath], Type],
+    seen: _RefPath = frozenset(),
+) -> Type:
+    """Resolve a `$ref` to a non-object definition to the definition's own type.
+
+    A definition already on the current resolution path resolves to `typing.Any`, so a self-referring alias
+    (`type NDArray = list[NDArray] | float`) or an alias -> model -> alias cycle terminates instead of recursing
+    forever.
+    """
+    key = (id(defs), name)
+    if key in seen:
+        return typing.Any  # type: ignore
+    return resolve(defs[name], seen | {key})
+
+
 def _get_pydantic_element_type(
     element_property: typing.Union[typing.Dict[str, typing.Any], bool],
     schema: typing.Optional[typing.Dict[str, typing.Any]] = None,
+    seen: _RefPath = frozenset(),
 ) -> Type:
     """Resolve a JSON-schema fragment to a Python type for dynamic Pydantic models.
 
-    Like :func:`_get_element_type`, but nested objects and ``$ref`` targets become
-    dynamic Pydantic models instead of mashumaro dataclasses so ``model_validate``
-    and msgpack field ordering stay consistent with :class:`PydanticTransformer`.
+    Like `_get_element_type`, but nested objects and `$ref` targets become
+    dynamic Pydantic models instead of mashumaro dataclasses so `model_validate`
+    and msgpack field ordering stay consistent with `PydanticTransformer`.
     """
     if not isinstance(element_property, dict):
-        return _get_element_type(element_property, schema)
+        return _get_element_type(element_property, schema, seen)
 
     if (matched_type := _match_registered_type_from_schema(element_property)) is not None:
         return matched_type
@@ -677,9 +772,15 @@ def _get_pydantic_element_type(
                 return str
             if (matched_type := _match_registered_type_from_schema(ref_schema)) is not None:
                 return matched_type
+            # A $ref to a non-object definition (no "properties", e.g. a named type alias)
+            # resolves to the definition's own type, not an empty dynamic model.
+            if _is_non_object_def(ref_schema):
+                return _resolve_non_object_ref(
+                    ref_name, defs, lambda d, s: _get_pydantic_element_type(d, schema, s), seen
+                )
             if "$defs" not in ref_schema and defs:
                 ref_schema["$defs"] = defs
-            return _create_pydantic_model_from_schema(ref_schema)
+            return _create_pydantic_model_from_schema(ref_schema, seen)
         return str
 
     if element_property.get("anyOf"):
@@ -687,7 +788,9 @@ def _get_pydantic_element_type(
         non_null = [v for v in variants if v.get("type") != "null"]
         has_null = len(non_null) < len(variants)
         if non_null:
-            inner_type = _get_pydantic_element_type(non_null[0], schema)
+            # Keep every variant: a rebuilt union that drops some rejects values matching them on read-back.
+            variant_types = tuple(_get_pydantic_element_type(v, schema, seen) for v in non_null)
+            inner_type = variant_types[0] if len(variant_types) == 1 else typing.Union[variant_types]  # type: ignore
             return typing.Optional[inner_type] if has_null else inner_type  # type: ignore
         return type(None)
 
@@ -697,7 +800,7 @@ def _get_pydantic_element_type(
         non_null = [v for v in variants if v.get("type") != "null"]
         has_null = len(non_null) < len(variants)
         if non_null:
-            variant_types = tuple(_get_pydantic_element_type(v, schema) for v in non_null)
+            variant_types = tuple(_get_pydantic_element_type(v, schema, seen) for v in non_null)
             inner_type = variant_types[0] if len(variant_types) == 1 else typing.Union[variant_types]  # type: ignore
             return typing.Optional[inner_type] if has_null else inner_type  # type: ignore
         return type(None)
@@ -705,23 +808,23 @@ def _get_pydantic_element_type(
     element_type = element_property.get("type")
     if element_type == "object":
         if element_property.get("additionalProperties"):
-            return _get_element_type(element_property, schema)
+            return _get_element_type(element_property, schema, seen)
         if element_property.get("anyOf"):
-            return _get_element_type(element_property, schema)
+            return _get_element_type(element_property, schema, seen)
         if element_property.get("title"):
             matched_type = _match_registered_type_from_schema(element_property)
             if matched_type is not None:
                 return matched_type
-            return _create_pydantic_model_from_schema(element_property)
+            return _create_pydantic_model_from_schema(element_property, seen)
 
-    return _get_element_type(element_property, schema)
+    return _get_element_type(element_property, schema, seen)
 
 
 def _is_noarg_constructible_model(tp: typing.Any) -> bool:
-    """Return True if ``tp`` is a Pydantic model class instantiable with no arguments.
+    """Return True if `tp` is a Pydantic model class instantiable with no arguments.
 
-    The Pydantic-path analogue of :func:`_is_noarg_constructible_dataclass`: used to decide whether a
-    non-required nested-model field (a ``default_factory=SomeModel`` field, which omits ``default``
+    The Pydantic-path analogue of `_is_noarg_constructible_dataclass`: used to decide whether a
+    non-required nested-model field (a `default_factory=SomeModel` field, which omits `default`
     from the JSON schema) can rebuild its default by constructing the reconstructed nested model.
     """
     from pydantic import BaseModel
@@ -732,14 +835,15 @@ def _is_noarg_constructible_model(tp: typing.Any) -> bool:
 
 
 def _pydantic_not_required_field(field_type: typing.Any) -> typing.Tuple[typing.Any, typing.Any]:
-    """``create_model`` field spec for a non-required field that has no explicit schema default.
+    """`create_model` field spec for a non-required field that has no explicit schema default.
 
-    Pydantic omits ``default`` from the JSON schema for ``default_factory`` fields, so they land here.
-    Mirrors :func:`_append_schema_field` (the untagged dataclass path) so a model reconstructs the
-    same way whichever path it takes: list/dict ``default_factory`` fields rebuild empty collections,
+    Pydantic omits `default` from the JSON schema for `default_factory` fields, so they land here.
+    Mirrors `_append_schema_field` (the untagged dataclass path) so a model reconstructs the
+    same way whichever path it takes: list/dict `default_factory` fields rebuild empty collections,
     a no-arg-constructible nested model rebuilds an instance, and anything else (scalars, unions,
-    non-constructible models) becomes ``Optional[...] = None``. Returning a required ``(field_type,
-    ...)`` here would wrongly reject partial inputs that omit the defaulted field.
+    non-constructible models) becomes `Optional[...] = None`. Returning a required
+    `(field_type, ...)` here would wrongly reject partial inputs that omit the
+    defaulted field.
     """
     from pydantic import Field
 
@@ -753,7 +857,7 @@ def _pydantic_not_required_field(field_type: typing.Any) -> typing.Tuple[typing.
     return (typing.Optional[field_type], None)
 
 
-def _create_pydantic_model_from_schema(schema: dict) -> Type[BaseModel]:
+def _create_pydantic_model_from_schema(schema: dict, seen: _RefPath = frozenset()) -> Type[BaseModel]:
     """Create a dynamic Pydantic BaseModel from a JSON schema dict."""
     from pydantic import ConfigDict, create_model
 
@@ -776,7 +880,7 @@ def _create_pydantic_model_from_schema(schema: dict) -> Type[BaseModel]:
         if name not in properties:
             continue
         prop = properties[name]
-        field_type = _get_pydantic_element_type(prop, schema)
+        field_type = _get_pydantic_element_type(prop, schema, seen)
         if "default" in prop:
             fields[name] = (field_type, prop["default"])
         elif name in required_set:
@@ -791,23 +895,44 @@ def _create_pydantic_model_from_schema(schema: dict) -> Type[BaseModel]:
     return create_model(title, __config__=ConfigDict(extra="allow"), **fields)
 
 
-class PydanticSchemaPlugin(BasePlugin):
-    """This allows us to generate proper schemas for Pydantic models."""
+def _dataclass_class(t: Any) -> Any:
+    """The class behind a possibly-parameterized dataclass annotation.
 
-    def get_schema(
-        self,
-        instance: Instance,
-        ctx: Context,
-        schema: JSONSchema | None = None,
-    ) -> JSONSchema | None:
-        from pydantic import BaseModel
+    `Choice[Intent]` is a generic alias, not a class: `dataclasses.fields()` and
+    `dataclasses.is_dataclass()` both reject it, while mashumaro needs the alias
+    itself in order to bind the type variable. So structural checks resolve to the
+    origin, and encoding keeps whatever it was given.
 
-        try:
-            if issubclass(instance.type, BaseModel):
-                pydantic_schema = instance.type.model_json_schema(schema_generator=CustomPydanticJsonSchemaGenerator)
-                return JSONSchema.from_dict(pydantic_schema)
-        except TypeError:
-            return None
+    Anything that is not a parameterized dataclass is returned unchanged, so
+    `List[int]`, `Dict[str, str]` and `Optional[Foo]` are unaffected, as are
+    non-types (`None`, a string) that some callers pass through here.
+
+    Note that recognising a parameterized dataclass also removes an accident: such a
+    type used to fall through to pickle, so a generic dataclass holding a payload
+    mashumaro cannot encode used to "work" via pickle and now fails the same way its
+    non-generic equivalent always has.
+    """
+    bare = get_underlying_type(t)  # Annotated[Box[X], ...] -> Box[X]
+    origin = get_origin(bare)
+    if origin is not None and dataclasses.is_dataclass(origin):
+        return origin
+    return bare
+
+
+@lru_cache(maxsize=None)
+def _dataclass_json_schema(t: typing.Hashable) -> Optional[Dict[str, Any]]:
+    try:
+        # This produce JSON SCHEMA draft 2020-12
+        from mashumaro.jsonschema import build_json_schema
+
+        from ._pydantic_schema_plugin import PydanticSchemaPlugin
+
+        return build_json_schema(t, plugins=[PydanticSchemaPlugin()]).to_dict()
+    except Exception as e:
+        logger.error(
+            f"Failed to extract schema for object {t}, error: {e}\n"
+            f"Possibly remove `DataClassJsonMixin` and `dataclass_json` decorator from dataclass declaration"
+        )
         return None
 
 
@@ -840,7 +965,7 @@ class DataclassTransformer(TypeTransformer[object]):
 
     def assert_type(self, t: Type, v: T):
         # Skip iterating all attributes in the dataclass if the type of v already matches the expected_type
-        expected_type = get_underlying_type(t)
+        expected_type = _dataclass_class(get_underlying_type(t))
         if type(v) is expected_type or issubclass(type(v), expected_type):
             return
 
@@ -909,7 +1034,7 @@ class DataclassTransformer(TypeTransformer[object]):
                         # (e.g. Dict[str, str]) is a subscripted generic that can't be passed to
                         # issubclass()/dataclasses.fields(); its contents are validated at decode time.
                         if dataclasses.is_dataclass(expected_type):
-                            self.assert_type(expected_type, v)
+                            self.assert_type(cast(type, expected_type), v)
                     else:
                         original_type = type(v)
                         # Only enforce when the field annotation resolved to a concrete type.
@@ -956,20 +1081,6 @@ class DataclassTransformer(TypeTransformer[object]):
             # Drop all annotations and handle only the dataclass type passed in.
             t = args[0]
 
-        schema = None
-        try:
-            # This produce JSON SCHEMA draft 2020-12
-            from mashumaro.jsonschema import build_json_schema
-
-            schema = build_json_schema(
-                self._get_origin_type_in_annotation(t), plugins=[PydanticSchemaPlugin()]
-            ).to_dict()
-        except Exception as e:
-            logger.error(
-                f"Failed to extract schema for object {t}, error: {e}\n"
-                f"Possibly remove `DataClassJsonMixin` and `dataclass_json` decorator from dataclass declaration"
-            )
-
         meta_struct = _Struct()
         meta_struct.update(
             {
@@ -981,7 +1092,7 @@ class DataclassTransformer(TypeTransformer[object]):
 
         return types_pb2.LiteralType(
             simple=types_pb2.SimpleType.STRUCT,
-            metadata=schema,
+            metadata=_dataclass_json_schema(cast(typing.Hashable, self._get_origin_type_in_annotation(t))),
             annotation=TypeAnnotation(annotations=meta_struct),
             structure=TypeStructure(tag=self.name),
         )
@@ -1006,7 +1117,7 @@ class DataclassTransformer(TypeTransformer[object]):
         if not dataclasses.is_dataclass(python_val):
             raise TypeTransformerFailedError(
                 f"{type(python_val)} is not of type @dataclass, only Dataclasses are supported for "
-                f"user defined datatypes in Flytekit"
+                f"user defined datatypes in Flyte"
             )
 
         # Pre-process the dataclass to invoke any lazy uploaders on nested Flyte IO types.
@@ -1052,7 +1163,11 @@ class DataclassTransformer(TypeTransformer[object]):
 
     def from_binary_idl(self, binary_idl_object: Binary, expected_python_type: Type[T]) -> T:
         if binary_idl_object.tag == MESSAGEPACK:
-            if issubclass(expected_python_type, DataClassJSONMixin):
+            # issubclass() needs a class; a parameterized dataclass is an alias, and a
+            # caller may hand us something that is neither. The decoder below keeps the
+            # original type, which is what binds its type variables.
+            resolved = _dataclass_class(expected_python_type)
+            if isinstance(resolved, type) and issubclass(resolved, DataClassJSONMixin):
                 dict_obj = msgpack.loads(binary_idl_object.value, strict_map_key=False)
                 json_str = json.dumps(dict_obj)
                 dc = expected_python_type.from_json(json_str)  # type: ignore
@@ -1069,10 +1184,10 @@ class DataclassTransformer(TypeTransformer[object]):
             raise TypeTransformerFailedError(f"Unsupported binary format: `{binary_idl_object.tag}`")
 
     async def to_python_value(self, lv: Literal, expected_python_type: Type[T]) -> T:
-        if not dataclasses.is_dataclass(expected_python_type):
+        if not dataclasses.is_dataclass(_dataclass_class(expected_python_type)):
             raise TypeTransformerFailedError(
                 f"{expected_python_type} is not of type @dataclass, only Dataclasses are supported for "
-                "user defined datatypes in Flytekit"
+                "user defined datatypes in Flyte"
             )
 
         if lv.HasField("scalar") and lv.scalar.HasField("binary"):
@@ -1177,6 +1292,35 @@ class ProtobufTransformer(TypeTransformer[Message]):
         raise ValueError(f"Transformer {self} cannot reverse {literal_type}")
 
 
+def _assert_transportable_enum(t: Type, sample_value: Any) -> None:
+    """Reject enums whose members cannot survive a round trip by name.
+
+    The wire format for an enum is always the member *name* — `to_literal` writes
+    `python_val.name` and `to_python_value` does `expected_python_type[name]` —
+    so the member values need not be strings. What a member does need is a name
+    that addresses it again: `Flag`/`IntFlag` composites like `READ|WRITE` have a
+    `.name`, but `Perm["READ|WRITE"]` raises `KeyError`, so they cannot come back.
+    """
+    if not isinstance(t, type):
+        raise TypeTransformerFailedError(f"{t} is not an enum type")
+    if issubclass(t, enum.Flag):
+        raise TypeTransformerFailedError(
+            f"{t.__name__} is a Flag enum. A composite member such as 'READ|WRITE' cannot be looked up "
+            f"by name, so Flag and IntFlag cannot cross a task boundary. Use an IntEnum, or pass the "
+            f"combined value as an int."
+        )
+    if not issubclass(t, enum.IntEnum):
+        raise TypeTransformerFailedError(
+            f"Only string-valued enums and IntEnum are supported, got {t.__name__} with "
+            f"{type(sample_value).__name__} values."
+        )
+
+
+def _enum_members(t: Any) -> list:
+    """An enum's canonical members as (name, value) pairs, aliases left out."""
+    return [(m.name, m.value) for m in t]
+
+
 class EnumTransformer(TypeTransformer[enum.Enum]):
     """
     Enables converting a python type enum.Enum to LiteralType.EnumType
@@ -1186,16 +1330,17 @@ class EnumTransformer(TypeTransformer[enum.Enum]):
         super().__init__(name="DefaultEnumTransformer", t=enum.Enum)
 
     def get_literal_type(self, t: Type[T]) -> LiteralType:
-        if is_annotated(t):
-            raise ValueError(
-                f"Flytekit does not currently have support \
-                    for FlyteAnnotations applied to enums. {t} cannot be \
-                    parsed."
-            )
+        t = get_underlying_type(t)
 
         values = [v.value for v in t]  # type: ignore
+        if not values:
+            raise TypeTransformerFailedError(
+                f"{getattr(t, '__name__', t)} has no members, so there is nothing to put on the wire."
+            )
         if not isinstance(values[0], str):
-            raise TypeTransformerFailedError("Only EnumTypes with name of value are supported")
+            # Non-string values are fine as long as the member is addressable by name,
+            # which is what actually goes on the wire.
+            _assert_transportable_enum(t, values[0])
         if hasattr(t, "__name__") and t.__name__ == LITERAL_ENUM:
             # Use enum values directly when use Literal. e.g., Literal["low", "medium", "high"]
             return LiteralType(enum_type=types_pb2.EnumType(values=values))
@@ -1219,11 +1364,28 @@ class EnumTransformer(TypeTransformer[enum.Enum]):
         if type(python_val).__class__ != enum.EnumMeta:
             raise TypeTransformerFailedError("Expected an enum")
         if type(python_val.value) is not str:
-            raise TypeTransformerFailedError("Only string-valued enums are supported")
+            _assert_transportable_enum(type(python_val), python_val.value)
+        # The member goes on the wire by name, so the name must be one the
+        # literal type declares, and a member of another class must come from a
+        # structurally identical enum (assert_type's rule). Union conversion
+        # calls this for each branch without assert_type, so without the check
+        # a member matched every branch ("Ambiguous choice of variant").
+        target = get_underlying_type(python_type)
+        if (
+            isinstance(target, enum.EnumMeta)
+            and not isinstance(python_val, target)
+            and _enum_members(type(python_val)) != _enum_members(target)
+        ):
+            raise TypeTransformerFailedError(f"Value {python_val} is not in Enum {target}")
+        if expected is not None and expected.HasField("enum_type") and python_val.name not in expected.enum_type.values:
+            raise TypeTransformerFailedError(
+                f"Value {python_val.name} is not valid value, expected - {expected.enum_type.values}"
+            )
 
         return Literal(scalar=Scalar(primitive=Primitive(string_value=python_val.name)))  # type: ignore
 
     async def to_python_value(self, lv: Literal, expected_python_type: Type[T]) -> T:
+        expected_python_type = get_underlying_type(expected_python_type)
         if lv.HasField("scalar") and lv.scalar.HasField("binary"):
             return self.from_binary_idl(lv.scalar.binary, expected_python_type)  # type: ignore
         from flyte._interface import LITERAL_ENUM
@@ -1240,8 +1402,16 @@ class EnumTransformer(TypeTransformer[enum.Enum]):
         raise ValueError(f"Enum transformer cannot reverse {literal_type}")
 
     def assert_type(self, t: Type[enum.Enum], v: T):
+        t = get_underlying_type(t)
         if isinstance(v, enum.Enum):
-            if not isinstance(v, t):
+            # A member of a structurally identical enum passes too: a remote
+            # task's enum is guessed afresh each time (guess_python_type), so the
+            # CLI's parameter and the conversion hold two classes with the same
+            # members, and isinstance alone refused a valid value ("Value
+            # DynamicEnum.branch is not in Enum <enum 'DynamicEnum'>"). Same
+            # canonical (name, value) pairs only: aliases and look-alikes are
+            # still refused.
+            if not isinstance(v, t) and _enum_members(type(v)) != _enum_members(t):
                 raise TypeTransformerFailedError(f"Value {v} is not in Enum {t}")
             return
         # For string inputs (e.g. from the CLI), accept enum names since the transformer
@@ -1275,7 +1445,7 @@ class _DiscriminatedUnion:
 
     Captures the discriminator property name and a mapping of discriminator
     values to the resolved Python classes so dict-to-object conversion in the
-    generated dataclass's ``__init__`` can pick the right variant.
+    generated dataclass's `__init__` can pick the right variant.
     """
 
     discriminator_property: typing.Optional[str]
@@ -1286,10 +1456,10 @@ class _DiscriminatedUnion:
 def _normalize_discriminator_value(value: typing.Any) -> typing.Any:
     """Normalize a discriminator value for mapping lookup.
 
-    Pydantic v2 emits the schema-level ``discriminator.mapping`` keys as JSON
+    Pydantic v2 emits the schema-level `discriminator.mapping` keys as JSON
     primitives (strings/ints/bools), but at runtime the corresponding model
-    field value can be an ``Enum`` member (e.g. when the discriminator field
-    is typed as a non-``str`` ``Enum``). Unwrap such values to their underlying
+    field value can be an `Enum` member (e.g. when the discriminator field
+    is typed as a non-`str` `Enum`). Unwrap such values to their underlying
     primitive so the lookup keys match.
     """
     if isinstance(value, enum.Enum):
@@ -1298,10 +1468,10 @@ def _normalize_discriminator_value(value: typing.Any) -> typing.Any:
 
 
 def _select_unambiguous_variant(variants: typing.Sequence[type], value: dict[str, Any]) -> type | None:
-    """Return the single variant whose dataclass fields accept ``value`` keys.
+    """Return the single variant whose dataclass fields accept `value` keys.
 
-    Used as a safe fallback when a ``oneOf`` schema lacks a usable discriminator.
-    Returns ``None`` if zero or more than one variant matches so the caller can
+    Used as a safe fallback when a `oneOf` schema lacks a usable discriminator.
+    Returns `None` if zero or more than one variant matches so the caller can
     raise a clear ambiguity error instead of silently picking the first match.
     """
     value_keys = set(value.keys())
@@ -1329,11 +1499,11 @@ def _mutable_schema_default_factory(
 
 
 def _is_noarg_constructible_dataclass(tp: Any) -> bool:
-    """Return True if ``tp`` is a dataclass class instantiable with no arguments.
+    """Return True if `tp` is a dataclass class instantiable with no arguments.
 
     Used to decide whether a non-required nested-model field -- a Pydantic
-    ``default_factory=SomeModel`` field, which omits ``default`` from the JSON schema -- can rebuild
-    its default by constructing the reconstructed nested class. A model used as a ``default_factory``
+    `default_factory=SomeModel` field, which omits `default` from the JSON schema -- can rebuild
+    its default by constructing the reconstructed nested class. A model used as a `default_factory`
     is no-arg constructible by definition, and the reconstructed nested class is built before this
     runs, so every one of its fields already carries a default.
     """
@@ -1353,7 +1523,7 @@ def _append_schema_field(
     property_val: dict[str, Any],
     schema: dict[str, Any],
 ) -> None:
-    """Append a dataclass field tuple, honoring JSON-schema ``default`` and ``required``."""
+    """Append a dataclass field tuple, honoring JSON-schema `default` and `required`."""
     required_set = set(schema.get("required") or ())
     if "default" in property_val:
         default = property_val["default"]
@@ -1392,14 +1562,15 @@ def _append_schema_field(
 def _resolve_oneof_variants(
     variants: typing.Sequence[typing.Dict[str, typing.Any]],
     schema: typing.Dict[str, typing.Any],
+    seen: _RefPath = frozenset(),
 ) -> typing.Tuple[typing.List[Any], typing.List[type], typing.Dict[str, type]]:
-    """Resolve the ``oneOf`` variants of a JSON schema property to Python types.
+    """Resolve the `oneOf` variants of a JSON schema property to Python types.
 
     Returns a tuple of:
-      - ``variant_types``: list of resolved Python types (for building Union)
-      - ``variant_classes``: list of dynamically generated classes (for dict->object conversion)
-      - ``ref_name_to_class``: mapping from ``$ref`` name to the generated class
-        (used to wire up the discriminator's ``mapping`` to runtime classes)
+      - `variant_types`: list of resolved Python types (for building Union)
+      - `variant_classes`: list of dynamically generated classes (for dict->object conversion)
+      - `ref_name_to_class`: mapping from `$ref` name to the generated class
+        (used to wire up the discriminator's `mapping` to runtime classes)
     """
     variant_types: typing.List[Any] = []
     variant_classes: typing.List[type] = []
@@ -1408,7 +1579,7 @@ def _resolve_oneof_variants(
 
     for variant in variants:
         if not isinstance(variant, dict):
-            variant_types.append(_get_element_type(variant, schema))
+            variant_types.append(_get_element_type(variant, schema, seen))
             continue
         if variant.get("$ref"):
             ref_name = variant["$ref"].split("/")[-1]
@@ -1421,19 +1592,106 @@ def _resolve_oneof_variants(
                 if matched is not None:
                     variant_types.append(matched)
                     continue
+                # A non-object variant (a named alias) is not a class to dispatch a dict to.
+                if _is_non_object_def(ref_schema):
+                    variant_types.append(
+                        _resolve_non_object_ref(ref_name, defs, lambda d, s: _get_element_type(d, schema, s), seen)
+                    )
+                    continue
                 if "$defs" not in ref_schema and defs:
                     ref_schema["$defs"] = defs
-                nested_class: type = convert_mashumaro_json_schema_to_python_class(ref_schema, ref_name)
+                nested_class: type = convert_mashumaro_json_schema_to_python_class(ref_schema, ref_name, seen)
                 variant_types.append(nested_class)
                 variant_classes.append(nested_class)
                 ref_name_to_class[ref_name] = nested_class
                 continue
-        variant_types.append(_get_element_type(variant, schema))
+        variant_types.append(_get_element_type(variant, schema, seen))
 
     return variant_types, variant_classes, ref_name_to_class
 
 
-def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name: typing.Any):
+def _resolve_ref_property(
+    property_val: typing.Dict[str, typing.Any],
+    schema: typing.Dict[str, typing.Any],
+    seen: _RefPath = frozenset(),
+) -> typing.Optional[typing.Tuple[Any, typing.Optional[type]]]:
+    """Resolve a `$ref`-typed property to a `(field_type, nested_class)` pair.
+
+    `nested_class` is the dynamically generated dataclass for the referenced model,
+    or `None` for simple refs (enums, registered custom types, named aliases). Returns
+    `None` if the `$ref` name has no entry in the schema's `$defs`/`definitions`.
+    """
+    ref_name = property_val["$ref"].split("/")[-1]
+    defs = schema.get("$defs", schema.get("definitions", {}))
+    if ref_name not in defs:
+        return None
+    ref_schema = defs[ref_name].copy()
+    # Enum definition (no properties) -> expose as a string.
+    if ref_schema.get("enum"):
+        return str, None
+    # A schema matching a registered custom type (e.g. flyte File/Directory).
+    matched_type = _match_registered_type_from_schema(ref_schema)
+    if matched_type is not None:
+        return typing.cast(GenericAlias, matched_type), None
+    # A named alias (no "properties") resolves to its own type, not to a class built from it.
+    if _is_non_object_def(ref_schema):
+        alias_type = _resolve_non_object_ref(ref_name, defs, lambda d, s: _get_element_type(d, schema, s), seen)
+        return typing.cast(GenericAlias, alias_type), None
+    # Nested model: rebuild its class, plumbing $defs so its own $refs resolve.
+    if "$defs" not in ref_schema and defs:
+        ref_schema["$defs"] = defs
+    nested_class: type = convert_mashumaro_json_schema_to_python_class(ref_schema, ref_name, seen)
+    return typing.cast(GenericAlias, nested_class), nested_class
+
+
+def _build_discriminator_mapping(
+    property_val: typing.Dict[str, typing.Any],
+    schema: typing.Dict[str, typing.Any],
+    ref_name_to_class: typing.Dict[str, type],
+) -> typing.Tuple[typing.Optional[str], typing.Dict[typing.Any, type]]:
+    """Build the (discriminator_property, value -> variant class mapping) for a oneOf field.
+
+    Uses the schema's explicit `discriminator.mapping` when present, then fills in any
+    missing entries from the variants' own schemas by reading the discriminator field's
+    `const` / single-element `enum` value. Returns `(None, {})` when the field has
+    no discriminator, letting callers fall back to unambiguous-variant dispatch.
+    """
+    discriminator = property_val.get("discriminator") or {}
+    discriminator_property = discriminator.get("propertyName")
+    mapping_from_schema = discriminator.get("mapping") or {}
+    discriminator_mapping: typing.Dict[typing.Any, type] = {}
+    for disc_value, ref_path in mapping_from_schema.items():
+        ref_name = ref_path.split("/")[-1] if isinstance(ref_path, str) else None
+        if ref_name is not None and ref_name in ref_name_to_class:
+            discriminator_mapping[disc_value] = ref_name_to_class[ref_name]
+    # If the schema didn't supply an explicit mapping (it's optional per the JSON
+    # Schema/OpenAPI specs), or it's incomplete, derive entries from the variants' own
+    # schemas by looking at the discriminator field's ``const`` / single-element ``enum``
+    # value. This is also what makes enum-typed discriminator fields work without any
+    # explicit mapping.
+    if discriminator_property is not None:
+        defs = schema.get("$defs", schema.get("definitions", {}))
+        mapped_classes = set(discriminator_mapping.values())
+        for ref_name, variant_cls in ref_name_to_class.items():
+            if variant_cls in mapped_classes:
+                continue
+            variant_schema = defs.get(ref_name, {})
+            disc_field = (variant_schema.get("properties") or {}).get(discriminator_property)
+            if not isinstance(disc_field, dict):
+                continue
+            const_val: typing.Any = disc_field.get("const")
+            if const_val is None:
+                enum_vals = disc_field.get("enum")
+                if isinstance(enum_vals, list) and len(enum_vals) == 1:
+                    const_val = enum_vals[0]
+            if const_val is not None:
+                discriminator_mapping[const_val] = variant_cls
+    return discriminator_property, discriminator_mapping
+
+
+def generate_attribute_list_from_dataclass_json_mixin(
+    schema: dict, schema_name: typing.Any, seen: _RefPath = frozenset()
+):
 
     attribute_list: typing.List[typing.Tuple[Any, Any]] = []
     # Tracks nested model types for dict-to-object conversion. Values are either a single class
@@ -1451,46 +1709,24 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
 
     for property_key in property_order:
         property_val = properties[property_key]
-        # Handle $ref for nested Pydantic models
-        if property_val.get("$ref"):
-            ref_path = property_val["$ref"]
-            # Extract the definition name from the $ref path (e.g., "#/$defs/MyNestedModel" -> "MyNestedModel")
-            ref_name = ref_path.split("/")[-1]
-            # Get the referenced schema from $defs (or definitions for older schemas)
-            defs = schema.get("$defs", schema.get("definitions", {}))
-            if ref_name in defs:
-                ref_schema = defs[ref_name].copy()
-                # Check if the $ref points to an enum definition (no properties)
-                if ref_schema.get("enum"):
-                    _append_schema_field(attribute_list, property_key, str, property_val, schema)
-                    continue
-                # Check if the $ref matches a registered custom type
-                matched_type = _match_registered_type_from_schema(ref_schema)
-                if matched_type is not None:
-                    _append_schema_field(
-                        attribute_list, property_key, typing.cast(GenericAlias, matched_type), property_val, schema
-                    )
-                    continue
-                # Include $defs so nested models can resolve their own $refs
-                if "$defs" not in ref_schema and defs:
-                    ref_schema["$defs"] = defs
-                nested_class: type = convert_mashumaro_json_schema_to_python_class(ref_schema, ref_name)
-                _append_schema_field(
-                    attribute_list, property_key, typing.cast(GenericAlias, nested_class), property_val, schema
-                )
-                # Track this as a nested type that needs dict-to-object conversion
-                nested_types[property_key] = nested_class
+
+        # Ensure property_val is a dictionary
+        if not isinstance(property_val, dict):
+            _append_schema_field(
+                attribute_list, property_key, _get_element_type(property_val, schema, seen), property_val, schema
+            )
             continue
 
-        # Handle oneOf -- Pydantic v2 emits this for discriminated unions
-        # (e.g. Annotated[Union[A, B], Field(discriminator="kind")]). The property has no
-        # top-level "type"; instead it has "oneOf" with the variant schemas.
-        if property_val.get("oneOf"):
+        # Handle oneOf -- Pydantic v2 emits this for discriminated unions, but a oneOf may
+        # also appear without a discriminator (other schema producers). Either way we resolve
+        # the variants to a Union; the discriminator is only used to build the runtime
+        # dict-to-object dispatch below.
+        if "oneOf" in property_val:
             variants = property_val["oneOf"]
             non_null_variants = [v for v in variants if not (isinstance(v, dict) and v.get("type") == "null")]
             has_null = len(non_null_variants) < len(variants)
 
-            variant_types, variant_classes, ref_name_to_class = _resolve_oneof_variants(non_null_variants, schema)
+            variant_types, variant_classes, ref_name_to_class = _resolve_oneof_variants(non_null_variants, schema, seen)
 
             if not variant_types:
                 field_type: Any = type(None)
@@ -1507,42 +1743,27 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
             )
 
             if variant_classes:
-                discriminator = property_val.get("discriminator") or {}
-                discriminator_property = discriminator.get("propertyName")
-                mapping_from_schema = discriminator.get("mapping") or {}
-                # Map discriminator values to the runtime classes via the $ref name
-                discriminator_mapping: typing.Dict[typing.Any, type] = {}
-                for disc_value, ref_path in mapping_from_schema.items():
-                    ref_name = ref_path.split("/")[-1] if isinstance(ref_path, str) else None
-                    if ref_name is not None and ref_name in ref_name_to_class:
-                        discriminator_mapping[disc_value] = ref_name_to_class[ref_name]
-                # If the schema didn't supply an explicit mapping (it's optional per the
-                # JSON Schema/OpenAPI specs), or it's incomplete, derive entries from the
-                # variants' own schemas by looking at the discriminator field's ``const``
-                # / single-element ``enum`` value. This is also what makes enum-typed
-                # discriminator fields work without any explicit mapping.
-                if discriminator_property is not None:
-                    defs = schema.get("$defs", schema.get("definitions", {}))
-                    mapped_classes = set(discriminator_mapping.values())
-                    for ref_name, variant_cls in ref_name_to_class.items():
-                        if variant_cls in mapped_classes:
-                            continue
-                        variant_schema = defs.get(ref_name, {})
-                        disc_field = (variant_schema.get("properties") or {}).get(discriminator_property)
-                        if not isinstance(disc_field, dict):
-                            continue
-                        const_val: typing.Any = disc_field.get("const")
-                        if const_val is None:
-                            enum_vals = disc_field.get("enum")
-                            if isinstance(enum_vals, list) and len(enum_vals) == 1:
-                                const_val = enum_vals[0]
-                        if const_val is not None:
-                            discriminator_mapping[const_val] = variant_cls
+                discriminator_property, discriminator_mapping = _build_discriminator_mapping(
+                    property_val, schema, ref_name_to_class
+                )
                 nested_types[property_key] = _DiscriminatedUnion(
                     discriminator_property=discriminator_property,
                     mapping=discriminator_mapping,
                     variants=tuple(variant_classes),
                 )
+            continue
+
+        # Handle $ref for nested Pydantic models (delegated to _resolve_ref_property).
+        if property_val.get("$ref"):
+            # May be un-resolvable when the $ref name is absent from $defs; in that case we
+            # keep the original behavior of moving on to the next property.
+            ref_resolved = _resolve_ref_property(property_val, schema, seen)
+            if ref_resolved is not None:
+                field_type, nested_class = ref_resolved
+                _append_schema_field(attribute_list, property_key, field_type, property_val, schema)
+                # Track this as a nested type that needs dict-to-object conversion.
+                if nested_class is not None:
+                    nested_types[property_key] = nested_class
             continue
 
         if property_val.get("anyOf"):
@@ -1551,6 +1772,12 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
             anyof_variants = property_val["anyOf"]
             non_null_anyof = [v for v in anyof_variants if not (isinstance(v, dict) and v.get("type") == "null")]
             first_variant = non_null_anyof[0] if non_null_anyof else (anyof_variants[0] if anyof_variants else {})
+            if len(non_null_anyof) > 1:
+                # A real union (e.g. `int | str`): the type of its first variant alone would drop the others.
+                _append_schema_field(
+                    attribute_list, property_key, _get_element_type(property_val, schema, seen), property_val, schema
+                )
+                continue
             if isinstance(first_variant, dict) and "type" in first_variant:
                 property_type = first_variant["type"]
             elif isinstance(first_variant, dict) and "$ref" in first_variant:
@@ -1559,7 +1786,7 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
             else:
                 # Fall through to general element resolution
                 _append_schema_field(
-                    attribute_list, property_key, _get_element_type(property_val, schema), property_val, schema
+                    attribute_list, property_key, _get_element_type(property_val, schema, seen), property_val, schema
                 )
                 continue
         elif property_val.get("enum"):
@@ -1569,15 +1796,23 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
         else:
             # Unknown/exotic schema shape -- fall back to best-effort element type resolution
             _append_schema_field(
-                attribute_list, property_key, _get_element_type(property_val, schema), property_val, schema
+                attribute_list, property_key, _get_element_type(property_val, schema, seen), property_val, schema
             )
             continue
         # Handle list
         if property_type == "array":
+            if "items" not in property_val:
+                # Optional[list[...]]: "array" came from an anyOf variant, so the "items" live on
+                # that variant rather than on property_val. _get_element_type resolves the anyOf
+                # wrapper (including the Optional) itself.
+                _append_schema_field(
+                    attribute_list, property_key, _get_element_type(property_val, schema, seen), property_val, schema
+                )
+                continue
             _append_schema_field(
                 attribute_list,
                 property_key,
-                typing.List[_get_element_type(property_val["items"], schema)],  # type: ignore
+                typing.List[_get_element_type(property_val["items"], schema, seen)],  # type: ignore
                 property_val,
                 schema,
             )
@@ -1585,19 +1820,63 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
         elif property_type == "object":
             if property_val.get("anyOf"):
                 # For optional with dataclass / dict. Use the non-null variant (e.g. X | None -> X).
-                non_null_variants = [
-                    v for v in property_val["anyOf"] if not (isinstance(v, dict) and v.get("type") == "null")
-                ]
-                sub_schemea = non_null_variants[0] if non_null_variants else property_val["anyOf"][0]
+                anyof_variants = property_val["anyOf"]
+                non_null_variants = [v for v in anyof_variants if not (isinstance(v, dict) and v.get("type") == "null")]
+                sub_schemea = non_null_variants[0] if non_null_variants else anyof_variants[0]
+                # X | None must reconstruct as Optional[X]: the rebuilt dataclass is validated by
+                # pydantic when nested inside a dynamic model, and a bare X annotation rejects None.
+                has_null = len(non_null_variants) < len(anyof_variants)
+                # The non-null variant may be a bare {"$ref": "#/$defs/Model"} with no "properties"
+                # of its own (e.g. Optional[NestedModel] inside a list element). Resolve it against
+                # $defs before recursing -- mirroring the plain-$ref branch above -- otherwise the
+                # recursive convert_mashumaro_json_schema_to_python_class call sees a schema with no
+                # "properties" key and raises KeyError: 'properties'.
+                if isinstance(sub_schemea, dict) and sub_schemea.get("$ref"):
+                    ref_name = sub_schemea["$ref"].split("/")[-1]
+                    defs = schema.get("$defs", schema.get("definitions", {}))
+                    if ref_name in defs:
+                        resolved = defs[ref_name].copy()
+                        # An enum definition has no "properties" either; treat it as str like the
+                        # plain-$ref branch does.
+                        if resolved.get("enum"):
+                            _append_schema_field(
+                                attribute_list,
+                                property_key,
+                                typing.Optional[str] if has_null else str,
+                                property_val,
+                                schema,
+                            )
+                            continue
+                        # A named alias (e.g. `Uri | None` with `type Uri = str`) resolves to its own
+                        # type; building a class from it is what raised KeyError: 'properties'.
+                        if _is_non_object_def(resolved) and _match_registered_type_from_schema(resolved) is None:
+                            alias_type = _resolve_non_object_ref(
+                                ref_name, defs, lambda d, s: _get_element_type(d, schema, s), seen
+                            )
+                            if has_null:
+                                alias_type = typing.Optional[alias_type]  # type: ignore
+                            _append_schema_field(
+                                attribute_list,
+                                property_key,
+                                typing.cast(GenericAlias, alias_type),
+                                property_val,
+                                schema,
+                            )
+                            continue
+                        # Include $defs so the referenced model can resolve its own $refs.
+                        if "$defs" not in resolved and defs:
+                            resolved["$defs"] = defs
+                        sub_schemea = resolved
                 # A dict-shaped variant (e.g. dict[str, str] | None) has additionalProperties and no
                 # "title"; handle it as a typing.Dict, not a nested dataclass. Reading ["title"]
                 # blindly here is what caused the original KeyError on dict[str, str] | None.
                 if isinstance(sub_schemea, dict) and sub_schemea.get("additionalProperties"):
-                    elem_type = _get_element_type(sub_schemea["additionalProperties"], schema)
+                    elem_type = _get_element_type(sub_schemea["additionalProperties"], schema, seen)
+                    dict_type = typing.Dict[str, elem_type]  # type: ignore
                     _append_schema_field(
                         attribute_list,
                         property_key,
-                        typing.Dict[str, elem_type],  # type: ignore
+                        typing.Optional[dict_type] if has_null else dict_type,
                         property_val,
                         schema,
                     )
@@ -1606,19 +1885,29 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
                     sub_schemea
                 )
                 if matched_type is not None:
+                    matched_field_type = typing.Optional[matched_type] if has_null else matched_type  # type: ignore
                     _append_schema_field(
-                        attribute_list, property_key, typing.cast(GenericAlias, matched_type), property_val, schema
+                        attribute_list,
+                        property_key,
+                        typing.cast(GenericAlias, matched_field_type),
+                        property_val,
+                        schema,
                     )
                     continue
                 sub_schemea_name = sub_schemea.get("title", property_key)
-                nested_class = convert_mashumaro_json_schema_to_python_class(sub_schemea, sub_schemea_name)
+                nested_class = convert_mashumaro_json_schema_to_python_class(sub_schemea, sub_schemea_name, seen)
+                nested_field_type = typing.Optional[nested_class] if has_null else nested_class  # type: ignore
                 _append_schema_field(
-                    attribute_list, property_key, typing.cast(GenericAlias, nested_class), property_val, schema
+                    attribute_list,
+                    property_key,
+                    typing.cast(GenericAlias, nested_field_type),
+                    property_val,
+                    schema,
                 )
                 nested_types[property_key] = nested_class
             elif property_val.get("additionalProperties"):
                 # For typing.Dict type
-                elem_type = _get_element_type(property_val["additionalProperties"], schema)
+                elem_type = _get_element_type(property_val["additionalProperties"], schema, seen)
                 _append_schema_field(attribute_list, property_key, typing.Dict[str, elem_type], property_val, schema)  # type: ignore
             elif property_val.get("title"):
                 # For nested dataclass
@@ -1629,7 +1918,7 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
                         attribute_list, property_key, typing.cast(GenericAlias, matched_type), property_val, schema
                     )
                     continue
-                nested_class = convert_mashumaro_json_schema_to_python_class(property_val, sub_schemea_name)
+                nested_class = convert_mashumaro_json_schema_to_python_class(property_val, sub_schemea_name, seen)
                 _append_schema_field(
                     attribute_list, property_key, typing.cast(GenericAlias, nested_class), property_val, schema
                 )
@@ -1642,17 +1931,16 @@ def generate_attribute_list_from_dataclass_json_mixin(schema: dict, schema_name:
         # Handle int, float, bool or str
         else:
             _append_schema_field(
-                attribute_list, property_key, _get_element_type(property_val, schema), property_val, schema
+                attribute_list, property_key, _get_element_type(property_val, schema, seen), property_val, schema
             )
     return attribute_list, nested_types
 
 
 class TypeEngine(typing.Generic[T]):
     """
-    Core Extensible TypeEngine of Flytekit. This should be used to extend the capabilities of FlyteKits type system.
-    Users can implement their own TypeTransformers and register them with the TypeEngine. This will allow special
-     handling
-    of user objects
+    Core extensible type engine of Flyte. Use it to extend the capabilities of Flyte's type system.
+    Users can implement their own `TypeTransformer` subclasses and register them with the `TypeEngine`. This allows
+    special handling of user objects.
     """
 
     _REGISTRY: typing.ClassVar[typing.Dict[type, TypeTransformer]] = {}
@@ -1775,7 +2063,10 @@ class TypeEngine(typing.Generic[T]):
         # and the flytekit one. This incompatibility is *not* a new behavior introduced by the recent type engine
         # refactor (https://github.com/flyteorg/flytekit/pull/2815), but it is worth calling out explicitly as a known
         # limitation nonetheless.
-        if dataclasses.is_dataclass(python_type):
+        # A parameterized dataclass (Choice[Intent]) is a generic alias rather than a
+        # class, so it reaches here having failed every check above. Without this it
+        # would fall through to pickle, silently, for a type Flyte can carry properly.
+        if dataclasses.is_dataclass(_dataclass_class(python_type)):
             return cls._DATACLASS_TRANSFORMER
 
         display_pickle_warning(str(python_type))
@@ -1792,10 +2083,21 @@ class TypeEngine(typing.Generic[T]):
             # Avoid a race condition where concurrent threads may exit lazy_import_transformers before the transformers
             # have been imported. This could be implemented without a lock if you assume python assignments are atomic
             # and re-registering transformers is acceptable, but I decided to play it safe.
-            from flyte.io._dataframe import lazy_import_dataframe_handler
+            # The dataframe engine is only needed if something dataframe-shaped can
+            # appear: its module was imported (any DataFrame annotation does that,
+            # which also registers it), or a library it has built-in handlers for
+            # was. Plugin-provided dataframe types (polars, spark, snowflake,
+            # bigquery…) need no check here: registering a handler imports
+            # DataFrameTransformerEngine, and the plugins' "flyte.plugins.types"
+            # entry points are loaded just below. Otherwise skip the engine's
+            # ~0.2s import on the task-start path.
+            from flyte._utils.lazy_module import is_imported
 
-            # todo: bring in extras transformers (pytorch, etc.)
-            lazy_import_dataframe_handler()
+            if is_imported("flyte.io._dataframe") or is_imported("pandas") or is_imported("pyarrow"):
+                from flyte.io._dataframe import lazy_import_dataframe_handler
+
+                # todo: bring in extras transformers (pytorch, etc.)
+                lazy_import_dataframe_handler()
 
             # Load type-transformer plugins registered under "flyte.plugins.types" before any transformer lookup.
             # Task modules are often imported (decorators run) before flyte.initialize() / init_in_cluster(), so
@@ -1811,6 +2113,8 @@ class TypeEngine(typing.Generic[T]):
         """
         transformer = cls.get_transformer(python_type)
         res = transformer.get_literal_type(python_type)
+        if is_annotated(python_type):
+            res = _apply_pydantic_field_schema(res, python_type)
         return res
 
     @classmethod
@@ -1838,6 +2142,8 @@ class TypeEngine(typing.Generic[T]):
     async def to_literal(
         cls, python_val: typing.Any, python_type: Type[T], expected: types_pb2.LiteralType
     ) -> literals_pb2.Literal:
+        if isinstance(python_val, flyte.artifacts._wrapper.ArtifactWrapper):
+            python_val = python_val._obj
         transformer = cls.get_transformer(python_type)
 
         if transformer.type_assertions_enabled:
@@ -2012,11 +2318,38 @@ class TypeEngine(typing.Generic[T]):
             python_types[entry.key] = cls.guess_python_type(entry.value.type)
         return python_types
 
+    @staticmethod
+    def _ensure_io_transformers(flyte_type: LiteralType) -> None:
+        """
+        Registers the `flyte.io` transformers that `flyte_type` needs.
+
+        They register on import, and a process that only fetches a deployed task may never have imported them.
+        """
+        kind = flyte_type.WhichOneof("type")
+        if kind == "blob":
+            import flyte.io
+        elif kind == "structured_dataset_type":
+            import flyte.io._dataframe  # noqa: F401
+
     @classmethod
     def guess_python_type(cls, flyte_type: LiteralType) -> Type[T]:
         """
         Transforms a flyte-specific `LiteralType` to a regular python value.
         """
+        cls._ensure_io_transformers(flyte_type)
+
+        # A structure tag names the transformer that produced this literal type. Try that transformer first so a
+        # broader one registered earlier (e.g. File accepts any single blob) can't claim it; if it isn't registered
+        # in this process, fall through to the loop below.
+        tag = flyte_type.structure.tag if flyte_type.HasField("structure") else ""
+        if tag:
+            for transformer in cls._REGISTRY.values():
+                if transformer.name == tag:
+                    try:
+                        return transformer.guess_python_type(flyte_type)
+                    except ValueError:
+                        break
+
         for _, transformer in cls._REGISTRY.items():
             try:
                 return transformer.guess_python_type(flyte_type)
@@ -2118,15 +2451,18 @@ class ListTransformer(TypeTransformer[T]):
         if lv and lv.HasField("scalar") and lv.scalar.HasField("binary"):
             return self.from_binary_idl(lv.scalar.binary, expected_python_type)  # type: ignore
 
-        try:
-            lits = lv.collection.literals
-        except AttributeError:
+        # Note: this must be an explicit HasField check. Accessing `lv.collection` on a
+        # non-collection Literal returns a default-empty sub-message rather than raising,
+        # so a scalar literal would otherwise decode to [] instead of failing.
+        if not lv.HasField("collection"):
             raise TypeTransformerFailedError(
                 (
                     f"The expected python type is '{expected_python_type}' but the received Flyte literal value "
                     f"is not a collection (Flyte's representation of Python lists)."
                 )
             )
+
+        lits = lv.collection.literals
 
         st = self.get_sub_type(expected_python_type)
         result = [TypeEngine.to_python_value(x, st) for x in lits]
@@ -2253,15 +2589,9 @@ def _are_types_castable(upstream: types_pb2.LiteralType, downstream: types_pb2.L
 
 def _is_union_type(t):
     """Returns True if t is a Union type."""
+    import types
 
-    if sys.version_info >= (3, 10):
-        import types
-
-        UnionType = types.UnionType
-    else:
-        UnionType = None
-
-    return t is typing.Union or get_origin(t) is typing.Union or (UnionType and isinstance(t, UnionType))
+    return t is typing.Union or get_origin(t) is typing.Union or isinstance(t, types.UnionType)
 
 
 class UnionTransformer(TypeTransformer[T]):
@@ -2570,7 +2900,7 @@ class DictTransformer(TypeTransformer[dict]):
                 raise TypeError(
                     "TypeMismatch: Cannot convert to python dictionary from Flyte Literal Dictionary as the given "
                     "dictionary does not have sub-type hints or they do not match with the originating dictionary "
-                    "source. Flytekit does not currently support implicit conversions"
+                    "source. Flyte does not currently support implicit conversions"
                 )
             if tp[0] is not str:
                 raise TypeError("TypeMismatch. Destination dictionary does not accept 'str' key")
@@ -2652,14 +2982,19 @@ class DictTransformer(TypeTransformer[dict]):
         raise ValueError(f"Dictionary transformer cannot reverse {literal_type}")
 
 
-def convert_mashumaro_json_schema_to_python_class(schema: dict, schema_name: typing.Any) -> Type[T]:
+def convert_mashumaro_json_schema_to_python_class(
+    schema: dict, schema_name: typing.Any, seen: _RefPath = frozenset()
+) -> Type[T]:
     """
     Generate a model class based on the provided JSON Schema
-    :param schema: dict representing valid JSON schema
-    :param schema_name: dataclass name of return type
+
+    Args:
+        schema: dict representing valid JSON schema
+        schema_name: dataclass name of return type
+        seen: the non-object `$defs` entries on the current resolution path, which resolve to `typing.Any`
     """
 
-    attribute_list, nested_types = generate_attribute_list_from_dataclass_json_mixin(schema, schema_name)
+    attribute_list, nested_types = generate_attribute_list_from_dataclass_json_mixin(schema, schema_name, seen)
     cls = dataclasses.make_dataclass(schema_name, attribute_list)
 
     # Wrap __init__ to convert dict inputs to nested types
@@ -2727,6 +3062,7 @@ def convert_mashumaro_json_schema_to_python_class(schema: dict, schema_name: typ
 def _get_element_type(
     element_property: typing.Union[typing.Dict[str, typing.Any], bool],
     schema: typing.Optional[typing.Dict[str, typing.Any]] = None,
+    seen: _RefPath = frozenset(),
 ) -> Type:
     # Handle additionalProperties: true (means Dict[str, Any])
     if element_property is True:
@@ -2754,11 +3090,15 @@ def _get_element_type(
             # Check if the $ref matches a registered custom type
             if (matched_type := _match_registered_type_from_schema(ref_schema)) is not None:
                 return matched_type
+            # A $ref to a non-object definition (no "properties", e.g. a named type alias
+            # such as PEP 695 `type Uri = ...`) resolves to the definition's own type, not a model.
+            if _is_non_object_def(ref_schema):
+                return _resolve_non_object_ref(ref_name, defs, lambda d, s: _get_element_type(d, schema, s), seen)
             # if defs not in the schema, they need to be propagated into the resolved schema
             if "$defs" not in ref_schema and defs:
                 ref_schema["$defs"] = defs
             # build a dataclass from the resolved schema
-            return convert_mashumaro_json_schema_to_python_class(ref_schema, ref_name)
+            return convert_mashumaro_json_schema_to_python_class(ref_schema, ref_name, seen)
         # default to str on failure. Shouldn't happen with valid pydantic schemas
         return str
 
@@ -2772,10 +3112,12 @@ def _get_element_type(
         non_null = [v for v in variants if v.get("type") != "null"]
         # Detect if this is an Optional pattern here
         has_null = len(non_null) < len(variants)
-        # This recurses on the first non-null variant which would handle the $ref, nested_arrays, nested_objects...
-        # anything. Wrap it in Optional if has_null.
+        # This recurses on each non-null variant which would handle the $ref, nested_arrays, nested_objects...
+        # anything. Several variants make a Union, as dropping any would reject values matching them on read-back.
+        # Wrap it in Optional if has_null.
         if non_null:
-            inner_type = _get_element_type(non_null[0], schema)
+            variant_types = tuple(_get_element_type(v, schema, seen) for v in non_null)
+            inner_type = variant_types[0] if len(variant_types) == 1 else typing.Union[variant_types]  # type: ignore
             return typing.Optional[inner_type] if has_null else inner_type  # type: ignore
         # return None if all types are None
         return type(None)
@@ -2787,7 +3129,7 @@ def _get_element_type(
         non_null = [v for v in variants if v.get("type") != "null"]
         has_null = len(non_null) < len(variants)
         if non_null:
-            variant_types = tuple(_get_element_type(v, schema) for v in non_null)
+            variant_types = tuple(_get_element_type(v, schema, seen) for v in non_null)
             inner_type = variant_types[0] if len(variant_types) == 1 else typing.Union[variant_types]  # type: ignore
             return typing.Optional[inner_type] if has_null else inner_type  # type: ignore
         return type(None)
@@ -2808,10 +3150,13 @@ def _get_element_type(
             return float
     # Recursively discover the types when an array or object element type is discovered
     elif element_type == "array":
-        return typing.List[_get_element_type(element_property.get("items", {}), schema)]  # type: ignore
+        # A fixed-length tuple (e.g. tuple[int, str]) has per-position types in prefixItems and no items.
+        if prefix_items := element_property.get("prefixItems"):
+            return typing.Tuple[tuple(_get_element_type(item, schema, seen) for item in prefix_items)]  # type: ignore
+        return typing.List[_get_element_type(element_property.get("items", {}), schema, seen)]  # type: ignore
     elif element_type == "object":
         if element_property.get("additionalProperties"):
-            return typing.Dict[str, _get_element_type(element_property["additionalProperties"], schema)]  # type: ignore
+            return typing.Dict[str, _get_element_type(element_property["additionalProperties"], schema, seen)]  # type: ignore
         return dict
     # Corner case - practically useless but List[None] is a legal Python type
     elif element_type == "null":
@@ -2912,17 +3257,17 @@ IntTransformer = SimpleTransformer(
 
 
 class _FloatTransformer(SimpleTransformer[float]):
-    """Float transformer that also accepts an ``int`` and coerces it to ``float``.
+    """Float transformer that also accepts an `int` and coerces it to `float`.
 
-    A JSON/LLM integer such as ``42`` is a valid ``float`` argument, and Python itself
-    treats ``int`` as usable wherever a ``float`` is expected. Coercing here — instead of
-    rejecting — means a call like ``issue_refund(amount_usd=42)`` for a ``float``-typed
+    A JSON/LLM integer such as `42` is a valid `float` argument, and Python itself
+    treats `int` as usable wherever a `float` is expected. Coercing here — instead of
+    rejecting — means a call like `issue_refund(amount_usd=42)` for a `float`-typed
     parameter is converted and the action is created, rather than failing invisibly during
     input conversion before any action node exists. This mirrors the read side
-    (:func:`_check_and_covert_float`), which already accepts an integer literal for a float.
+    (`_check_and_covert_float`), which already accepts an integer literal for a float.
 
-    ``bool`` is excluded (it subclasses ``int``) so ``True`` is not silently turned into
-    ``1.0``.
+    `bool` is excluded (it subclasses `int`) so `True` is not silently turned into
+    `1.0`.
     """
 
     async def to_literal(
@@ -3043,12 +3388,14 @@ class LiteralsResolver(collections.UserDict):
         literals: typing.Dict[str, Literal],
         variable_map: Optional[Dict[str, interface_pb2.Variable]] = None,
     ):
-        """
-        :param literals: A Python map of strings to Flyte Literal models.
-        :param variable_map: This map should be basically one side (either input or output) of the Flyte
-          TypedInterface model and is used to guess the Python type through the TypeEngine if a Python type is not
-          specified by the user. TypeEngine guessing is flaky though, so calls to get() should specify the as_type
-          parameter when possible.
+        """Wrap a map of Flyte Literals, resolving each to a Python value on access.
+
+        Args:
+            literals: A Python map of strings to Flyte Literal models.
+            variable_map: This map should be basically one side (either input or output) of the Flyte
+                TypedInterface model and is used to guess the Python type through the TypeEngine if a Python type is not
+                specified by the user. TypeEngine guessing is flaky though, so calls to get() should specify the as_type
+                parameter when possible.
         """
         super().__init__(literals)
         if literals is None:
@@ -3107,7 +3454,8 @@ class LiteralsResolver(collections.UserDict):
         This should return the native Python representation, compatible with unpacking.
         This function relies on Python interface outputs being ordered correctly.
 
-        :param python_interface: Only outputs are used but easier to pass the whole interface.
+        Args:
+            python_interface: Only outputs are used but easier to pass the whole interface.
         """
         if len(self.literals) == 0:
             return None
@@ -3151,9 +3499,12 @@ class LiteralsResolver(collections.UserDict):
         native value. A Python type can optionally be supplied. If successful, the native value will be cached and
         future calls will return the cached value instead.
 
-        :param attr:
-        :param as_type:
-        :return: Python native value from the LiteralMap
+        Args:
+            attr:
+            as_type:
+
+        Returns:
+            Python native value from the LiteralMap
         """
         if attr not in self._literals:
             raise AttributeError(f"Attribute {attr} not found")
@@ -3189,3 +3540,113 @@ def get_underlying_type(t: Type[T]) -> Type[T]:
     if is_annotated(t):
         return get_args(t)[0]
     return t
+
+
+# JSON-schema keys that describe a type's *structure*. A LiteralType already fixes the structure, so pydantic
+# field metadata (`Annotated[str, Field(pattern=...)]`) only ever contributes constraints and documentation on
+# top of it. `default` is excluded too: whether a task input is required comes from the function signature.
+_STRUCTURAL_JSON_SCHEMA_KEYS = frozenset(
+    {
+        "type",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "$defs",
+        "$ref",
+        "items",
+        "prefixItems",
+        "properties",
+        "additionalProperties",
+        "required",
+        "discriminator",
+        "default",
+    }
+)
+
+
+def _is_pydantic_field_metadata(obj: typing.Any) -> bool:
+    """True for the kinds of `Annotated` metadata pydantic turns into JSON-schema constraints.
+
+    Covers `pydantic.Field(...)`, the `annotated_types` constraints (`Gt`, `MinLen`, ...), grouped
+    constraints such as `pydantic.StringConstraints` and `pydantic.WithJsonSchema`.
+    """
+    import annotated_types
+    from pydantic.fields import FieldInfo
+    from pydantic.json_schema import WithJsonSchema
+
+    return isinstance(obj, (FieldInfo, annotated_types.BaseMetadata, annotated_types.GroupedMetadata, WithJsonSchema))
+
+
+def split_pydantic_field_metadata(python_type: typing.Any) -> typing.Tuple[typing.Any, typing.List[typing.Any]]:
+    """Split `Annotated[X, ...]` into `X` and the pydantic field metadata attached to it.
+
+    Non-pydantic annotations (renderers, type transformers, plain strings...) are dropped. A type that is not
+    `Annotated` is returned unchanged with an empty list.
+    """
+    if not is_annotated(python_type):
+        return python_type, []
+    bare, *extras = get_args(python_type)
+    return bare, [a for a in extras if _is_pydantic_field_metadata(a)]
+
+
+def pydantic_field_json_schema(python_type: typing.Any) -> Dict[str, typing.Any]:
+    """Return the JSON-schema keys that pydantic field metadata on `Annotated[X, ...]` adds over bare `X`.
+
+    `Annotated[str, Field(pattern=r"^s3://", description="bucket path")]` yields
+    `{"pattern": "^s3://", "description": "bucket path"}`. Pydantic itself decides how each constraint maps to
+    JSON schema (`MinLen` becomes `minLength` for strings but `minItems` for lists). Structural keys and
+    `default` are left out, see `_STRUCTURAL_JSON_SCHEMA_KEYS`. Types pydantic cannot build a schema for
+    yield an empty dict.
+    """
+    bare, meta = split_pydantic_field_metadata(python_type)
+    if not meta:
+        return {}
+
+    from pydantic import TypeAdapter
+
+    try:
+        bare_schema = TypeAdapter(bare).json_schema()
+        annotated_schema = TypeAdapter(Annotated[(bare, *meta)]).json_schema()
+    except Exception as e:  # pydantic cannot describe this type (e.g. a pandas DataFrame); nothing to add
+        logger.debug(f"Skipping pydantic field metadata for {python_type}: {e}")
+        return {}
+
+    missing = object()
+    return {
+        k: v
+        for k, v in annotated_schema.items()
+        if k not in _STRUCTURAL_JSON_SCHEMA_KEYS and bare_schema.get(k, missing) != v
+    }
+
+
+def _apply_pydantic_field_schema(lt: LiteralType, python_type: typing.Any) -> LiteralType:
+    """Record pydantic field metadata from `Annotated[X, Field(...)]` in `lt.metadata`.
+
+    Returns a copy; transformers may hand out shared LiteralType instances. For unions the metadata is also
+    applied to each non-None variant, mirroring pydantic, which attaches the constraints of
+    `Annotated[Optional[str], Field(pattern=...)]` to the `str` branch.
+    """
+    bare, meta = split_pydantic_field_metadata(python_type)
+    if not meta:
+        return lt
+
+    res = LiteralType()
+    res.CopyFrom(lt)
+
+    extra = pydantic_field_json_schema(python_type)
+    if extra:
+        res.metadata.update(extra)
+
+    if res.HasField("union_type"):
+        variant_types = get_args(bare)
+        if len(variant_types) == len(res.union_type.variants):
+            for variant_type, variant in zip(variant_types, res.union_type.variants):
+                if variant_type is NoneType:
+                    continue
+                variant.CopyFrom(_apply_pydantic_field_schema(variant, Annotated[(variant_type, *meta)]))
+                # keys already recorded on the union itself (title, description...) need not repeat per variant
+                for key in extra:
+                    if key in variant.metadata:
+                        del variant.metadata[key]
+
+    return res

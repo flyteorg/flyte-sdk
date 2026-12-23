@@ -44,6 +44,12 @@ async def _secrets_service_for(cluster_pool: str | None, org: str | None):
     return await secrets_service.client_for_cluster_pool(org or "", cluster_pool)
 
 
+def _secret_spec(secret_type: definition_pb2.SecretType, value: Union[str, bytes]) -> definition_pb2.SecretSpec:
+    if isinstance(value, str):
+        return definition_pb2.SecretSpec(type=secret_type, string_value=value)
+    return definition_pb2.SecretSpec(type=secret_type, binary_value=value)
+
+
 @dataclass
 class Secret(ToJSONMixin):
     pb2: definition_pb2.Secret
@@ -60,11 +66,12 @@ class Secret(ToJSONMixin):
         """
         Create a new secret.
 
-        :param name: The name of the secret.
-        :param value: The secret value as a string or bytes.
-        :param type: Type of secret - either "regular" or "image_pull".
-        :param cluster_pool: Optional cluster pool name. When set, the secret is scoped
-            to the cluster pool and project/domain must not be set.
+        Args:
+            name: The name of the secret.
+            value: The secret value as a string or bytes.
+            type: Type of secret - either "regular" or "image_pull".
+            cluster_pool: Optional cluster pool name. When set, the secret is scoped
+                to the cluster pool and project/domain must not be set.
         """
         ensure_client()
         cfg = get_init_config()
@@ -81,16 +88,7 @@ class Secret(ToJSONMixin):
                     f"Project `{project}` or domain `{domain}` should not be set when creating the image pull secret."
                 )
 
-        if isinstance(value, str):
-            secret = definition_pb2.SecretSpec(
-                type=secret_type,
-                string_value=value,
-            )
-        else:
-            secret = definition_pb2.SecretSpec(
-                type=secret_type,
-                binary_value=value,
-            )
+        secret = _secret_spec(secret_type, value)
         request = payload_pb2.CreateSecretRequest(
             id=definition_pb2.SecretIdentifier(
                 organization=cfg.org,
@@ -105,14 +103,40 @@ class Secret(ToJSONMixin):
 
     @syncify
     @classmethod
+    async def update(cls, name: str, value: Union[str, bytes]):
+        """
+        Replace the value of an existing regular secret in the current project and domain.
+
+        Args:
+            name: The name of the secret to update.
+            value: The new secret value as a string or bytes.
+        """
+        ensure_client()
+        cfg = get_init_config()
+        request = payload_pb2.UpdateSecretRequest(
+            id=definition_pb2.SecretIdentifier(
+                organization=cfg.org,
+                project=cfg.project,
+                domain=cfg.domain,
+                name=name,
+            ),
+            secret_spec=_secret_spec(definition_pb2.SecretType.SECRET_TYPE_GENERIC, value),
+        )
+        await get_client().secrets_service.update_secret(request=request)  # type: ignore
+
+    @syncify
+    @classmethod
     async def get(cls, name: str, cluster_pool: str | None = None) -> Secret:
         """
         Retrieve a secret by name.
 
-        :param name: The name of the secret to retrieve.
-        :param cluster_pool: Optional cluster pool name. When set, the secret is looked up
-            in the cluster pool scope and project/domain must not be set.
-        :return: A Secret object.
+        Args:
+            name: The name of the secret to retrieve.
+            cluster_pool: Optional cluster pool name. When set, the secret is looked up
+                in the cluster pool scope and project/domain must not be set.
+
+        Returns:
+            A Secret object.
         """
         ensure_client()
         cfg = get_init_config()
@@ -135,10 +159,13 @@ class Secret(ToJSONMixin):
         """
         List all secrets in the current project and domain.
 
-        :param limit: Maximum number of secrets to return per page.
-        :param cluster_pool: Optional cluster pool name. When set, secrets are listed
-            from the cluster pool scope and project/domain must not be set.
-        :return: An async iterator of Secret objects.
+        Args:
+            limit: Maximum number of secrets to return per page.
+            cluster_pool: Optional cluster pool name. When set, secrets are listed
+                from the cluster pool scope and project/domain must not be set.
+
+        Returns:
+            An async iterator of Secret objects.
         """
         ensure_client()
         cfg = get_init_config()
@@ -169,9 +196,10 @@ class Secret(ToJSONMixin):
         """
         Delete a secret by name.
 
-        :param name: The name of the secret to delete.
-        :param cluster_pool: Optional cluster pool name. When set, the secret is looked up
-            in the cluster pool scope and project/domain must not be set.
+        Args:
+            name: The name of the secret to delete.
+            cluster_pool: Optional cluster pool name. When set, the secret is looked up
+                in the cluster pool scope and project/domain must not be set.
         """
         ensure_client()
         cfg = get_init_config()

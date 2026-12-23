@@ -15,7 +15,7 @@ from flyteidl2.task import task_definition_pb2
 import flyte.errors
 from flyte._cache.cache import VersionParameters, cache_from_request
 from flyte._context import internal_ctx
-from flyte._internal.controllers import TaskCallSequencer, TraceInfo
+from flyte._internal.controllers import TraceInfo
 from flyte._internal.runtime import convert
 from flyte._internal.runtime.entrypoints import direct_dispatch
 from flyte._internal.runtime.types_serde import transform_native_to_typed_interface
@@ -33,14 +33,16 @@ R = TypeVar("R")
 # Fallback backoff used when the task's RetryStrategy has no Backoff set.
 # When `RetryStrategy.backoff` is supplied, the local controller honors it
 # directly so behavior matches the platform's leasor.
+# `RetryStrategy.on_system_error` is not consulted: a local run has no platform retries, so
+# every failure is a user failure retried against `RetryStrategy.count`.
 _MIN_BACKOFF_ON_ERR_SEC = 0.5
 _BACKOFF_MULTIPLIER = 2.0
 
 
 def _stage_prev_checkpoint_for_local_retry(checkpoint_paths: CheckpointPaths | None) -> None:
     """
-    Before a local retry, copy the last attempt's checkpoint object into ``prev_checkpoint`` so
-    :class:`~flyte.Checkpoint` can load it (mirrors remote behavior where the platform stages prior output).
+    Before a local retry, copy the last attempt's checkpoint object into `prev_checkpoint` so
+    `flyte.Checkpoint` can load it (mirrors remote behavior where the platform stages prior output).
     """
     if checkpoint_paths is None:
         return
@@ -116,7 +118,6 @@ class LocalController(ControllerProtocol):
     def __init__(self):
         logger.debug("LocalController init")
         self._runner_map: dict[str, _TaskRunner] = {}
-        self._sequencer = TaskCallSequencer()
         self._recorder = RunRecorder()
         self._registered_conditions: dict[str, Any] = {}
 
@@ -139,7 +140,8 @@ class LocalController(ControllerProtocol):
         inputs_hash = convert.generate_inputs_hash_from_proto(inputs.proto_inputs)
         task_interface = cast(interface_pb2.TypedInterface, transform_native_to_typed_interface(_task.interface))
 
-        task_call_seq = self._sequencer.next_seq(_task, tctx.action.name)
+        group = tctx.group_data.name if tctx.group_data else ""
+        task_call_seq = tctx._call_counter.next(f"{_task.name}:{inputs_hash}:{group}")
         sub_action_id, sub_action_output_path = convert.generate_sub_action_id_and_output_path(
             tctx, _task.name, inputs_hash, task_call_seq
         )
@@ -221,6 +223,8 @@ class LocalController(ControllerProtocol):
             short_name=_task.short_name if _task.short_name != _task.name else None,
             parent_id=parent_id,
             inputs=native_inputs,
+            proto_inputs=inputs.proto_inputs,
+            task=_task,
             output_path=sub_action_output_path,
             has_report=_task.report,
             cache_enabled=cache_enabled,
@@ -243,7 +247,7 @@ class LocalController(ControllerProtocol):
                     attempt_num=attempt_num,
                 )
                 out, err = await direct_dispatch(
-                    _task,
+                    task=_task,
                     controller=self,
                     action=sub_action_id,
                     raw_data_path=sub_action_raw_data_path,
@@ -253,6 +257,7 @@ class LocalController(ControllerProtocol):
                     code_bundle=tctx.code_bundle,
                     output_path=sub_action_output_path,
                     run_base_dir=tctx.run_base_dir,
+                    run_start_time=tctx.run_start_time,
                 )
                 if not err:
                     self._recorder.record_attempt_complete(
@@ -335,7 +340,6 @@ class LocalController(ControllerProtocol):
         """
         This method returns the outputs of the action, if it is available.
         If not available it raises a  flyte.errors.ActionNotFoundError.
-        :return:
         """
         ctx = internal_ctx()
         tctx = ctx.data.task_context
@@ -351,7 +355,8 @@ class LocalController(ControllerProtocol):
 
         func_name = cast(FunctionType, _func).__name__
         inputs_hash = convert.generate_inputs_hash_from_proto(converted_inputs.proto_inputs)
-        invoke_seq_num = self._sequencer.next_seq(_func, tctx.action.name)
+        group = tctx.group_data.name if tctx.group_data else ""
+        invoke_seq_num = tctx._call_counter.next(f"{func_name}:{inputs_hash}:{group}")
         action_id, action_output_path = convert.generate_sub_action_id_and_output_path(
             tctx,
             func_name,
@@ -375,6 +380,8 @@ class LocalController(ControllerProtocol):
                 task_name=func_name,
                 parent_id=task_action.name,
                 inputs=native_inputs,
+                proto_inputs=converted_inputs.proto_inputs,
+                trace_interface=_interface,
                 output_path=action_output_path,
             )
 
@@ -391,8 +398,9 @@ class LocalController(ControllerProtocol):
     async def record_trace(self, info: TraceInfo):
         """
         This method records the trace of the action.
-        :param info: Trace information
-        :return:
+
+        Args:
+            info: Trace information
         """
         ctx = internal_ctx()
         tctx = ctx.data.task_context
@@ -406,7 +414,8 @@ class LocalController(ControllerProtocol):
             self._recorder.record_failure(action_id=info.action.name, error=str(info.error))
         else:
             converted_outputs = None
-            if info.interface.outputs and info.output:
+            # Presence, not truthiness: falsy results (0, "", [], False) are real outputs.
+            if info.interface.outputs and info.output is not None:
                 _ctx = ctx.new_in_driver_literal_conversion(True) if ctx.is_task_context() else nullcontext()
                 with _ctx:
                     converted_outputs = await convert.convert_from_native_to_outputs(
@@ -423,12 +432,13 @@ class LocalController(ControllerProtocol):
             f"Remote tasks cannot be executed locally, only remotely. Found remote task {_task.name}"
         )
 
-    async def register_condition(self, condition: Any):
+    async def _register_condition(self, condition: Any):
         """
         Register a condition that can be awaited. Stores the condition for later retrieval.
         If the condition has a webhook configured, fires it asynchronously.
 
-        :param condition: Condition object to register
+        Args:
+            condition: Condition object to register
         """
         from flyte._condition import _Condition
 
@@ -444,7 +454,7 @@ class LocalController(ControllerProtocol):
     async def _fire_condition_webhook(self, condition: Any):
         """Fire the webhook associated with a condition.
 
-        Substitutes ``{callback_uri}`` in all string values of the payload, then
+        Substitutes `{callback_uri}` in all string values of the payload, then
         POSTs the JSON body to the webhook URL.
         """
         import httpx
@@ -468,16 +478,7 @@ class LocalController(ControllerProtocol):
         except Exception:
             logger.exception(f"Failed to fire webhook for condition '{condition.name}'")
 
-    def _get_current_action_id(self) -> str:
-        ctx = internal_ctx()
-        tctx = ctx.data.task_context
-        if tctx is None:
-            raise flyte.errors.RuntimeSystemError("BadContext", "Task context not initialized")
-        # Nest under the real running task (task_action), not a @trace pseudo-action.
-        action = tctx.task_action or tctx.action
-        return action.name
-
-    async def wait_for_condition(self, condition: Any) -> Any:
+    async def _wait_for_condition(self, condition: Any) -> Any:
         """
         Wait for a condition to be signaled.
 
@@ -488,8 +489,11 @@ class LocalController(ControllerProtocol):
         In TUI mode, records a pending condition so the TUI can render an input panel and
         blocks until the user submits a value. Without TUI, falls back to rich console prompts.
 
-        :param condition: Condition object to wait for
-        :return: The payload associated with the condition when it is signaled
+        Args:
+            condition: Condition object to wait for
+
+        Returns:
+            The payload associated with the condition when it is signaled
         """
         from flyte._condition import _Condition
 
@@ -498,9 +502,14 @@ class LocalController(ControllerProtocol):
 
         logger.info(f"Waiting for condition: {condition.name}")
 
-        parent_action_id = self._get_current_action_id()
-        condition_seq = self._sequencer.next_seq(condition, parent_action_id)
-        condition_action_id = f"{parent_action_id}-cond-{condition.name}-{condition_seq}"
+        tctx = internal_ctx().data.task_context
+        if tctx is None:
+            raise flyte.errors.RuntimeSystemError("BadContext", "Task context not initialized")
+        # Nest under the real running task (task_action), not a @trace pseudo-action. The sequence is
+        # counted per `action` scope, so the id is built from `action` to stay unique inside a trace.
+        parent_action_id = (tctx.task_action or tctx.action).name
+        condition_seq = tctx._call_counter.next(condition.name)
+        condition_action_id = f"{tctx.action.name}-cond-{condition.name}-{condition_seq}"
 
         # Record the condition as a sub-action of the waiting task. Only set the parent
         # when it is tracked (mirrors `submit`), so a top-level condition becomes a root.
@@ -556,6 +565,32 @@ class LocalController(ControllerProtocol):
         self._recorder.record_complete(action_id=condition_action_id, outputs=result)
         return result
 
+    async def register_action(self, spec: Any):
+        from flyte._condition import _Condition
+
+        if isinstance(spec, _Condition):
+            return await self._register_condition(spec)
+        from flyte._session import _Session
+
+        if isinstance(spec, _Session):
+            raise NotImplementedError("Sessions need a remote run; they cannot run locally.")
+        raise TypeError(f"Expected _Condition or _Session, got {type(spec)}")
+
+    async def wait_for_registered_action(self, spec: Any) -> Any:
+        from flyte._condition import _Condition
+
+        if isinstance(spec, _Condition):
+            return await self._wait_for_condition(spec)
+        from flyte._session import _Session
+
+        if isinstance(spec, _Session):
+            raise NotImplementedError("Sessions need a remote run; they cannot run locally.")
+        raise TypeError(f"Expected _Condition or _Session, got {type(spec)}")
+
+    async def abort_registered_action(self, spec: Any, reason: str = ""):
+        # Nothing registered locally outlives its wait.
+        return None
+
     @staticmethod
     def _prompt_condition_console(condition: Any) -> Any:
         from rich.console import Console
@@ -585,7 +620,7 @@ class LocalController(ControllerProtocol):
 
 
 def _substitute_callback_uri(obj: Any, callback_uri: str) -> Any:
-    """Recursively replace ``{callback_uri}`` in all string values."""
+    """Recursively replace `{callback_uri}` in all string values."""
     if isinstance(obj, str):
         return obj.replace("{callback_uri}", callback_uri)
     if isinstance(obj, dict):

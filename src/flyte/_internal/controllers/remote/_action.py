@@ -3,7 +3,7 @@ from __future__ import annotations
 import builtins
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import ClassVar, Literal, Optional
+from typing import TYPE_CHECKING, ClassVar, Literal, Optional
 
 from flyteidl2.common import identifier_pb2, phase_pb2
 from flyteidl2.core import execution_pb2, interface_pb2, literals_pb2, types_pb2
@@ -16,7 +16,34 @@ from google.protobuf.timestamp_pb2 import Timestamp
 
 from flyte.models import GroupData
 
+if TYPE_CHECKING:
+    from flyteidl2.common import address_pb2
+
 ActionType = Literal["task", "trace", "condition"]
+
+# ACTION_PHASE_RECOVERED landed in flyteidl2 2.0.28; the bindings in a task image may predate
+# it. The wire value is stable, so fall back to it — never crash on an enum value the local
+# bindings don't know.
+_ACTION_PHASE_RECOVERED: int = getattr(phase_pb2, "ACTION_PHASE_RECOVERED", 10)
+
+TERMINAL_PHASES: frozenset[int] = frozenset(
+    {
+        phase_pb2.ACTION_PHASE_FAILED,
+        phase_pb2.ACTION_PHASE_SUCCEEDED,
+        phase_pb2.ACTION_PHASE_ABORTED,
+        phase_pb2.ACTION_PHASE_TIMED_OUT,
+        # Recovered from a prior run: terminal and success-equivalent; output_uri points at
+        # the source run's outputs (intentional — consume as-is).
+        _ACTION_PHASE_RECOVERED,
+    }
+)
+
+
+def _address_of(obj: state_service_pb2.ActionUpdate) -> address_pb2.ActionAddress | None:
+    """The update's address, or None if the action has not published one."""
+    if not obj.HasField("address"):
+        return None
+    return obj.address
 
 
 # This class should be deleted following move to pyo3.
@@ -46,6 +73,12 @@ class Action:
     client_err: Exception | None = None  # This error is set when something goes wrong in the controller.
     cache_key: str | None = None  # None means no caching, otherwise it is the version of the cache.
     condition_output: literals_pb2.Literal | None = None  # Output Literal for condition actions (set from ActionUpdate)
+    # Where a running action serves traffic (e.g. a sandbox session), from ActionUpdate.address. Every update
+    # replaces it, and the server clears it when the action goes terminal.
+    address: address_pb2.ActionAddress | None = None
+    resource_exhausted_retries: int = 0
+    # Set when the controller overrode this task action's inputs from the run's action input overrides.
+    override_applied: bool = False
 
     @property
     def name(self) -> str:
@@ -59,12 +92,7 @@ class Action:
         """Check if resource has reached terminal state"""
         if self.phase is None:
             return False
-        return self.phase in [
-            phase_pb2.ACTION_PHASE_FAILED,
-            phase_pb2.ACTION_PHASE_SUCCEEDED,
-            phase_pb2.ACTION_PHASE_ABORTED,
-            phase_pb2.ACTION_PHASE_TIMED_OUT,
-        ]
+        return self.phase in TERMINAL_PHASES
 
     def increment_retries(self):
         self.retries += 1
@@ -86,8 +114,9 @@ class Action:
         This method is invoked when the watch API sends an update about the state of the action. We need to merge
         the state of the action with the current state of the action. It is possible that we have no phase information
         prior to this.
-        :param obj:
-        :return:
+
+        Args:
+            obj:
         """
         if self.phase != obj.phase:
             self.phase = obj.phase
@@ -97,6 +126,7 @@ class Action:
         # ActionUpdate.value instead of via output_uri.
         if self.type == "condition" and obj.HasField("value"):
             self.condition_output = obj.value
+        self.address = _address_of(obj)
         self.started = True
 
     def merge_in_action_from_submit(self, action: Action):
@@ -104,7 +134,8 @@ class Action:
         This method is invoked when parent_action submits an action that was observed previously observed from the
          watch. We need to merge in the contents of the action, while preserving the observed phase.
 
-        :param action: The submitted action
+        Args:
+            action: The submitted action
         """
         self.run_output_base = action.run_output_base
         self.inputs_uri = action.inputs_uri
@@ -114,6 +145,7 @@ class Action:
             self.task = action.task
 
         self.cache_key = action.cache_key
+        self.override_applied = action.override_applied
 
     def set_client_error(self, exc: Exception):
         self.client_err = exc
@@ -125,9 +157,9 @@ class Action:
     def literal_to_python(literal: literals_pb2.Literal, expected_type: builtins.type) -> object:
         """Convert a flyteidl Literal (scalar/primitive) to a Python value.
 
-        The ``expected_type`` must be one of ``bool``, ``int``, ``float``, or ``str``.
+        The `expected_type` must be one of `bool`, `int`, `float`, or `str`.
 
-        Returns the Python-native value (``True``/``False`` for bool, etc.).
+        Returns the Python-native value (`True`/`False` for bool, etc.).
         """
         primitive = literal.scalar.primitive
         if expected_type is bool:
@@ -151,6 +183,7 @@ class Action:
         run_output_base: str,
         cache_key: str | None = None,
         queue: Optional[str] = None,
+        override_applied: bool = False,
     ) -> Action:
         return cls(
             action_id=sub_action_id,
@@ -162,6 +195,7 @@ class Action:
             run_output_base=run_output_base,
             cache_key=cache_key,
             queue=queue,
+            override_applied=override_applied,
         )
 
     @classmethod
@@ -171,9 +205,9 @@ class Action:
         state service knows about future actions and sends this information to the informer. We may not have
         encountered the "task" itself yet, but we know about the action id and the state of the action.
 
-        :param parent_action_name:
-        :param obj:
-        :return:
+        Args:
+            parent_action_name:
+            obj:
         """
         from flyte._logging import logger
 
@@ -188,6 +222,7 @@ class Action:
             err=obj.error if obj.HasField("error") else None,
             realized_outputs_uri=obj.output_uri,
             condition_output=condition_output,
+            address=_address_of(obj),
         )
 
     @classmethod
@@ -209,9 +244,9 @@ class Action:
         """
         This creates a new action for tracing purposes. It is used to track the execution of a trace.
 
-        When ``error`` is set the trace recorded a failure and the action is marked FAILED
-        (not SUCCEEDED): recording an errored step as a success — with an empty ``outputs_uri`` —
-        both hides the failure and, on replay, sends that empty URI into ``load_outputs``.
+        When `error` is set the trace recorded a failure and the action is marked FAILED
+        (not SUCCEEDED): recording an errored step as a success — with an empty `outputs_uri` —
+        both hides the failure and, on replay, sends that empty URI into `load_outputs`.
         """
         st = Timestamp()
         st.FromSeconds(int(start_time))
@@ -264,6 +299,38 @@ class Action:
     }
 
     @classmethod
+    def from_session(
+        cls,
+        parent_action_name: str,
+        action_id: identifier_pb2.ActionIdentifier,
+        task_spec: task_definition_pb2.TaskSpec,
+        run_output_base: str,
+        inputs_uri: str,
+        group_data: GroupData | None = None,
+        queue: Optional[str] = None,
+    ) -> Action:
+        """Create a session action: a task that serves traffic at an address once it is running. It launches
+        like any other task; only the wait differs (ready on the first address, not terminal).
+
+        `inputs_uri` is a placeholder path, as for conditions: sessions have no inputs, but the
+        EnqueueRequest validator requires a non-empty value.
+
+        `task_spec` is the session's, its retries cleared: sessions never retry
+        (`flyte._session._session_task_spec`).
+        """
+        return cls(
+            action_id=action_id,
+            parent_action_name=parent_action_name,
+            type="task",
+            friendly_name=task_spec.task_template.id.name,
+            group=group_data,
+            task=task_spec,
+            inputs_uri=inputs_uri,
+            run_output_base=run_output_base,
+            queue=queue,
+        )
+
+    @classmethod
     def from_condition(
         cls,
         parent_action_name: str,
@@ -282,7 +349,7 @@ class Action:
     ) -> Action:
         """Create a condition action.
 
-        ``inputs_uri`` is a placeholder path — conditions have no real inputs,
+        `inputs_uri` is a placeholder path — conditions have no real inputs,
         but the EnqueueRequest validator requires a non-empty value.
         """
         simple_type = cls._DATA_TYPE_TO_SIMPLE.get(data_type)

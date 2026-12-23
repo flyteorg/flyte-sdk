@@ -2,27 +2,31 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import sys
 from dataclasses import dataclass, field, fields
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Dict, List, cast
+from typing import TYPE_CHECKING, Any, Dict, List, cast
 
 import rich_click as click
 from typing_extensions import get_args
 
-from .._code_bundle._utils import CopyFiles
+from .._code_bundle._utils import HOME_DIRECTORY_WARNING, CopyFiles, is_home_directory
 from .._sentry import capture_exception, count
 from .._task import TaskTemplate
 from ..errors import RuntimeSystemError
 from ..models import NativeInterface
-from ..remote import Run
 from ..syncify import syncify
 from . import _common as common
 from ._params import to_click_option
 
+if TYPE_CHECKING:
+    from ..remote import Run
+
 RUN_REMOTE_CMD = "deployed-task"
 RUN_PYTHON_SCRIPT_CMD = "python-script"
+HELLO_CMD = common.HELLO_CMD
 initialize_config = common.initialize_config
 
 
@@ -73,10 +77,10 @@ def _resolve_default_val(interface: NativeInterface, name: str, default_marker: 
     Resolve the click default for an input on a (possibly remote) task interface.
 
     Local task interfaces (built via `NativeInterface.from_callable`) carry the real Python default
-    directly in ``default_marker``. Remote/deployed task interfaces are reconstructed by
+    directly in `default_marker`. Remote/deployed task interfaces are reconstructed by
     `flyte.types.guess_interface`, which uses `NativeInterface.has_default` as a sentinel marker
-    while stashing the actual literal default in ``interface._remote_defaults``. In the remote case
-    we materialize the literal back into a Python value so click can render it in ``--help`` and use
+    while stashing the actual literal default in `interface._remote_defaults`. In the remote case
+    we materialize the literal back into a Python value so click can render it in `--help` and use
     it as the option default — instead of leaking the `_has_default` class itself, which click would
     silently instantiate and string-format into a corrupted default value.
     """
@@ -125,6 +129,18 @@ class RunArguments:
                 type=click.Choice(get_args(CopyFiles)),
                 default="loaded_modules",
                 help="Copy style to use when running the task",
+            )
+        },
+    )
+    version: str | None = field(
+        default=None,
+        metadata={
+            "click.option": click.Option(
+                ["--version"],
+                type=str,
+                default=None,
+                help="Version to use for the run. If not provided, it is computed from the code bundle. "
+                "Required with `--copy-style none`. Not used with `deployed-task`: use `env.task:version` there.",
             )
         },
     )
@@ -188,6 +204,31 @@ class RunArguments:
                 is_flag=True,
                 default=False,
                 help="Show interactive TUI for local execution (requires flyte[tui]).",
+            )
+        },
+    )
+    tracked: bool = field(
+        default=False,
+        metadata={
+            "click.option": click.Option(
+                ["--tracked"],
+                is_flag=True,
+                default=False,
+                help="Run the task locally (implies `--local`) while reporting run state to the Flyte "
+                "control plane so the run shows up in the console. Requires a configured endpoint, "
+                "project and domain.",
+            )
+        },
+    )
+    tracked_strict: bool = field(
+        default=False,
+        metadata={
+            "click.option": click.Option(
+                ["--tracked-strict"],
+                is_flag=True,
+                default=False,
+                help="Strict tracked-run reporting for debugging (only valid with `--tracked`): "
+                "any reporting failure fails the run loudly instead of being logged and swallowed.",
             )
         },
     )
@@ -289,21 +330,6 @@ class RunArguments:
             )
         },
     )
-    # TODO: add a `--recover-from <run>` option (recover a fresh run from a prior run: reuse its
-    # succeeded actions) once the flyteidl2 RunSpec.recover field + backend support ship. Hidden
-    # options still surface in `flyte gen docs`, so it's omitted entirely for now.
-    rerun_from: str | None = field(
-        default=None,
-        metadata={
-            "click.option": click.Option(
-                ["--rerun-from"],
-                type=str,
-                default=None,
-                help="Re-run an existing run with THIS local code, reusing that run's inputs "
-                "(no per-task input flags are needed). Remote-only.",
-            )
-        },
-    )
     queue: str | None = field(
         default=None,
         metadata={
@@ -311,7 +337,34 @@ class RunArguments:
                 ["--queue"],
                 type=str,
                 default=None,
-                help="Queue (cluster) to send the run to. Overrides any queue set on the task.",
+                help="Queue for the run and its remote image builds. Overrides any queue set on the task.",
+            )
+        },
+    )
+    custom_context: List[str] = field(
+        default_factory=list,
+        metadata={
+            "click.option": click.Option(
+                ["--custom-context"],
+                type=str,
+                multiple=True,
+                help="Custom context to propagate to every action in the run, readable in tasks via "
+                "`flyte.get_custom_context()`. Format: KEY=VALUE. Can be specified multiple times, "
+                "e.g. `--custom-context experiment=calibration`. Takes precedence over "
+                "`--custom-context-from-env` for the same key.",
+            )
+        },
+    )
+    custom_context_from_env: List[str] = field(
+        default_factory=list,
+        metadata={
+            "click.option": click.Option(
+                ["--custom-context-from-env"],
+                type=str,
+                multiple=True,
+                help="Add a local environment variable to the run's custom context. Format: VAR (key is VAR) "
+                "or KEY=VAR. Fails if VAR is not set. Can be specified multiple times. Custom context is "
+                "stored as run metadata, so do not use it for secrets.",
             )
         },
     )
@@ -322,7 +375,7 @@ class RunArguments:
         return cls(**modified)
 
     def parsed_env_vars(self) -> Dict[str, str] | None:
-        """Parse ``--env KEY=VALUE`` entries into a dict (returns None if none provided)."""
+        """Parse `--env KEY=VALUE` entries into a dict (returns None if none provided)."""
         if not self.env:
             return None
         parsed: Dict[str, str] = {}
@@ -336,7 +389,7 @@ class RunArguments:
         return parsed
 
     def parsed_labels(self) -> Dict[str, str] | None:
-        """Parse ``--label KEY=VALUE`` entries into a dict (returns None if none provided)."""
+        """Parse `--label KEY=VALUE` entries into a dict (returns None if none provided)."""
         if not self.label:
             return None
         parsed: Dict[str, str] = {}
@@ -349,6 +402,41 @@ class RunArguments:
             parsed[key] = value
         return parsed
 
+    def parsed_custom_context(self) -> Dict[str, str] | None:
+        """
+        Merge `--custom-context-from-env` and `--custom-context` entries into a dict
+        (returns None if neither is provided). `--custom-context` wins on key conflicts.
+        """
+        import os
+
+        from .._internal.runtime.convert import HIDDEN_CONTEXT_KEYS
+
+        if not self.custom_context and not self.custom_context_from_env:
+            return None
+        parsed: Dict[str, str] = {}
+        for item in self.custom_context_from_env:
+            key, _, var = item.partition("=")
+            if not var:
+                var = key
+            if not key or not var:
+                raise click.BadParameter(f"Invalid --custom-context-from-env value {item!r}: expected VAR or KEY=VAR.")
+            if var not in os.environ:
+                raise click.BadParameter(
+                    f"Invalid --custom-context-from-env value {item!r}: environment variable {var!r} is not set."
+                )
+            parsed[key] = os.environ[var]
+        for item in self.custom_context:
+            if "=" not in item:
+                raise click.BadParameter(f"Invalid --custom-context value {item!r}: expected KEY=VALUE.")
+            key, value = item.split("=", 1)
+            if not key:
+                raise click.BadParameter(f"Invalid --custom-context value {item!r}: key must not be empty.")
+            parsed[key] = value
+        reserved = sorted(set(parsed) & HIDDEN_CONTEXT_KEYS)
+        if reserved:
+            raise click.BadParameter(f"Custom context key(s) {reserved} are reserved by Flyte.")
+        return parsed
+
     @classmethod
     def options(cls) -> List[click.Option]:
         """
@@ -357,7 +445,18 @@ class RunArguments:
         return [common.get_option_from_metadata(f.metadata) for f in fields(cls) if f.metadata]
 
 
-class RunTaskCommand(click.RichCommand):
+def _parse_in_upload_queue(parse, ctx: click.Context, args: List[str], queue: str | None) -> List[str]:
+    """Parse with `queue` as the upload queue. No queue parses as before, without importing it."""
+    if not queue:
+        return parse(ctx, args)
+
+    from flyte._upload_queue import upload_queue
+
+    with upload_queue(queue):
+        return parse(ctx, args)
+
+
+class RunTaskCommand(common.BoolFlagValueHintMixin, click.RichCommand):
     def __init__(self, obj_name: str, obj: Any, run_args: RunArguments, *args, **kwargs):
         self.obj_name = obj_name
         self.obj = cast(TaskTemplate, obj)
@@ -417,6 +516,7 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
             status.step(f"Launching {'local' if self.run_args.local else 'remote'} execution...")
             execution_context = flyte.with_runcontext(
                 copy_style=self.run_args.copy_style,
+                version=self.run_args.version,
                 mode="local" if self.run_args.local else "remote",
                 name=self.run_args.name,
                 raw_data_path=self.run_args.raw_data_path,
@@ -427,13 +527,12 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
                 env_vars=self.run_args.parsed_env_vars(),
                 max_action_concurrency=self.run_args.max_action_concurrency,
                 labels=self.run_args.parsed_labels(),
+                custom_context=self.run_args.parsed_custom_context(),
                 queue=self.run_args.queue,
+                tracked=self.run_args.tracked,
+                tracked_strict=self.run_args.tracked_strict,
             )
-            if self.run_args.rerun_from:
-                # Re-run a prior run with THIS local code, reusing the prior run's inputs.
-                result = await execution_context.rerun.aio(self.run_args.rerun_from, task_template=self.obj)
-            else:
-                result = await execution_context.run.aio(self.obj, **ctx.params)
+            result = await execution_context.run.aio(self.obj, **ctx.params)
         except Exception as e:
             if isinstance(e, RuntimeSystemError):
                 capture_exception(e)
@@ -455,17 +554,17 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
         console.print(common.get_panel("Local Success", content, config.output_format))
 
     async def _render_remote_success(self, console, result, config):
+        from ..remote import Run
+
         if not (isinstance(result, Run) and result.action):
             return
 
         if config.output_format in ("json", "table-simple"):
-            run_info = f"Created Run: {result.name}\nURL: {result.url}"
+            run_info = f"Created Run: {result.name}"
         else:
-            run_info = (
-                f"[green bold]Created Run: {result.name}[/green bold]\n"
-                f"URL: [blue bold][link={result.url}]{result.url}[/link][/blue bold]"
-            )
+            run_info = f"[green bold]Created Run: {result.name}[/green bold]"
         console.print(common.get_panel("Remote Run", run_info, config.output_format))
+        common.print_url(console, result.url, prefix="URL: ", of=config.output_format)
 
         if self.run_args.debug:
             await _render_debug_url.aio(console, result, config)
@@ -487,6 +586,7 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
 
             execution_context = flyte.with_runcontext(
                 copy_style=self.run_args.copy_style,
+                version=self.run_args.version,
                 mode="local",
                 name=self.run_args.name,
                 raw_data_path=self.run_args.raw_data_path,
@@ -496,7 +596,10 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
                 debug=self.run_args.debug,
                 env_vars=self.run_args.parsed_env_vars(),
                 labels=self.run_args.parsed_labels(),
+                custom_context=self.run_args.parsed_custom_context(),
                 queue=self.run_args.queue,
+                tracked=self.run_args.tracked,
+                tracked_strict=self.run_args.tracked_strict,
                 _tracker=tracker,
             )
             return await execution_context.run.aio(self.obj, **ctx.params)
@@ -512,8 +615,17 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
             tuple(self.run_args.image) or None,
             not self.run_args.no_sync_local_sys_paths,
         )
-        if self.run_args.rerun_from and self.run_args.local:
-            raise click.UsageError("--rerun-from requires remote mode (it cannot be combined with --local)")
+        if self.run_args.tracked:
+            # --tracked is --local plus control-plane reporting; normalize so every
+            # downstream local/remote branch sees a plain local run.
+            self.run_args.local = True
+        if self.run_args.tracked_strict and not self.run_args.tracked:
+            raise click.UsageError("--tracked-strict requires --tracked")
+        if not self.run_args.local and self.run_args.copy_style == "all":
+            effective_root_dir = Path(self.run_args.root_dir).resolve() if self.run_args.root_dir else Path.cwd()
+            if is_home_directory(effective_root_dir):
+                warning = HOME_DIRECTORY_WARNING.format(path=effective_root_dir)
+                common.get_console().print(f"[yellow]Warning: {warning}[/yellow]")
         self._validate_required_params(ctx)
         if self.run_args.tui:
             if not self.run_args.local:
@@ -523,13 +635,16 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
         # Main entry point remains very thin
         asyncio.run(self._execute_and_render(ctx, config))
 
+    def parse_args(self, ctx: click.Context, args: List[str]) -> List[str]:
+        # Local File/Dir/DataFrame inputs are uploaded while click converts them, before the run is
+        # submitted: upload them to the storage of the queue the run lands on (`--queue`, else the
+        # task's), as the run does with the code bundle, not to the project/domain default.
+        return _parse_in_upload_queue(
+            super().parse_args, ctx, args, self.run_args.queue or getattr(self.obj, "queue", None)
+        )
+
     def get_params(self, ctx: click.Context) -> List[click.Parameter]:
         # Note this function may be called multiple times by click.
-        # With --rerun-from, inputs come from the prior run, so don't expose (or require) per-task
-        # input options. (Overriding specific inputs alongside --rerun-from is a follow-up.)
-        if self.run_args.rerun_from:
-            return super().get_params(ctx)
-
         task = self.obj
         from .._internal.runtime.types_serde import transform_native_to_typed_interface
 
@@ -593,7 +708,7 @@ class TaskPerFileGroup(common.ObjectsPerFileGroup):
         )
 
 
-class RunRemoteTaskCommand(click.RichCommand):
+class RunRemoteTaskCommand(common.BoolFlagValueHintMixin, click.RichCommand):
     def __init__(self, task_name: str, run_args: RunArguments, version: str | None, *args, **kwargs):
         self.task_name = task_name
         self.run_args = run_args
@@ -665,12 +780,13 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
                 env_vars=self.run_args.parsed_env_vars(),
                 max_action_concurrency=self.run_args.max_action_concurrency,
                 labels=self.run_args.parsed_labels(),
+                custom_context=self.run_args.parsed_custom_context(),
                 queue=self.run_args.queue,
             )
             result = await execution_context.run.aio(task, **ctx.params)
         except Exception as e:
-            console.print(f"[red]✕ Execution failed:[/red] {e}")
-            return
+            console.print(common.get_panel("Exception", f"[red]✕ Execution failed:[/red] {e}", config.output_format))
+            sys.exit(1)
 
         # 3. UI Branching
         if self.run_args.local:
@@ -686,22 +802,23 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
         console.print(common.get_panel("Local Success", content, config.output_format))
 
     async def _render_remote_success(self, console, result, config):
+        from ..remote import Run
+
         if not (isinstance(result, Run) and result.action):
             return
 
         if config.output_format in ("json", "table-simple"):
             run_info = (
                 f"Created Run: {result.name}\n"
-                f"(Project: {result.action.action_id.run.project}, Domain: {result.action.action_id.run.domain})\n"
-                f"URL: {result.url}"
+                f"(Project: {result.action.action_id.run.project}, Domain: {result.action.action_id.run.domain})"
             )
         else:
             run_info = (
                 f"[green bold]Created Run: {result.name}[/green bold]\n"
-                f"(Project: {result.action.action_id.run.project}, Domain: {result.action.action_id.run.domain})\n"
-                f"➡️  [blue bold][link={result.url}]{result.url}[/link][/blue bold]"
+                f"(Project: {result.action.action_id.run.project}, Domain: {result.action.action_id.run.domain})"
             )
         console.print(common.get_panel("Remote Run", run_info, config.output_format))
+        common.print_url(console, result.url, of=config.output_format)
 
         if self.run_args.debug:
             await _render_debug_url.aio(console, result, config)
@@ -721,9 +838,16 @@ Missing required parameter(s): {", ".join(f"--{p[0]} (type: {p[1]})" for p in mi
             images=tuple(self.run_args.image) or None,
             sync_local_sys_paths=not self.run_args.no_sync_local_sys_paths,
         )
+        if self.run_args.tracked or self.run_args.tracked_strict:
+            raise click.UsageError("--tracked/--report-strict are not supported for deployed tasks")
         self._validate_required_params(ctx)
         # Main entry point remains very thin
         asyncio.run(self._execute_and_render(ctx, config))
+
+    def parse_args(self, ctx: click.Context, args: List[str]) -> List[str]:
+        # As RunTaskCommand.parse_args: local File/Dir/DataFrame inputs go to the storage of the
+        # `--queue` the run is sent to (a deployed task carries no queue of its own).
+        return _parse_in_upload_queue(super().parse_args, ctx, args, self.run_args.queue)
 
     def get_params(self, ctx: click.Context) -> List[click.Parameter]:
         # Note this function may be called multiple times by click.
@@ -875,6 +999,7 @@ class TaskFiles(common.FileGroup):
 
     def list_commands(self, ctx):
         v = [
+            HELLO_CMD,
             RUN_REMOTE_CMD,
             RUN_PYTHON_SCRIPT_CMD,
             *super().list_commands(ctx),
@@ -892,12 +1017,24 @@ class TaskFiles(common.FileGroup):
             import flyte.config
 
             ctx.obj = common.CLIConfig(config=flyte.config.auto(), ctx=ctx, run_args=run_args)
+        if cmd_name == HELLO_CMD:
+            from ._hello import get_hello_run_command
+
+            return get_hello_run_command(ctx, run_args)
+
         if cmd_name == RUN_PYTHON_SCRIPT_CMD:
             from ._run_python_script import python_script
 
             return python_script
 
         if cmd_name == RUN_REMOTE_CMD:
+            # Checked here, before anything loads config or fetches the task: a deployed task's version
+            # comes from env.task:version, and --version would otherwise be silently ignored.
+            if run_args.version:
+                raise click.UsageError(
+                    "--version sets the version of code run from a file. To run a specific version of a "
+                    "deployed task, use the env.task:version syntax."
+                )
             return RemoteTaskGroup(
                 name=cmd_name,
                 run_args=run_args,
@@ -924,6 +1061,13 @@ run = TaskFiles(
     name="run",
     help=f"""
 Run a task from a python file or deployed task.
+
+If you have never run a Flyte workflow before, start with the built-in example. It needs no files
+of your own, and prints the path to its source so you can copy it into a project:
+
+```bash
+flyte run {HELLO_CMD}
+```
 
 Example usage:
 

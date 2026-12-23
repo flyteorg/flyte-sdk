@@ -29,8 +29,8 @@ ENDPOINT_OVERRIDE = "_U_EP_OVERRIDE"
 def _ensure_dest_writable(dest_path: str, param_name: str) -> None:
     """Ensure the directory for a parameter destination exists and is writable.
 
-    For file paths (e.g. ``/tmp/model.bin``), checks the parent directory.
-    For directory paths ending with a separator (e.g. ``/tmp/``), checks the
+    For file paths (e.g. `/tmp/model.bin`), checks the parent directory.
+    For directory paths ending with a separator (e.g. `/tmp/`), checks the
     directory itself.
 
     Raises RuntimeError with an informative message when the directory cannot
@@ -165,9 +165,12 @@ def load_app_env(
     """
     Load a app environment from a resolver.
 
-    :param resolver: The resolver to use to load the task.
-    :param resolver_args: Arguments to pass to the resolver.
-    :return: The loaded task.
+    Args:
+        resolver: The resolver to use to load the task.
+        resolver_args: Arguments to pass to the resolver.
+
+    Returns:
+        The loaded task.
     """
     from flyte._internal.resolvers.app_env import AppEnvResolver
     from flyte._internal.runtime.entrypoints import load_class
@@ -322,14 +325,37 @@ def main(
     import json
     import os
     import signal
+
+    # gpu="AppleSilicon" on an Apple Silicon devbox: serve the app natively on the Mac, where its code
+    # can use Metal, and forward this container's port to it.
+    import sys
     from subprocess import Popen
 
     from flyte._initialize import init_in_cluster
     from flyte.app._parameter import RUNTIME_PARAMETERS_FILE
 
+    # The backend sets the endpoint only for Apple Silicon apps, so other apps never import the client.
+    apple_silicon = bool(os.environ.get("FLYTE_APPLE_SILICON_ENDPOINT"))
+    if apple_silicon:
+        from flyte._internal.apple_silicon._client import host_execution_requested, run_on_host
+
+        if host_execution_requested():
+            sys.exit(run_on_host("fserve", sys.argv[1:]))
+
     init_in_cluster(org=org, project=project, domain=domain)
 
     logger.info(f"Starting flyte-serve, org: {org}, project: {project}, domain: {domain}")
+
+    # A gpu="AppleSilicon" app on an Apple Silicon devbox: start its host MLX daemon before the server, so the app only
+    # comes up once its model serves, and hold the daemon for as long as the app runs.
+    import atexit
+
+    if apple_silicon:
+        from flyte._internal.apple_silicon._client import attach_from_env
+
+        attachment = attach_from_env()
+        if attachment is not None:
+            atexit.register(attachment.close)
 
     serializable_parameters, materialized_parameters, env_vars, code_bundle = asyncio.run(
         download_code_parameters(

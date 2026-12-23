@@ -7,7 +7,7 @@ This is useful for integrating async code into synchronous contexts.
 Every asynchronous function or method wrapped with `syncify` can be called synchronously using the
 parenthesis `()` operator, or asynchronously using the `.aio()` method.
 
-Example::
+Example:
 
 ```python
 from flyte.syncify import syncify
@@ -52,5 +52,9 @@ instance. This ensures that the async code runs in the correct event loop contex
 from flyte.syncify._api import Syncify
 
 syncify = Syncify()
+
+# For methods that used to be plain coroutines: a sync call outside an event loop, and a deprecated awaitable inside
+# one. Shares `syncify`'s background loop. See `Syncify.awaitable_compat`.
+syncify_compat = syncify.awaitable_compat
 
 __all__ = ["Syncify", "syncify"]

@@ -1,23 +1,50 @@
+import enum
+import inspect
+import typing
+from dataclasses import dataclass
 from datetime import datetime
 
 import pytest
 from flyteidl2.core import interface_pb2, literals_pb2, types_pb2
 from flyteidl2.core.interface_pb2 import VariableEntry
-from flyteidl2.task import common_pb2
+from flyteidl2.task import common_pb2, task_definition_pb2
+from pydantic import BaseModel
 
-from flyte import Cron, FixedRate, TaskEnvironment, Trigger, TriggerTime
-from flyte._internal.runtime.convert import convert_upload_default_inputs
+from flyte import Cron, FixedRate, OnArtifact, TaskEnvironment, Trigger, TriggeredArtifact, TriggerTime
+from flyte._internal.runtime.convert import Inputs, convert_inputs_to_native, convert_upload_default_inputs
 from flyte._internal.runtime.trigger_serde import (
     KICKOFF_TIME_INPUT_ARG_CONTEXT_KEY,
     _to_schedule,
     process_default_inputs,
     to_task_trigger,
 )
-from flyte.models import ActionPhase
+from flyte.io import File
+from flyte.models import ActionPhase, NativeInterface
 from flyte.notify import Email, Slack, Webhook
 from flyte.types import TypeEngine
 
 DEFAULT_TIMEZONE = "UTC"
+
+
+class Color(enum.Enum):
+    RED = "red"
+    GREEN = "green"
+
+
+@dataclass
+class Point:
+    x: int
+    y: str
+
+
+class Settings(BaseModel):
+    name: str
+    retries: int
+
+
+class Window(typing.NamedTuple):
+    days: int
+    region: str
 
 
 class TestToSchedule:
@@ -88,6 +115,143 @@ class TestToSchedule:
 
 class TestProcessDefaultInputs:
     """Test the process_default_inputs function"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", [[10], [], [[10]], {"points": [10]}])
+    async def test_container_override(self, value):
+        python_type = (
+            dict[str, list[int]] if isinstance(value, dict) else list[list[int]] if value == [[10]] else list[int]
+        )
+        literal_type = TypeEngine.to_literal_type(python_type)
+        task_inputs = interface_pb2.VariableMap(
+            variables=[VariableEntry(key="data", value=interface_pb2.Variable(type=literal_type))]
+        )
+        default = {} if isinstance(value, dict) else []
+        task_defaults = [
+            common_pb2.NamedParameter(
+                name="data",
+                parameter=interface_pb2.Parameter(
+                    default=await TypeEngine.to_literal(default, python_type, literal_type)
+                ),
+            )
+        ]
+
+        result = await process_default_inputs({"data": value}, "test_task", task_inputs, task_defaults)
+
+        assert len(result) == 1
+        assert result[0].name == "data"
+        assert await TypeEngine.to_python_value(result[0].value, python_type) == value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "python_type,value",
+        [
+            (typing.Optional[list[str]], None),
+            (typing.Optional[list[str]], ["a", "b"]),
+            (typing.Optional[list[int]], None),
+            (typing.Optional[list[int]], [1, 2]),
+            (typing.Optional[dict[str, int]], None),
+            (typing.Optional[dict[str, int]], {"a": 1}),
+            (typing.Optional[int], None),
+            (typing.Optional[int], 1),
+            (typing.Optional[str], None),
+            (typing.Optional[str], "a"),
+        ],
+    )
+    async def test_optional_input_round_trips(self, python_type, value):
+        """A trigger input on a union-typed parameter must survive a round trip.
+
+        Regression test: `None` used to be converted using its runtime type (NoneType),
+        which bypassed UnionTransformer and emitted a bare NONE scalar with no union tag.
+        Reading that back raised "Ambiguous choice of variant for union type" for any
+        union containing a list variant, because ListTransformer accepted any literal.
+        """
+        literal_type = TypeEngine.to_literal_type(python_type)
+        task_inputs = interface_pb2.VariableMap(
+            variables=[VariableEntry(key="data", value=interface_pb2.Variable(type=literal_type))]
+        )
+
+        result = await process_default_inputs({"data": value}, "test_task", task_inputs, [])
+
+        assert len(result) == 1
+        assert result[0].name == "data"
+        # The union tag is what disambiguates the variant on read-back.
+        assert result[0].value.scalar.HasField("union"), f"{python_type} / {value!r} lost its union wrapper"
+        assert result[0].value.scalar.union.type.structure.tag
+        assert await TypeEngine.to_python_value(result[0].value, python_type) == value
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "python_type,value",
+        [
+            pytest.param(
+                list[Color],
+                [Color.RED, Color.GREEN],
+                id="list-enum",
+            ),
+            pytest.param(
+                dict[str, Color],
+                {"a": Color.RED},
+                id="dict-enum",
+            ),
+            pytest.param(
+                typing.Optional[Color],
+                Color.RED,
+                id="optional-enum-member",
+            ),
+            pytest.param(typing.Optional[Color], None, id="optional-enum-none"),
+            pytest.param(
+                typing.Optional[list[Color]],
+                [Color.RED],
+                id="optional-list-enum-value",
+            ),
+            pytest.param(typing.Optional[list[Color]], None, id="optional-list-enum-none"),
+            pytest.param(
+                typing.Optional[float],
+                3,
+                id="optional-float-given-int",
+            ),
+            pytest.param(typing.Optional[float], 3.5, id="optional-float-given-float"),
+            pytest.param(typing.Optional[int], 3, id="optional-int-given-int"),
+            pytest.param(Point, Point(x=1, y="a"), id="dataclass"),
+            pytest.param(Settings, Settings(name="n", retries=2), id="pydantic-model"),
+            pytest.param(File, File(path="s3://bucket/key/data.csv"), id="flyte-file-remote-uri"),
+            pytest.param(list[dict[str, int]], [{"a": 1}, {"b": 2}], id="nested-list-dict"),
+            pytest.param(Window, Window(days=7, region="us"), id="namedtuple"),
+        ],
+    )
+    async def test_default_input_round_trips_to_task(self, python_type, value):
+        """A trigger default input must decode, in the task pod, to the value the trigger declared.
+
+        Serializes the input with `process_default_inputs` as `flyte deploy` does, then decodes the
+        resulting literals with `convert_inputs_to_native`, the decoder the task runner uses.
+        """
+        literal_type = TypeEngine.to_literal_type(python_type)
+        task_inputs = interface_pb2.VariableMap(
+            variables=[VariableEntry(key="data", value=interface_pb2.Variable(type=literal_type))]
+        )
+
+        result = await process_default_inputs({"data": value}, "test_task", task_inputs, [])
+
+        interface = NativeInterface.from_types({"data": (python_type, inspect.Parameter.empty)}, {})
+        decoded = await convert_inputs_to_native(Inputs(proto_inputs=common_pb2.Inputs(literals=result)), interface)
+        assert decoded["data"] == value
+
+    @pytest.mark.asyncio
+    async def test_tuple_for_list_input_round_trips_as_list(self):
+        """A tuple given for a `list[int]` input converts under the declared type, not as a pickle."""
+        python_type = list[int]
+        literal_type = TypeEngine.to_literal_type(python_type)
+        task_inputs = interface_pb2.VariableMap(
+            variables=[VariableEntry(key="data", value=interface_pb2.Variable(type=literal_type))]
+        )
+
+        result = await process_default_inputs({"data": (1, 2)}, "test_task", task_inputs, [])
+
+        assert result[0].value.HasField("collection")
+        interface = NativeInterface.from_types({"data": (python_type, inspect.Parameter.empty)}, {})
+        decoded = await convert_inputs_to_native(Inputs(proto_inputs=common_pb2.Inputs(literals=result)), interface)
+        assert decoded["data"] == [1, 2]
 
     @pytest.mark.asyncio
     async def test_empty_default_inputs(self):
@@ -239,6 +403,30 @@ class TestToTaskTrigger:
         assert result.automation_spec.schedule.cron.timezone == DEFAULT_TIMEZONE
 
     @pytest.mark.asyncio
+    async def test_trigger_without_automation(self):
+        """A trigger with no automation serializes as TYPE_NONE and still carries its run config."""
+        trigger = Trigger(name="manual", inputs={"x": 7}, queue="gpu", description="fire on demand")
+
+        task_inputs = interface_pb2.VariableMap(
+            variables=[
+                VariableEntry(
+                    key="x",
+                    value=interface_pb2.Variable(type=types_pb2.LiteralType(simple=types_pb2.SimpleType.INTEGER)),
+                )
+            ]
+        )
+
+        result = await to_task_trigger(trigger, "test_task", task_inputs, [])
+
+        assert result.name == "manual"
+        assert result.automation_spec.type == common_pb2.TriggerAutomationSpecType.TYPE_NONE
+        assert result.automation_spec.WhichOneof("automation") is None
+        assert result.spec.run_spec.queue == "gpu"
+        assert result.spec.description == "fire on demand"
+        assert [nl.name for nl in result.spec.inputs.literals] == ["x"]
+        assert result.spec.inputs.literals[0].value.scalar.primitive.integer == 7
+
+    @pytest.mark.asyncio
     async def test_fixed_rate_trigger(self):
         """Test FixedRate trigger conversion"""
         trigger = Trigger(
@@ -339,7 +527,7 @@ class TestToTaskTrigger:
 
         result = await to_task_trigger(trigger, "test_task", task_inputs, task_default_inputs)
 
-        assert result.spec.run_spec.cluster == "gpu-queue"
+        assert result.spec.run_spec.queue == "gpu-queue"
 
     @pytest.mark.asyncio
     async def test_trigger_with_max_action_concurrency(self):
@@ -523,7 +711,7 @@ class TestToTaskTrigger:
         assert result.spec.active is False
         assert result.spec.run_spec.overwrite_cache is True
         assert result.spec.run_spec.interruptible.value is False
-        assert result.spec.run_spec.cluster == "default"
+        assert result.spec.run_spec.queue == "default"
         assert result.spec.run_spec.labels.values == {"team": "ml"}
         assert result.spec.run_spec.annotations.values == {"owner": "data-team"}
         env_dict = {kv.key: kv.value for kv in result.spec.run_spec.envs.values}
@@ -678,7 +866,7 @@ async def test_task_with_trigger_all_options():
     assert result.spec.run_spec.interruptible.value is True
 
     # Validate run_spec - queue
-    assert result.spec.run_spec.cluster == "ml-queue"
+    assert result.spec.run_spec.queue == "ml-queue"
 
     # Validate run_spec - labels
     assert result.spec.run_spec.labels is not None
@@ -807,7 +995,7 @@ class TestTriggerWithCustomContext:
         assert result.spec.active is False
         assert result.spec.run_spec.overwrite_cache is True
         assert result.spec.run_spec.interruptible.value is True
-        assert result.spec.run_spec.cluster == "ml-queue"
+        assert result.spec.run_spec.queue == "ml-queue"
         assert result.spec.run_spec.labels.values == {"team": "ml"}
         assert result.spec.run_spec.annotations.values == {"owner": "data-team"}
 
@@ -935,8 +1123,240 @@ class TestTriggerWithNotifications:
         assert result.spec.active is False
         assert result.spec.run_spec.overwrite_cache is True
         assert result.spec.run_spec.interruptible.value is True
-        assert result.spec.run_spec.cluster == "ml-queue"
+        assert result.spec.run_spec.queue == "ml-queue"
         assert result.spec.run_spec.labels.values == {"team": "ml"}
         assert result.spec.run_spec.annotations.values == {"owner": "data-team"}
         env_dict = {kv.key: kv.value for kv in result.spec.run_spec.envs.values}
         assert env_dict == {"ENV": "prod"}
+
+
+class TestArtifactTrigger:
+    """Test OnArtifact trigger conversion"""
+
+    @staticmethod
+    def _task_inputs() -> interface_pb2.VariableMap:
+        return interface_pb2.VariableMap(
+            variables=[
+                VariableEntry(
+                    key="model",
+                    value=interface_pb2.Variable(type=types_pb2.LiteralType(simple=types_pb2.SimpleType.STRING)),
+                ),
+                VariableEntry(
+                    key="threshold",
+                    value=interface_pb2.Variable(type=types_pb2.LiteralType(simple=types_pb2.SimpleType.FLOAT)),
+                ),
+            ]
+        )
+
+    @pytest.mark.asyncio
+    async def test_basic_artifact_trigger(self):
+        """Sentinel input becomes input_arg; automation is TYPE_ARTIFACT"""
+        trigger = Trigger(
+            name="on_model",
+            automation=OnArtifact(name="customer_model"),
+            inputs={"model": TriggeredArtifact, "threshold": 0.5},
+        )
+
+        result = await to_task_trigger(trigger, "consumer", self._task_inputs(), [])
+
+        assert result.automation_spec.type == common_pb2.TriggerAutomationSpecType.TYPE_ARTIFACT
+        artifact = result.automation_spec.artifact
+        assert artifact.artifact_name == "customer_model"
+        assert artifact.version == ""
+        assert artifact.input_arg == "model"
+        # The sentinel input is excluded from the default literals; the plain default is kept.
+        names = [lit.name for lit in result.spec.inputs.literals]
+        assert names == ["threshold"]
+        # No kickoff-time context key is emitted for artifact triggers.
+        context_keys = [kv.key for kv in result.spec.inputs.context]
+        assert KICKOFF_TIME_INPUT_ARG_CONTEXT_KEY not in context_keys
+
+    @pytest.mark.asyncio
+    async def test_version_pinned_artifact_trigger(self):
+        trigger = Trigger(
+            name="on_model_v7",
+            automation=OnArtifact(name="customer_model", version="v7"),
+        )
+
+        result = await to_task_trigger(trigger, "consumer", self._task_inputs(), [])
+
+        assert result.automation_spec.artifact.version == "v7"
+        assert result.automation_spec.artifact.input_arg == ""
+
+    @pytest.mark.asyncio
+    async def test_artifact_trigger_without_sentinel(self):
+        """An artifact trigger need not bind the artifact to any input"""
+        trigger = Trigger(
+            name="on_model_nobind",
+            automation=OnArtifact(name="customer_model"),
+            inputs={"threshold": 0.7},
+        )
+
+        result = await to_task_trigger(trigger, "consumer", self._task_inputs(), [])
+
+        assert result.automation_spec.type == common_pb2.TriggerAutomationSpecType.TYPE_ARTIFACT
+        assert result.automation_spec.artifact.input_arg == ""
+
+    @pytest.mark.asyncio
+    async def test_sentinel_not_in_task_inputs(self):
+        trigger = Trigger(
+            name="on_model_bad",
+            automation=OnArtifact(name="customer_model"),
+            inputs={"missing": TriggeredArtifact},
+        )
+
+        with pytest.raises(ValueError, match="TriggeredArtifact input 'missing'"):
+            await to_task_trigger(trigger, "consumer", self._task_inputs(), [])
+
+
+class TestArtifactTriggerValidation:
+    """Trigger-level cross validation of OnArtifact and the sentinels"""
+
+    def test_on_artifact_requires_name(self):
+        with pytest.raises(ValueError, match="non-empty artifact name"):
+            OnArtifact(name="")
+
+    def test_sentinel_requires_on_artifact(self):
+        with pytest.raises(ValueError, match="not OnArtifact"):
+            Trigger(
+                name="bad",
+                automation=Cron("0 * * * *"),
+                inputs={"model": TriggeredArtifact},
+            )
+
+    def test_at_most_one_sentinel(self):
+        with pytest.raises(ValueError, match="multiple inputs"):
+            Trigger(
+                name="bad",
+                automation=OnArtifact(name="m"),
+                inputs={"a": TriggeredArtifact, "b": TriggeredArtifact},
+            )
+
+    def test_no_trigger_time_on_artifact_trigger(self):
+        with pytest.raises(ValueError, match="TriggerTime"):
+            Trigger(
+                name="bad",
+                automation=OnArtifact(name="m"),
+                inputs={"t": TriggerTime},
+            )
+
+
+class TestPartitionArtifactTrigger:
+    """OnArtifact partition filters and TriggeredPartition bindings on the wire."""
+
+    @staticmethod
+    def _task_inputs() -> interface_pb2.VariableMap:
+        return interface_pb2.VariableMap(
+            variables=[
+                VariableEntry(
+                    key="raw",
+                    value=interface_pb2.Variable(type=types_pb2.LiteralType(simple=types_pb2.SimpleType.STRING)),
+                ),
+                VariableEntry(
+                    key="day",
+                    value=interface_pb2.Variable(type=types_pb2.LiteralType(simple=types_pb2.SimpleType.DATETIME)),
+                ),
+            ]
+        )
+
+    @pytest.mark.asyncio
+    async def test_partition_filter_and_binding(self):
+        from flyte import TriggeredPartition
+
+        trigger = Trigger(
+            name="clean_us",
+            automation=OnArtifact("raw_events", region="us"),
+            inputs={"raw": TriggeredArtifact, "day": TriggeredPartition("date")},
+        )
+
+        result = await to_task_trigger(trigger, "clean", self._task_inputs(), [])
+
+        artifact = result.automation_spec.artifact
+        assert artifact.artifact_name == "raw_events"
+        assert artifact.input_arg == "raw"
+        assert dict(artifact.partitions) == {"region": "us"}
+        assert dict(artifact.partition_input_args) == {"day": "date"}
+        # Bound inputs are not default literals.
+        assert [nl.name for nl in result.spec.inputs.literals] == []
+
+    @pytest.mark.asyncio
+    async def test_no_partitions_leaves_maps_empty(self):
+        trigger = Trigger(name="any", automation=OnArtifact(name="raw_events"))
+        result = await to_task_trigger(trigger, "clean", self._task_inputs(), [])
+        assert not result.automation_spec.artifact.partitions
+        assert not result.automation_spec.artifact.partition_input_args
+
+    @pytest.mark.asyncio
+    async def test_partition_input_must_be_a_task_input(self):
+        from flyte import TriggeredPartition
+
+        trigger = Trigger(
+            name="bad",
+            automation=OnArtifact("raw_events"),
+            inputs={"when": TriggeredPartition("date")},
+        )
+        with pytest.raises(ValueError, match="TriggeredPartition input 'when'"):
+            await to_task_trigger(trigger, "clean", self._task_inputs(), [])
+
+    @pytest.mark.asyncio
+    async def test_partition_input_must_be_datetime_or_str(self):
+        # The fire step writes a datetime or a string literal; an int input would only fail at fire time.
+        from flyte import TriggeredPartition
+
+        inputs = interface_pb2.VariableMap(
+            variables=[
+                VariableEntry(
+                    key="n",
+                    value=interface_pb2.Variable(type=types_pb2.LiteralType(simple=types_pb2.SimpleType.INTEGER)),
+                ),
+            ]
+        )
+        trigger = Trigger(name="bad", automation=OnArtifact("raw_events"), inputs={"n": TriggeredPartition("date")})
+        with pytest.raises(ValueError, match=r"input 'n' of task clean must be typed datetime .* it is INTEGER"):
+            await to_task_trigger(trigger, "clean", inputs, [])
+
+    @pytest.mark.asyncio
+    async def test_partition_input_may_be_str_or_datetime(self):
+        from flyte import TriggeredPartition
+
+        trigger = Trigger(
+            name="ok",
+            automation=OnArtifact("raw_events"),
+            inputs={"raw": TriggeredPartition("region"), "day": TriggeredPartition("date")},
+        )
+        result = await to_task_trigger(trigger, "clean", self._task_inputs(), [])
+        assert dict(result.automation_spec.artifact.partition_input_args) == {"raw": "region", "day": "date"}
+
+
+_HAS_PINNED_TRIGGERS = "task_version" in task_definition_pb2.TaskTriggerSpec.DESCRIPTOR.fields_by_name
+
+
+class TestPinnedTaskVersion:
+    @pytest.mark.asyncio
+    async def test_unpinned_trigger_leaves_task_version_empty(self):
+        result = await to_task_trigger(
+            Trigger(name="ci", automation=Cron("0 * * * *")), "t", interface_pb2.VariableMap(), []
+        )
+        if _HAS_PINNED_TRIGGERS:
+            assert result.spec.task_version == ""
+
+    @pytest.mark.skipif(not _HAS_PINNED_TRIGGERS, reason="installed flyteidl2 predates TaskTriggerSpec.task_version")
+    @pytest.mark.asyncio
+    async def test_pinned_trigger_serializes_task_version(self):
+        trigger = Trigger(name="prod", automation=Cron("0 6 * * *"), task_version="v1.4.0", auto_activate=False)
+        result = await to_task_trigger(trigger, "t", interface_pb2.VariableMap(), [])
+        assert result.spec.task_version == "v1.4.0"
+        # The rest of the spec is still taken from code.
+        assert result.spec.active is False
+        assert result.automation_spec.schedule.cron.expression == "0 6 * * *"
+
+    @pytest.mark.skipif(_HAS_PINNED_TRIGGERS, reason="installed flyteidl2 supports pinned triggers")
+    @pytest.mark.asyncio
+    async def test_pinned_trigger_needs_newer_flyteidl2(self):
+        with pytest.raises(RuntimeError, match="newer flyteidl2"):
+            await to_task_trigger(Trigger(name="prod", task_version="v1"), "t", interface_pb2.VariableMap(), [])
+
+    @pytest.mark.parametrize("bad", ["", "  ", "v" * 64])
+    def test_invalid_task_version_rejected(self, bad):
+        with pytest.raises(ValueError, match="task_version"):
+            Trigger(name="prod", task_version=bad)

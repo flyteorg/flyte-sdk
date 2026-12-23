@@ -6,21 +6,21 @@ import hashlib
 import os
 import pathlib
 import sys
+import warnings
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, cast
 
 import cloudpickle
 import rich.repr
 
-from flyte.models import ActionID, NativeInterface, RawDataPath, SerializationContext, TaskContext
+from flyte.models import ActionID, CodeBundle, NativeInterface, RawDataPath, SerializationContext, TaskContext
 from flyte.syncify import syncify
 
-from ._constants import FLYTE_SYS_PATH
 from ._environment import Environment
-from ._image import Image
+from ._image import Image, _detect_python_version
 from ._initialize import ensure_client, get_client, get_init_config, requires_initialization
 from ._logging import logger
-from ._sentry import track_operation
+from ._sentry import count, track_operation
 from ._status import status
 from ._task import TaskTemplate
 from ._task_environment import TaskEnvironment
@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 
     from ._code_bundle import CopyFiles
     from ._deployer import DeployedEnvironment, DeploymentContext
-    from ._internal.imagebuild.image_builder import ImageCache
+    from ._internal.image_cache import ImageCache, RunIdentifierData
 
 
 @rich.repr.auto
@@ -51,9 +51,7 @@ class DeployedTask:
 
     def get_name(self) -> str:
         """
-        Returns the name of the deployed environment.
-        Returns:
-        """
+        Returns the name of the deployed environment."""
         return self.deployed_task.task_template.id.name
 
     def summary_repr(self) -> str:
@@ -168,27 +166,31 @@ class Deployment:
 
 
 def _with_local_sys_paths(task: TaskTemplate, root_dir: pathlib.Path) -> TaskTemplate:
-    """Return a task copy whose runtime env mirrors local imports under ``root_dir``."""
+    """Return a task copy whose runtime env mirrors local imports under `root_dir`."""
     if not get_init_config().sync_local_sys_paths:
         return task
 
-    root_dir_abs = pathlib.Path(root_dir).resolve()
+    from ._utils import local_sys_paths_env
+
     env_vars = dict(task.env_vars or {})
-    env_vars[FLYTE_SYS_PATH] = ":".join(
-        f"./{pathlib.Path(path).relative_to(root_dir_abs)}"
-        for path in sys.path
-        if pathlib.Path(path).is_relative_to(root_dir_abs)
-    )
+    env_vars.update(local_sys_paths_env(root_dir))
     task_copy = copy.copy(task)
     task_copy.env_vars = env_vars
     return task_copy
 
 
 async def _deploy_task(
-    task: TaskTemplate, serialization_context: SerializationContext, dryrun: bool = False
+    task: TaskTemplate,
+    serialization_context: SerializationContext,
+    dryrun: bool = False,
+    queue: Optional[str] = None,
 ) -> DeployedTask:
     """
     Deploy the given task.
+
+    `serialization_context` must carry the code bundle uploaded for the queue the task's runs will be
+    placed on (see `apply`). `queue` is the deploy-wide override: when set, every trigger of the task
+    is pinned to it; otherwise a trigger runs on its own queue, else the task's.
     """
     ensure_client()
     from connectrpc.code import Code
@@ -251,7 +253,7 @@ async def _deploy_task(
         )
         spec.task_template.interface.CopyFrom(updated_interface)
         msg = f"Deploying task {task.name}, with image {image_uri} version {serialization_context.version}"
-        if spec.task_template.HasField("container") and spec.task_template.container.args:
+        if spec.task_template.HasField("container") and len(spec.task_template.container.args) >= 3:
             msg += f" from {spec.task_template.container.args[-3]}.{spec.task_template.container.args[-1]}"
         status.step(msg)
         task_id = task_definition_pb2.TaskIdentifier(
@@ -266,23 +268,66 @@ async def _deploy_task(
         for t in task.triggers:
             inputs = spec.task_template.interface.inputs
             default_inputs = spec.default_inputs
+            pinned_version = t.task_version if t.task_version and t.task_version != task_id.version else None
+            if pinned_version:
+                # A trigger pinned to another version launches that version, whose interface and
+                # defaults may differ from the one being deployed, so build its inputs from the pin.
+                from connectrpc.code import Code
+                from connectrpc.errors import ConnectError
+
+                pinned_id = task_definition_pb2.TaskIdentifier()
+                pinned_id.CopyFrom(task_id)
+                pinned_id.version = pinned_version
+                try:
+                    pinned = await get_client().task_service.get_task_details(
+                        task_service_pb2.GetTaskDetailsRequest(task_id=pinned_id)
+                    )
+                except ConnectError as e:
+                    if e.code == Code.NOT_FOUND:
+                        # Same wording the backend uses when it rejects the pin.
+                        raise ValueError(
+                            f'trigger {t.name} pins task version "{t.task_version}", which is not deployed '
+                            f"for task {task_id.name}; deploy that version first or remove the pin"
+                        ) from e
+                    raise
+                inputs = pinned.details.spec.task_template.interface.inputs
+                default_inputs = pinned.details.spec.default_inputs
             task_trigger = await to_task_trigger(
                 t=t, task_name=task.name, task_inputs=inputs, task_default_inputs=list(default_inputs)
             )
+            # The fired run must execute in the pool holding this task's code bundle and the
+            # trigger's inputs: the override wins, else the trigger's own queue, else the task's.
+            # Record it on the trigger's RunSpec so a scheduled fire lands there too.
+            trigger_queue = queue or task_trigger.spec.run_spec.queue or task.queue or None
+            if trigger_queue:
+                task_trigger.spec.run_spec.queue = trigger_queue
             # Offload the trigger inputs out-of-band, same as remote.Trigger.create. The task is being
             # registered in this very request and so is not yet resolvable by id, so we reference it by
             # task_spec (resolved server-side without a lookup). Setting offloaded_input_data on the
             # input_wrapper oneof clears the inline inputs we just read.
             offloaded_input_data = None
             if task_trigger.spec.inputs.literals:
-                offloaded_input_data = await offload_trigger_inputs(
-                    task_trigger.spec.inputs,
-                    org=task_id.org,
-                    project=task_id.project,
-                    domain=task_id.domain,
-                    task_version=task_id.version,
-                    task_spec=spec,
-                )
+                if pinned_version:
+                    # Offload against the already-registered pinned version, referenced by id.
+                    offloaded_input_data = await offload_trigger_inputs(
+                        task_trigger.spec.inputs,
+                        org=task_id.org,
+                        project=task_id.project,
+                        domain=task_id.domain,
+                        task_version=pinned_version,
+                        task_name=task_id.name,
+                        queue=trigger_queue,
+                    )
+                else:
+                    offloaded_input_data = await offload_trigger_inputs(
+                        task_trigger.spec.inputs,
+                        org=task_id.org,
+                        project=task_id.project,
+                        domain=task_id.domain,
+                        task_version=task_id.version,
+                        task_spec=spec,
+                        queue=trigger_queue,
+                    )
             if offloaded_input_data is not None:
                 task_trigger.spec.offloaded_input_data.CopyFrom(offloaded_input_data)
             # else: no data to offload, or zero trust off — keep the inline inputs to_task_trigger set.
@@ -298,6 +343,12 @@ async def _deploy_task(
                     )
                 )
                 status.success(f"Deployed task {task.name} (version {task_id.version})")
+                if deployable_triggers:
+                    count(
+                        "flyte.operation",
+                        len(deployable_triggers),
+                        tags={"operation": "deploy_trigger", "status": "success"},
+                    )
             except ConnectError as e:
                 if e.code == Code.ALREADY_EXISTS:
                     status.info(f"Task {task.name} already exists, skipping")
@@ -317,8 +368,11 @@ def _get_documentation_entity(task_template: TaskTemplate) -> task_definition_pb
     Create a DocumentationEntity with descriptions and source code url.
     Short descriptions are truncated to 255 chars, long descriptions to 2048 chars.
 
-    :param task_template: TaskTemplate containing the interface docstring.
-    :return: DocumentationEntity with short description, long description, and source code url link.
+    Args:
+        task_template: TaskTemplate containing the interface docstring.
+
+    Returns:
+        DocumentationEntity with short description, long description, and source code url link.
     """
     from flyteidl2.task import task_definition_pb2
 
@@ -359,9 +413,12 @@ def _update_interface_inputs_and_outputs_docstring(
     Create a new TypedInterface with updated descriptions from the NativeInterface docstring.
     This is done during deployment to avoid runtime overhead of parsing docstrings during task execution.
 
-    :param typed_interface: The protobuf TypedInterface to copy.
-    :param native_interface: The NativeInterface containing the docstring.
-    :return: New TypedInterface with descriptions from docstring if docstring exists.
+    Args:
+        typed_interface: The protobuf TypedInterface to copy.
+        native_interface: The NativeInterface containing the docstring.
+
+    Returns:
+        New TypedInterface with descriptions from docstring if docstring exists.
     """
     from flyteidl2.core import interface_pb2
 
@@ -391,22 +448,20 @@ def _update_interface_inputs_and_outputs_docstring(
     return updated_interface
 
 
-async def _build_image_bg(env_name: str, image: Image) -> Tuple[str, str, Optional[Any]]:
+async def _build_image_bg(
+    env_name: str, image: Image, queue: str | None = None
+) -> Tuple[str, str, Optional[RunIdentifierData]]:
     """
     Build the image in the background and return the environment name, the built image URI,
-    and the RunIdentifierData (if built by the remote image builder).
+    and the identifier of the run that built the image (set for remote builds and cache
+    hits, None for local builds).
     """
     from ._build import build
-    from ._internal.imagebuild.image_builder import RunIdentifierData
 
     status.step(f"Building image {image.name} for environment {env_name}")
-    result = await build.aio(image)
+    result = await build.aio(image, queue=queue)
     assert result.uri is not None, "Image build result URI is None, make sure to wait for the build to complete"
-    run_id_data = None
-    if result.remote_run:
-        run_id = result.remote_run.pb2.action.id.run
-        run_id_data = RunIdentifierData(org=run_id.org, project=run_id.project, domain=run_id.domain, name=run_id.name)
-    return env_name, result.uri, run_id_data
+    return env_name, result.uri, result.build_run
 
 
 async def _build_images(
@@ -414,24 +469,30 @@ async def _build_images(
     image_refs: Dict[str, str] | None = None,
     copy_style: "CopyFiles" = "loaded_modules",
     seed_cache: ImageCache | None = None,
+    queue: str | None = None,
 ) -> ImageCache:
     """
     Build the images for the given deployment plan and update the environment with the built image.
 
-    Resolves any ``CodeBundleLayer`` layers first so callers (apply, build_images, serve,
+    Resolves any `CodeBundleLayer` layers first so callers (apply, build_images, serve,
     connectors, run) don't each need to duplicate that step.
 
-    :param seed_cache: Optional ImageCache of environments already built by a prior deploy
-        (e.g. the parent run that launched the current task pod, transported in via the task
-        context). Environments found in the seed reuse the recorded URI directly — skipping
-        hashing, existence checks, and builds. This matters in-cluster, where the resolved
-        URI can differ from the locally-predicted one (the remote builder may push to a
-        backend-assigned system registry) and where there may be no builder available at all.
+    Args:
+        queue: Queue the images are for (a deploy-wide override). Each environment's image is
+            otherwise built for the queue its tasks run on (see `_image_queue`), else the current
+            run's: a remote build is looked up, uploaded, run and cached for that queue's cluster
+            pool, whose registry may differ from the project default's.
+        seed_cache: Optional ImageCache of environments already built by a prior deploy
+            (e.g. the parent run that launched the current task pod, transported in via the task
+            context). Environments found in the seed reuse the recorded URI directly — skipping
+            hashing, existence checks, and builds. This matters in-cluster, where the resolved
+            URI can differ from the locally-predicted one (the remote builder may push to a
+            backend-assigned system registry) and where there may be no builder available at all.
     """
     from flyte._image import _DEFAULT_IMAGE_REF_NAME, resolve_code_bundle_layer
     from flyte.errors import InvalidImageNameError
 
-    from ._internal.imagebuild.image_builder import ImageCache
+    from ._internal.image_cache import ImageCache
 
     if image_refs is None:
         image_refs = {}
@@ -446,8 +507,11 @@ async def _build_images(
     build_run_ids: Dict[str, Any] = {}
     for env_name, env in deployment.envs.items():
         if seed_cache and env_name in seed_cache.image_lookup:
-            # Already built by a prior deploy — reuse the resolved URI (see docstring).
+            # Already built by a prior deploy — reuse the resolved URI (see docstring),
+            # and keep its build-run link so nested runs don't lose it.
             image_identifier_map[env_name] = seed_cache.image_lookup[env_name]
+            if env_name in seed_cache.build_run_ids:
+                build_run_ids[env_name] = seed_cache.build_run_ids[env_name]
             continue
         if env.image and not isinstance(env.image, str):
             if env.image._ref_name is not None:
@@ -469,7 +533,7 @@ async def _build_images(
                     image_identifier_map[env_name] = image_uri
                     continue
             logger.debug(f"Building Image for environment {env_name}, image: {env.image}")
-            images.append(_build_image_bg(env_name, env.image))
+            images.append(_build_image_bg(env_name, env.image, queue=_image_queue(env, queue)))
 
         elif env.image == "auto" and "auto" not in image_identifier_map:
             if _DEFAULT_IMAGE_REF_NAME in image_refs:
@@ -477,8 +541,8 @@ async def _build_images(
                 image_uri = image_refs[_DEFAULT_IMAGE_REF_NAME]
                 image_identifier_map[env_name] = image_uri
                 continue
-            auto_image = Image.from_debian_base()
-            images.append(_build_image_bg(env_name, auto_image))
+            auto_image = Image.from_debian_base(python_version=_detect_python_version())
+            images.append(_build_image_bg(env_name, auto_image, queue=_image_queue(env, queue)))
 
     if images:
         with status.group(f"Building {len(images)} image{'s' if len(images) > 1 else ''}..."):
@@ -505,7 +569,11 @@ async def _deploy_task_env(context: DeploymentContext) -> DeployedTaskEnvironmen
 
     task_coros = []
     for task in env.tasks.values():
-        task_coros.append(_deploy_task(task, context.serialization_context, dryrun=context.dryrun))
+        # Serialize against the bundle uploaded for the queue the task's runs land on (see `apply`):
+        # the deploy-wide override, else the task's own queue (which defaults to the environment's).
+        task_queue = context.queue or task.queue or None
+        sc = context.serialization_contexts.get(task_queue, context.serialization_context)
+        task_coros.append(_deploy_task(task, sc, dryrun=context.dryrun, queue=context.queue))
     deployed_task_vals = await asyncio.gather(*task_coros)
     deployed_tasks = []
     for t in deployed_task_vals:
@@ -513,8 +581,54 @@ async def _deploy_task_env(context: DeploymentContext) -> DeployedTaskEnvironmen
     return DeployedTaskEnvironment(env=env, deployed_entities=deployed_tasks)
 
 
+def _image_queue(env: Environment, queue: Optional[str]) -> Optional[str]:
+    """The queue an environment's image is built for: the deploy-wide override, else the queue all of
+    its tasks run on. An environment whose tasks run on different queues gets no queue (the build's
+    default, as before): its one image cannot be in each of those pools' registries, and the image
+    cache holds one image per environment."""
+    if queue:
+        return queue
+    env_queue = getattr(env, "queue", None) or None
+    if isinstance(env, TaskEnvironment) and any((t.queue or None) != env_queue for t in env.tasks.values()):
+        return None
+    return env_queue
+
+
+def _effective_queues(deployment_plan: DeploymentPlan, queue: Optional[str]) -> List[Optional[str]]:
+    """Distinct queues the plan's entities will run on, first-seen order; None is the default queue.
+
+    `queue` (the deploy-wide override) collapses everything to one. Otherwise each environment
+    contributes its own queue and, for task environments, each task's (a task may override its
+    environment's queue).
+    """
+    if queue:
+        return [queue]
+    seen: Dict[Optional[str], None] = {}
+    for env in deployment_plan.envs.values():
+        seen.setdefault(getattr(env, "queue", None) or None, None)
+        if isinstance(env, TaskEnvironment):
+            for task in env.tasks.values():
+                seen.setdefault(task.queue or None, None)
+    return list(seen) or [None]
+
+
 @requires_initialization
-async def apply(deployment_plan: DeploymentPlan, copy_style: CopyFiles, dryrun: bool = False) -> Deployment:
+async def apply(
+    deployment_plan: DeploymentPlan,
+    copy_style: CopyFiles,
+    dryrun: bool = False,
+    image_cache: ImageCache | None = None,
+    queue: Optional[str] = None,
+) -> Deployment:
+    """
+    Args:
+        image_cache: Pre-built image cache to serialize into this plan's tasks. `deploy` passes a
+            cache merged across *all* plans in the same invocation so that a task calling into a
+            sibling environment can still resolve that environment's image at runtime (see
+            `_build_images_for_plans`). When None, images are built for this plan alone.
+        queue: Deploy every entity in the plan to this queue, overriding each environment's /
+            task's / trigger's own. When None each entity keeps its configured queue.
+    """
     import flyte.errors
 
     from ._code_bundle import build_code_bundle
@@ -523,27 +637,42 @@ async def apply(deployment_plan: DeploymentPlan, copy_style: CopyFiles, dryrun: 
 
     cfg = get_init_config()
 
-    image_cache = await _build_images(deployment_plan, cfg.images, copy_style)
+    if image_cache is None:
+        image_cache = await _build_images(deployment_plan, cfg.images, copy_style, queue=queue)
 
     # Collect all `Environment.include` files across envs in the plan. They are
     # resolved to absolute paths anchored at each env's declaring file and
     # unioned into a single bundle below.
     include_files = collect_env_include_files(deployment_plan.envs.values())
 
+    # One code bundle upload per effective queue. A bundle is written to the bucket of the queue's
+    # cluster pool, and a task pod can only read the bucket of the pool it runs in, so every entity
+    # is serialized against the bundle uploaded for *its* queue. Entities sharing a queue share
+    # one upload; the content (and so the computed version) is identical across queues.
+    queues = _effective_queues(deployment_plan, queue)
+    code_bundles: Dict[Optional[str], Optional[CodeBundle]]
     if copy_style == "none" and not deployment_plan.version and not include_files:
         raise flyte.errors.DeploymentError("Version must be set when copy_style is none")
     elif copy_style == "none" and not include_files:
-        code_bundle = None
+        code_bundles = dict.fromkeys(queues)
         # safe because we would've caught None's above
         assert deployment_plan.version is not None
         version = deployment_plan.version
     else:
-        code_bundle = await build_code_bundle(
-            from_dir=cfg.root_dir,
-            dryrun=dryrun,
-            copy_style=copy_style,
-            additional_files=include_files,
-        )
+        from ._upload_queue import upload_queue
+
+        code_bundles = {}
+        for q in queues:
+            # Uploads inside the block go to q's cluster storage; the bundle cache is keyed by it too.
+            with upload_queue(q):
+                code_bundles[q] = await build_code_bundle(
+                    from_dir=cfg.root_dir,
+                    dryrun=dryrun,
+                    copy_style=copy_style,
+                    additional_files=include_files,
+                )
+        code_bundle = next(iter(code_bundles.values()))
+        assert code_bundle is not None
         if deployment_plan.version:
             version = deployment_plan.version
         else:
@@ -575,21 +704,31 @@ async def apply(deployment_plan: DeploymentPlan, copy_style: CopyFiles, dryrun: 
                 ) from e
             version = h.hexdigest()
 
-    sc = SerializationContext(
-        project=cfg.project,
-        domain=cfg.domain,
-        org=cfg.org,
-        code_bundle=code_bundle,
-        version=version,
-        image_cache=image_cache,
-        root_dir=cfg.root_dir,
-    )
+    serialization_contexts = {
+        q: SerializationContext(
+            project=cfg.project,
+            domain=cfg.domain,
+            org=cfg.org,
+            code_bundle=bundle,
+            version=version,
+            image_cache=image_cache,
+            root_dir=cfg.root_dir,
+        )
+        for q, bundle in code_bundles.items()
+    }
 
     deployment_coros = []
     for env_name, env in deployment_plan.envs.items():
         status.step(f"Deploying environment {env_name}")
         deployer = get_deployer(type(env))
-        context = DeploymentContext(environment=env, serialization_context=sc, dryrun=dryrun)
+        env_queue = queue or getattr(env, "queue", None) or None
+        context = DeploymentContext(
+            environment=env,
+            serialization_context=serialization_contexts[env_queue],
+            dryrun=dryrun,
+            queue=queue,
+            serialization_contexts=serialization_contexts,
+        )
         deployment_coros.append(deployer(context))
     deployed_envs = await asyncio.gather(*deployment_coros)
     envs = {}
@@ -602,12 +741,12 @@ async def apply(deployment_plan: DeploymentPlan, copy_style: CopyFiles, dryrun: 
 def _find_env_module(env: Environment):
     """Scan sys.modules to find the (sys.modules key, module) that contains this env as a top-level variable.
 
-    Iterates ``sys.modules.items()`` rather than ``.values()`` so callers can show the *import
-    name* (the sys.modules key, e.g. ``examples.basics.multi_status``) in error messages. When the
+    Iterates `sys.modules.items()` rather than `.values()` so callers can show the *import
+    name* (the sys.modules key, e.g. `examples.basics.multi_status`) in error messages. When the
     same file is loaded twice under different names, the two module objects may share the same
-    ``__name__`` attribute (because both were created via ``importlib.util.spec_from_file_location``
+    `__name__` attribute (because both were created via `importlib.util.spec_from_file_location`
     with the file stem), but their sys.modules keys differ — that's what the user actually needs to
-    see to fix their layout. Returns ``(None, None)`` if nothing matches.
+    see to fix their layout. Returns `(None, None)` if nothing matches.
     """
     for key, module in list(sys.modules.items()):
         if module is None:
@@ -681,30 +820,60 @@ def plan_deploy(*envs: Environment, version: Optional[str] = None) -> List[Deplo
 @syncify
 async def deploy(
     *envs: Environment,
-    dryrun: bool = False,
+    dry_run: bool = False,
     version: str | None = None,
     interactive_mode: bool | None = None,
     copy_style: CopyFiles = "loaded_modules",
+    dryrun: bool | None = None,
+    queue: str | None = None,
 ) -> List[Deployment]:
     """
     Deploy the given environment or list of environments.
-    :param envs: Environment or list of environments to deploy.
-    :param dryrun: dryrun mode, if True, the deployment will not be applied to the control plane.
-    :param version: version of the deployment, if None, the version will be computed from the code bundle.
-    TODO: Support for interactive_mode
-    :param interactive_mode: Optional, can be forced to True or False.
-       If not provided, it will be set based on the current environment. For example Jupyter notebooks are considered
-         interactive mode, while scripts are not. This is used to determine how the code bundle is created.
-    :param copy_style: Copy style to use when running the task
 
-    :return: Deployment object containing the deployed environments and tasks.
+    Args:
+        envs: Environment or list of environments to deploy.
+        dry_run: dry run mode, if True, the deployment will not be applied to the control plane.
+        version: version of the deployment, if None, the version will be computed from the code bundle.
+            TODO: Support for interactive_mode
+        interactive_mode: Optional, can be forced to True or False.
+            If not provided, it will be set based on the current environment. For example Jupyter notebooks are
+              considered interactive mode, while scripts are not. This is used to determine how the code bundle is
+              created.
+        copy_style: Copy style to use when running the task
+        dryrun: Deprecated alias for `dry_run`, kept for backwards compatibility. Use `dry_run` instead.
+        queue: Deploy every environment (and its tasks and triggers) to this queue, overriding the
+            `queue` configured in code. The code bundle and trigger inputs are uploaded to that
+            queue's cluster pool. When None, each environment keeps its own queue.
+
+    Returns:
+        Deployment object containing the deployed environments and tasks.
     """
+    if dryrun is not None:
+        # FutureWarning rather than DeprecationWarning: this body runs on the syncify background thread, so the
+        # warning cannot be attributed to the caller's module and a DeprecationWarning would be filtered out.
+        warnings.warn(
+            "flyte.deploy(dryrun=...) is deprecated, use flyte.deploy(dry_run=...) instead.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        # If the two disagree, err on the side of not deploying.
+        dry_run = dry_run or dryrun
     if interactive_mode:
         raise NotImplementedError("Interactive mode not yet implemented for deployment")
     deployment_plans = plan_deploy(*envs, version=version)
+    cfg = get_init_config()
+    # Build every plan's images up front and share one merged cache across all of them. Independent
+    # environments land in separate plans, but a task in one environment can call a task in another,
+    # and that child's image is resolved at runtime from the cache transported in the *parent's*
+    # container args. A per-plan cache leaves the sibling env missing from that lookup, which
+    # silently falls back to the default image (flyteorg/flyte:...) instead of the env's real image
+    # -- notably dropping a `flyte deploy --image <uri>` override on every env but the first.
+    image_cache = await _build_images_for_plans(deployment_plans, cfg.images, copy_style, queue=queue)
     deployments = []
     for deployment_plan in deployment_plans:
-        deployments.append(apply(deployment_plan, copy_style=copy_style, dryrun=dryrun))
+        deployments.append(
+            apply(deployment_plan, copy_style=copy_style, dryrun=dry_run, image_cache=image_cache, queue=queue)
+        )
     return await asyncio.gather(*deployments)
 
 
@@ -713,26 +882,53 @@ async def build_images(
     *envs: Environment,
     copy_style: "CopyFiles" = "loaded_modules",
     seed_cache: ImageCache | None = None,
+    queue: str | None = None,
 ) -> ImageCache:
     """
     Build the images for the given environment(s).
-    :param envs: One or more environments to build images for. When multiple environments are
-        passed they are planned together in a single pass (mirroring ``deploy``), and the
-        resulting image caches are merged into one.
-    :param copy_style: Copy style that the eventual deploy will use. Must match the deploy's
-        ``--copy-style`` so the image content hashes — and therefore the registry tags — line
-        up, letting deploy reuse the pre-built image.
-    :param seed_cache: Optional ImageCache of environments already built by a prior deploy.
-        Seeded environments reuse the recorded URI and skip the build pipeline entirely; see
-        ``_build_images`` for details.
-    :return: ImageCache containing the built images.
-    """
-    from ._internal.imagebuild.image_builder import ImageCache
 
+    Args:
+        envs: One or more environments to build images for. When multiple environments are
+            passed they are planned together in a single pass (mirroring `deploy`), and the
+            resulting image caches are merged into one.
+        copy_style: Copy style that the eventual deploy will use. Must match the deploy's
+            `--copy-style` so the image content hashes — and therefore the registry tags — line
+            up, letting deploy reuse the pre-built image.
+        queue: Queue the images are for (see `_build_images`); None builds each environment's for
+            its own queue.
+        seed_cache: Optional ImageCache of environments already built by a prior deploy.
+            Seeded environments reuse the recorded URI and skip the build pipeline entirely; see
+            `_build_images` for details.
+
+    Returns:
+        ImageCache containing the built images.
+    """
     cfg = get_init_config()
     images = cfg.images if cfg else {}
-    deployment_plans = plan_deploy(*envs)
-    caches = [await _build_images(plan, images, copy_style, seed_cache=seed_cache) for plan in deployment_plans]
+    return await _build_images_for_plans(plan_deploy(*envs), images, copy_style, seed_cache=seed_cache, queue=queue)
+
+
+async def _build_images_for_plans(
+    deployment_plans: List[DeploymentPlan],
+    image_refs: Dict[str, str] | None = None,
+    copy_style: "CopyFiles" = "loaded_modules",
+    seed_cache: ImageCache | None = None,
+    queue: str | None = None,
+) -> ImageCache:
+    """
+    Build images for several deployment plans and merge the results into a single ImageCache.
+
+    The merged cache is what makes cross-environment task calls work: every environment deployed in
+    the same invocation is resolvable from any task's serialization context, whether or not the
+    environments are linked by `depends_on` (independent environments are planned separately).
+    """
+    from ._internal.image_cache import ImageCache
+
+    # Plans hold disjoint environments, so build them concurrently -- `deploy` used to get this
+    # parallelism for free by gathering over per-plan `apply` calls.
+    caches = await asyncio.gather(
+        *(_build_images(plan, image_refs, copy_style, seed_cache=seed_cache, queue=queue) for plan in deployment_plans)
+    )
     if len(caches) == 1:
         return caches[0]
 

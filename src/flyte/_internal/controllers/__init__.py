@@ -1,7 +1,6 @@
 import concurrent.futures
 import threading
-from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Callable, DefaultDict, Literal, Optional, Protocol, Tuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Tuple, TypeVar
 
 from flyte._task import TaskTemplate
 from flyte.models import ActionID, NativeInterface
@@ -11,37 +10,7 @@ if TYPE_CHECKING:
 
 from ._trace import TraceInfo
 
-__all__ = ["Controller", "ControllerType", "TaskCallSequencer", "TraceInfo", "create_controller", "get_controller"]
-
-
-class TaskCallSequencer:
-    """Track per-(parent-action, task-name) call sequence numbers.
-
-    Used by both LocalController and RemoteController to generate
-    deterministic, unique sub-action IDs when the same task is invoked
-    multiple times within a single parent action.
-    """
-
-    def __init__(self) -> None:
-        self._counters: DefaultDict[str, DefaultDict[int | str, int]] = defaultdict(lambda: defaultdict(int))
-
-    def next_seq(self, task_obj: object, action_key: str) -> int:
-        """Return the next sequence number for *task_obj* under *action_key*."""
-        name = ""
-        if hasattr(task_obj, "__name__"):
-            name = task_obj.__name__
-        elif hasattr(task_obj, "name"):
-            name = task_obj.name
-
-        sequencer = self._counters[action_key]
-        task_id: int | str = cast("int | str", name or id(task_obj))
-        seq = sequencer[task_id] + 1
-        sequencer[task_id] = seq
-        return seq
-
-    def clear(self, action_key: str) -> None:
-        """Remove all sequence state for *action_key*."""
-        self._counters.pop(action_key, None)
+__all__ = ["Controller", "ControllerType", "TraceInfo", "create_controller", "get_controller"]
 
 
 if TYPE_CHECKING:
@@ -85,8 +54,9 @@ class Controller(Protocol):
         """
         Finalize the parent action. This can be called to cleanup the action and should be called after the parent
         task completes
-        :param action_id: Action ID
-        :return:
+
+        Args:
+            action_id: Action ID
         """
         ...
 
@@ -97,11 +67,15 @@ class Controller(Protocol):
     ) -> Tuple[TraceInfo, bool]:
         """
         This method returns the outputs of the action, if it is available.
-        :param _interface: NativeInterface
-        :param _func: Function name
-        :param args: Arguments
-        :param kwargs: Keyword arguments
-        :return: TraceInfo object and a boolean indicating if the action was found.
+
+        Args:
+            _interface: NativeInterface
+            _func: Function name
+            args: Arguments
+            kwargs: Keyword arguments
+
+        Returns:
+            TraceInfo object and a boolean indicating if the action was found.
         if boolean is False, it means the action is not found and the TraceInfo object will have only min info
         """
 
@@ -109,25 +83,38 @@ class Controller(Protocol):
         """
         Record a trace action. This is used to record the trace of the action and should be called when the action
         is completed.
-        :param info: Trace information
-        :return:
+
+        Args:
+            info: Trace information
         """
         ...
 
-    async def register_condition(self, condition: Any):
+    async def register_action(self, spec: Any):
         """
-        Register a condition that can be awaited. This is used to register conditions that can pause execution
-        until an external signal is received.
-        :param condition: Condition object to register
-        :return:
+        Register a child action whose result arrives inline on its updates: a condition (`_Condition`) or a session
+        (`_Session`). Returns once it is enqueued.
+
+        Args:
+            spec: The condition or session to register
         """
         ...
 
-    async def wait_for_condition(self, condition: Any) -> Any:
+    async def wait_for_registered_action(self, spec: Any) -> Any:
         """
-        Wait for a condition to be signaled. This will block until the condition receives data.
-        :param condition: Condition object to wait for
-        :return: The payload associated with the condition when it is signaled
+        Wait for a registered action's result: a condition's signalled payload, or a session's address.
+
+        Args:
+            spec: A condition or session passed to `register_action`
+        """
+        ...
+
+    async def abort_registered_action(self, spec: Any, reason: str = ""):
+        """
+        Abort a registered action and stop tracking it. Safe to call more than once.
+
+        Args:
+            spec: A condition or session passed to `register_action`
+            reason: Why it is aborted
         """
         ...
 
@@ -186,11 +173,21 @@ def create_controller(
 
             # Extract endpoint if provided, otherwise Rust controller will use API key from env var
             endpoint = kwargs.get("endpoint")
+            # Task pods with workload identity authenticate with their own service-account token.
+            workload_token = kwargs.get("auth_type") == "WorkloadToken"
             # Rust requires scheme prefix (http:// or https://)
             if endpoint and not endpoint.startswith(("http://", "https://")):
-                # Default to http:// for local endpoints
-                endpoint = f"http://{endpoint}"
-            controller = RemoteController(endpoint=endpoint, workers=10, max_system_retries=5)
+                if workload_token and endpoint.startswith("dns:///"):
+                    # The platform names the control plane as dns:///<host>: TLS unless the
+                    # pod was told it is insecure, as the Python client decides.
+                    scheme = "http" if kwargs.get("insecure") else "https"
+                    endpoint = f"{scheme}://{endpoint.removeprefix('dns:///')}"
+                else:
+                    # Default to http:// for local endpoints (a bare host:port).
+                    endpoint = f"http://{endpoint}"
+            controller = RemoteController(
+                endpoint=endpoint, workers=10, max_system_retries=5, workload_token=workload_token
+            )
         case _:
             raise ValueError(f"{ct} is not a valid controller type.")
 

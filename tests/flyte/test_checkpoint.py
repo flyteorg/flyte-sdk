@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import pathlib
-import sys
 import tarfile
 import tempfile
 from unittest.mock import AsyncMock, patch
@@ -167,12 +166,9 @@ async def test_checkpoint_load_treats_empty_remote_as_no_checkpoint() -> None:
         assert restored is None
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.TaskGroup uses ExceptionGroup on 3.11+")
 @pytest.mark.asyncio
 async def test_checkpoint_load_treats_exception_group_download_queue_empty() -> None:
     """Obstore uses TaskGroup; empty listing becomes ExceptionGroup(DownloadQueueEmpty(...))."""
-    from builtins import BaseExceptionGroup
-
     eg = BaseExceptionGroup("unhandled errors in a TaskGroup", [DownloadQueueEmpty()])
     with patch("flyte.storage.get", new_callable=AsyncMock) as mock_get:
         mock_get.side_effect = eg
@@ -187,10 +183,7 @@ def test_checkpoint_load_sync_treats_sync_get_errors_as_no_checkpoint() -> None:
         assert cp.load_sync() is None
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="asyncio.TaskGroup uses ExceptionGroup on 3.11+")
 def test_checkpoint_load_sync_treats_exception_group_download_queue_empty() -> None:
-    from builtins import BaseExceptionGroup
-
     eg = BaseExceptionGroup("unhandled errors in a TaskGroup", [DownloadQueueEmpty()])
     with patch("flyte.io._file.File.download_sync", side_effect=eg):
         cp = Checkpoint("s3://bucket/out", "s3://bucket/prev_checkpoint_file")
@@ -273,3 +266,85 @@ def test_task_context_checkpoint_none_empty_dest() -> None:
         checkpoint_paths=CheckpointPaths(checkpoint_path="  ", prev_checkpoint_path=None),
     )
     assert tctx.checkpoint is None
+
+
+# --- TaskContext.checkpoint: this attempt's own checkpoint first, then the previous attempt's ---
+#
+# The checkpoint prefix is scoped to the attempt, so the own path is empty on a fresh attempt and only
+# holds data when the same attempt runs again: a JobSet whole-set restart, or a gang Kueue preempted
+# and readmitted, which recreates the pods without bumping JOBSET_RESTART_ATTEMPT.
+
+
+def _tctx_with_checkpoints(base: pathlib.Path, out: str, prev: str | None) -> TaskContext:
+    return TaskContext(
+        action=ActionID(name="a0"),
+        version="v1",
+        raw_data_path=RawDataPath(path=str(base)),
+        output_path=str(base / "outputs"),
+        run_base_dir=str(base),
+        report=Report(name="t"),
+        checkpoint_paths=CheckpointPaths(checkpoint_path=out, prev_checkpoint_path=prev),
+    )
+
+
+def _blob(base: pathlib.Path, name: str, data: bytes | None) -> str:
+    """URI of *name* under *base*, written with *data* unless it is None."""
+    path = base / name
+    if data is not None:
+        path.write_bytes(data)
+    return path.as_uri()
+
+
+@pytest.mark.parametrize(
+    ("restart_attempt", "own", "prev", "want"),
+    [
+        pytest.param(None, b"15", None, b"15", id="readmitted after a Kueue preemption, first attempt"),
+        pytest.param("0", b"15", b"7", b"15", id="readmitted after a Kueue preemption, later attempt"),
+        pytest.param("1", b"15", '""', b"15", id="JobSet restart"),
+        pytest.param(None, None, b"7", b"7", id="fresh attempt"),
+        pytest.param("1", None, b"7", b"7", id="JobSet restart before its first save"),
+        pytest.param(None, None, None, None, id="first attempt, nothing saved"),
+        pytest.param("1", None, '""', None, id="JobSet restart before its first save, first attempt"),
+    ],
+)
+@pytest.mark.parametrize("sync", [True, False], ids=["sync", "async"])
+@pytest.mark.asyncio
+async def test_task_context_checkpoint_loads_own_then_prev(
+    monkeypatch: pytest.MonkeyPatch,
+    restart_attempt: str | None,
+    own: bytes | None,
+    prev: bytes | str | None,
+    want: bytes | None,
+    sync: bool,
+) -> None:
+    if restart_attempt is None:
+        monkeypatch.delenv("JOBSET_RESTART_ATTEMPT", raising=False)
+    else:
+        monkeypatch.setenv("JOBSET_RESTART_ATTEMPT", restart_attempt)
+    with tempfile.TemporaryDirectory() as td:
+        base = pathlib.Path(td)
+        own_uri = _blob(base, "own_flytecheckpoints", own)
+        prev_uri = _blob(base, "prev_flytecheckpoints", prev) if isinstance(prev, bytes) else prev
+
+        cp = _tctx_with_checkpoints(base, own_uri, prev_uri).checkpoint
+        assert cp is not None
+        payload = cp.load_sync() if sync else await cp.load()
+
+        if want is None:
+            assert payload is None
+        else:
+            assert payload is not None
+            assert payload.read_bytes() == want
+
+
+def test_task_context_checkpoint_remote_source_is_prev(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`remote_source` stays the previous attempt's path, whatever the restart counter says."""
+    monkeypatch.setenv("JOBSET_RESTART_ATTEMPT", "1")
+    with tempfile.TemporaryDirectory() as td:
+        base = pathlib.Path(td)
+        out = (base / "out").as_uri()
+        prev = (base / "prev").as_uri()
+        cp = _tctx_with_checkpoints(base, out, prev).checkpoint
+        assert cp is not None
+        assert cp.remote_destination == out
+        assert cp.remote_source == prev

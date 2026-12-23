@@ -1,7 +1,29 @@
 [package]
 name = "flyte_core"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
+description = "Core Flyte controller: action submission, a watch-backed informer cache, and ActionsService auth."
+license = "Apache-2.0"
+repository = "https://github.com/flyteorg/flyte-sdk"
+readme = "README.md"
+keywords = ["flyte", "workflow", "orchestration"]
+categories = ["api-bindings"]
+# The crate is published for Rust consumers; the maturin/Python packaging around
+# it is not. Without this the tarball also ships uv.lock (81 KB), the
+# wheel-builder Makefile and Dockerfile, and three hand-run Python test scripts.
+# `exclude` affects only the published tarball -- maturin still reads
+# pyproject.toml from the working tree.
+exclude = [
+    "pyproject.toml",
+    "Makefile",
+    "Dockerfile.maturinx",
+    "uv.lock",
+    "test_auth_direct.py",
+    "test_auth_simple.py",
+    "try_rust_controller.py",
+    "docker_cargo_cache/",
+    "dist/",
+]
 
 [lib]
 name = "flyte_controller_base"
@@ -18,10 +40,11 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 # Use abi3 for stable API, auto-initialize only when not building extension-module
-pyo3 = { version = "0.24", features = ["abi3-py310"] }
-pyo3-async-runtimes = { version = "0.24", features = ["tokio-runtime"] }
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
+pyo3-async-runtimes = { version = "0.29", features = ["tokio-runtime"] }
 tokio = { version = "1.0", features = ["full"] }
 tokio-util = "0.7"
+fastrand = "2.4"
 tonic = { version = "0.12", features = ["tls", "tls-native-roots"] }
 prost = { version = "0.13", features = ["std"] }
 prost-types = { version = "0.13", features = ["std"] }
@@ -34,7 +57,7 @@ async-trait = "0.1"
 thiserror = "1.0"
 # Uncomment this if you need to use local flyteidl2
 #flyteidl2 = { path = "/Users/ytong/go/src/github.com/flyteorg/flyte/gen/rust" }
-flyteidl2 = "=2.0.29"
+flyteidl2 = "=2.0.59"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

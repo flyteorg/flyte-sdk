@@ -4,6 +4,7 @@ import inspect
 import pathlib
 import sys
 import types
+import warnings
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -27,6 +28,7 @@ from flyte._docstring import Docstring
 from flyte._image import CodeBundleLayer, resolve_code_bundle_layer
 from flyte._internal.imagebuild.image_builder import ImageCache
 from flyte._internal.runtime.types_serde import transform_native_to_typed_interface
+from flyte.extras import ContainerTask
 from flyte.models import NativeInterface, SerializationContext
 
 
@@ -53,6 +55,9 @@ async def test_deploy_task_syncs_local_sys_paths(sync_local_sys_paths, monkeypat
     else:
         assert "_F_SYS_PATH" not in runtime_env
     assert task.env_vars is None
+    # The sys-path copy must not sever the task from its environment: TaskSpec.environment is read
+    # through the parent_env weakref, and copy.copy used to drop it via the pickle hooks.
+    assert deployed.deployed_task.environment.name == "test_env"
 
 
 def test_get_description_entity_both_descriptions_truncated():
@@ -349,19 +354,13 @@ def test_check_duplicate_env_dual_import_shows_distinct_sys_modules_keys():
 
 
 @pytest.mark.asyncio
-async def test_build_image_bg_captures_remote_run_url():
-    """RunIdentifierData is extracted from remote_run when using the remote builder."""
+async def test_build_image_bg_returns_build_run_for_remote_build():
+    """build_run is passed through as-is; the live remote_run handle is never inspected."""
     from flyte._internal.imagebuild.image_builder import RunIdentifierData
 
     image = flyte.Image.from_base("python:3.10")
-    mock_run_id = Mock()
-    mock_run_id.org = "my-org"
-    mock_run_id.project = "my-project"
-    mock_run_id.domain = "development"
-    mock_run_id.name = "abc123"
-    mock_run = Mock()
-    mock_run.pb2.action.id.run = mock_run_id
-    mock_result = ImageBuild(uri="registry/my-image:sha256abc", remote_run=mock_run)
+    build_run = RunIdentifierData(org="my-org", project="my-project", domain="development", name="abc123")
+    mock_result = ImageBuild(uri="registry/my-image:sha256abc", remote_run=Mock(), build_run=build_run)
 
     with patch("flyte._build.build") as mock_build:
         mock_build.aio = AsyncMock(return_value=mock_result)
@@ -369,7 +368,7 @@ async def test_build_image_bg_captures_remote_run_url():
 
     assert env_name == "my-env"
     assert uri == "registry/my-image:sha256abc"
-    assert run_id_data == RunIdentifierData(org="my-org", project="my-project", domain="development", name="abc123")
+    assert run_id_data == build_run
 
 
 @pytest.mark.asyncio
@@ -395,14 +394,8 @@ async def test_build_images_stores_build_run_urls_in_cache():
     env = flyte.TaskEnvironment(name="my-env", image=image)
     plan = DeploymentPlan(envs={"my-env": env})
 
-    mock_run_id = Mock()
-    mock_run_id.org = "my-org"
-    mock_run_id.project = "my-project"
-    mock_run_id.domain = "development"
-    mock_run_id.name = "abc123"
-    mock_run = Mock()
-    mock_run.pb2.action.id.run = mock_run_id
-    mock_result = ImageBuild(uri="registry/my-image:sha256abc", remote_run=mock_run)
+    build_run = RunIdentifierData(org="my-org", project="my-project", domain="development", name="abc123")
+    mock_result = ImageBuild(uri="registry/my-image:sha256abc", remote_run=Mock(), build_run=build_run)
 
     with patch("flyte._build.build") as mock_build:
         mock_build.aio = AsyncMock(return_value=mock_result)
@@ -430,6 +423,94 @@ async def test_build_images_no_build_run_urls_for_local_build():
 
     assert cache.image_lookup["my-env"] == "registry/my-image:sha256abc"
     assert cache.build_run_ids == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "expected"), [(None, {"gpu": "shared-gpu", "cpu": None}), ("q", {"gpu": "q", "cpu": "q"})]
+)
+async def test_build_images_builds_each_env_for_its_queue(override, expected):
+    """A deployed environment's image is built for the queue its tasks run on (its own, unless the
+    deploy overrides every queue), so a pool with its own registry finds and builds it there."""
+    flyte.init()
+    gpu_image = flyte.Image.from_debian_base().with_pip_packages("a")
+    cpu_image = flyte.Image.from_debian_base().with_pip_packages("b")
+    plan = DeploymentPlan(
+        envs={
+            "gpu": flyte.TaskEnvironment(name="gpu", image=gpu_image, queue="shared-gpu"),
+            "cpu": flyte.TaskEnvironment(name="cpu", image=cpu_image),
+        }
+    )
+    with patch("flyte._build.build") as mock_build:
+        mock_build.aio = AsyncMock(return_value=ImageBuild(uri="registry/my-image:sha256abc", remote_run=None))
+        await _build_images(plan, queue=override)
+
+    by_image = {c.args[0]: c.kwargs["queue"] for c in mock_build.aio.call_args_list}
+    assert by_image[gpu_image] == expected["gpu"]
+    assert by_image[cpu_image] == expected["cpu"]
+
+
+def test_image_queue_of_an_env_whose_tasks_run_elsewhere():
+    """An environment with a task on another queue keeps the default: its one image cannot be in both
+    pools' registries."""
+    from flyte._deploy import _image_queue
+
+    env = flyte.TaskEnvironment(name="mixed", queue="a")
+
+    @env.task
+    async def on_a() -> None: ...
+
+    assert _image_queue(env, None) == "a"
+
+    @env.task(queue="b")
+    async def on_b() -> None: ...
+
+    assert _image_queue(env, None) is None
+    assert _image_queue(env, "override") == "override"
+
+
+@pytest.mark.asyncio
+async def test_build_image_bg_uses_build_run_on_cache_hit():
+    """On a cache hit (no remote_run), the build run learned by the existence check is used."""
+    from flyte._internal.imagebuild.image_builder import RunIdentifierData
+
+    image = flyte.Image.from_base("python:3.10")
+    cached_run = RunIdentifierData(org="my-org", project="my-project", domain="development", name="cached123")
+    mock_result = ImageBuild(uri="registry/my-image:sha256abc", remote_run=None, build_run=cached_run)
+
+    with patch("flyte._build.build") as mock_build:
+        mock_build.aio = AsyncMock(return_value=mock_result)
+        _env_name, _uri, run_id_data = await _build_image_bg("my-env", image)
+
+    assert run_id_data == cached_run
+
+
+@pytest.mark.asyncio
+async def test_build_images_seed_cache_propagates_build_run_ids():
+    """Seeded environments keep the seed's build-run link instead of dropping it."""
+    from flyte._internal.imagebuild.image_builder import RunIdentifierData
+
+    flyte.init()
+    image = flyte.Image.from_base("python:3.10")
+    env = flyte.TaskEnvironment(name="my-env", image=image)
+    plan = DeploymentPlan(envs={"my-env": env})
+
+    seed_run = RunIdentifierData(org="my-org", project="my-project", domain="development", name="seed123")
+    seed = ImageCache(
+        image_lookup={"my-env": "registry/my-image:sha256abc"},
+        build_run_ids={"my-env": seed_run},
+    )
+
+    with patch("flyte._build.build") as mock_build:
+        mock_build.aio = AsyncMock()
+        cache: ImageCache = await _build_images(plan, seed_cache=seed)
+
+    mock_build.aio.assert_not_called()
+    assert cache.image_lookup["my-env"] == "registry/my-image:sha256abc"
+    assert cache.build_run_ids["my-env"] == seed_run
+    # A fresh cache is returned; the seed's serialized_form must not leak into it,
+    # or to_transport would replay the seed instead of the merged content.
+    assert cache.serialized_form is None
 
 
 # ---------------------------------------------------------------------------
@@ -605,3 +686,403 @@ async def test_apply_version_derivation_under_redirected_std_streams():
         deployment = await apply(plan, copy_style="loaded_modules", dryrun=True)
 
     assert "e" in deployment.envs
+
+
+@pytest.mark.asyncio
+async def test_deploy_task_counts_deployed_triggers(monkeypatch):
+    """Triggers ship inside DeployTaskRequest, so deploy_task is the only place they can be counted."""
+    from flyteidl2.task import task_definition_pb2
+
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+
+    env = flyte.TaskEnvironment(name="test_env", image="python:3.10")
+
+    @env.task()
+    async def task() -> None:
+        pass
+
+    task = replace(task, triggers=(Mock(task_version=None), Mock(task_version=None)))
+    context = SerializationContext(version="v1", root_dir=root_dir)
+    config = Mock(sync_local_sys_paths=False)
+
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=config),
+        patch("flyte._deploy.get_client", return_value=Mock(task_service=Mock(deploy_task=AsyncMock()))),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        patch(
+            "flyte._internal.runtime.trigger_serde.to_task_trigger",
+            AsyncMock(return_value=task_definition_pb2.TaskTrigger(name="t")),
+        ),
+        patch("flyte._deploy.count") as count_mock,
+    ):
+        await _deploy_task(task, context, dryrun=False)
+
+    count_mock.assert_called_once_with("flyte.operation", 2, tags={"operation": "deploy_trigger", "status": "success"})
+
+
+@pytest.mark.asyncio
+async def test_deploy_task_without_triggers_emits_no_trigger_count(monkeypatch):
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+
+    env = flyte.TaskEnvironment(name="test_env", image="python:3.10")
+
+    @env.task()
+    async def task() -> None:
+        pass
+
+    context = SerializationContext(version="v1", root_dir=root_dir)
+    config = Mock(sync_local_sys_paths=False)
+
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=config),
+        patch("flyte._deploy.get_client", return_value=Mock(task_service=Mock(deploy_task=AsyncMock()))),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        patch("flyte._deploy.count") as count_mock,
+    ):
+        await _deploy_task(task, context, dryrun=False)
+
+    count_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [[], ["-c"], ["-c", "print('Hello World')"]])
+async def test_deploy_raw_container_task_with_short_arguments(monkeypatch, arguments):
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+    task = ContainerTask(name="raw-container-task", image="python:3.12", command=[], arguments=arguments)
+    flyte.TaskEnvironment.from_task("raw-container-task-env", task)
+    context = SerializationContext(version="v1", root_dir=root_dir)
+
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=Mock(sync_local_sys_paths=False)),
+        patch("flyte._deploy.get_client", return_value=Mock(task_service=Mock(deploy_task=AsyncMock()))),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        patch("flyte._deploy.status.step") as step,
+    ):
+        deployed = await _deploy_task(task, context)
+
+    assert list(deployed.deployed_task.task_template.container.args) == arguments
+    assert step.call_args.args[0] == "Deploying task raw-container-task, with image python:3.12 version v1"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, False),
+        ({"dry_run": False}, False),
+        ({"dry_run": True}, True),
+    ],
+)
+def test_deploy_dry_run_is_forwarded(kwargs, expected):
+    """`flyte.deploy` takes `dry_run`, matching `flyte.with_runcontext`, `flyte.with_servecontext` and `flyte.build`."""
+    env = flyte.TaskEnvironment(name="dry_run_env")
+    apply_mock = AsyncMock(return_value=Mock())
+
+    with (
+        patch("flyte._deploy.plan_deploy", return_value=[Mock()]),
+        patch("flyte._deploy.get_init_config", return_value=Mock(images={})),
+        patch("flyte._deploy._build_images_for_plans", new=AsyncMock(return_value=ImageCache(image_lookup={}))),
+        patch("flyte._deploy.apply", new=apply_mock),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error", FutureWarning)
+        flyte.deploy(env, **kwargs)
+
+    assert apply_mock.call_args.kwargs["dryrun"] is expected
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({"dryrun": True}, True),
+        ({"dryrun": False}, False),
+        ({"dry_run": True, "dryrun": False}, True),
+        ({"dry_run": False, "dryrun": True}, True),
+    ],
+)
+def test_deploy_dryrun_alias_is_deprecated(kwargs, expected):
+    """The old `dryrun` spelling still works but warns; if both are given, either one requests a dry run."""
+    env = flyte.TaskEnvironment(name="dryrun_alias_env")
+    apply_mock = AsyncMock(return_value=Mock())
+
+    with (
+        patch("flyte._deploy.plan_deploy", return_value=[Mock()]),
+        patch("flyte._deploy.get_init_config", return_value=Mock(images={})),
+        patch("flyte._deploy._build_images_for_plans", new=AsyncMock(return_value=ImageCache(image_lookup={}))),
+        patch("flyte._deploy.apply", new=apply_mock),
+        pytest.warns(FutureWarning, match=r"use flyte\.deploy\(dry_run=\.\.\.\)"),
+    ):
+        flyte.deploy(env, **kwargs)
+
+    assert apply_mock.call_args.kwargs["dryrun"] is expected
+
+
+# --- One code bundle per effective queue (RUN-70) ---------------------------------------------
+#
+# A bundle is uploaded into the bucket of its queue's cluster pool, and a task pod can only read
+# the bucket of the pool it runs in, so `apply` uploads the bundle once per distinct effective
+# queue and serializes each entity against the bundle for its own queue.
+
+
+def _queue_plan() -> DeploymentPlan:
+    gpu_a = flyte.TaskEnvironment(name="gpu_a", image="python:3.10", queue="gpu")
+    gpu_b = flyte.TaskEnvironment(name="gpu_b", image="python:3.10", queue="gpu")
+    default = flyte.TaskEnvironment(name="default", image="python:3.10")
+
+    @default.task()
+    async def light() -> None:
+        pass
+
+    # A task may override its environment's queue; it needs the bundle for *its* queue.
+    @default.task(queue="cpu-big")
+    async def heavy() -> None:
+        pass
+
+    return DeploymentPlan(envs={"gpu_a": gpu_a, "gpu_b": gpu_b, "default": default}, version="v1")
+
+
+async def _apply_with_fakes(plan: DeploymentPlan, **apply_kwargs):
+    """Run `apply` with the bundle upload and the per-env deployer faked out.
+
+    Returns `(bundles by queue, DeploymentContext by env name)`.
+    """
+    from flyte._deploy import apply
+
+    bundles: dict = {}
+    contexts: list = []
+
+    async def _build(**kwargs):
+        from flyte._upload_queue import current_upload_queue
+
+        # apply() routes each bundle upload by wrapping it in upload_queue(q).
+        bundle = Mock()
+        bundle.computed_version = "cv"
+        bundles[current_upload_queue()] = bundle
+        return bundle
+
+    async def _deployer(context):
+        contexts.append(context)
+        return Mock(get_name=lambda: context.environment.name)
+
+    fake_cfg = Mock(root_dir=pathlib.Path("/tmp"), images={}, project="p", domain="d", org="o")
+    with (
+        patch("flyte._initialize.is_initialized", return_value=True),
+        patch("flyte._deploy.get_init_config", return_value=fake_cfg),
+        patch("flyte._deploy._build_images", new=AsyncMock(return_value={})),
+        patch("flyte._code_bundle._includes.collect_env_include_files", return_value=()),
+        patch("flyte._code_bundle.build_code_bundle", new=AsyncMock(side_effect=_build)) as build,
+        patch("flyte._deployer.get_deployer", return_value=_deployer),
+    ):
+        await apply(plan, copy_style="loaded_modules", dryrun=True, **apply_kwargs)
+
+    assert build.await_count == len(bundles)
+    return bundles, {c.environment.name: c for c in contexts}
+
+
+@pytest.mark.asyncio
+async def test_apply_uploads_one_code_bundle_per_effective_queue():
+    bundles, by_env = await _apply_with_fakes(_queue_plan())
+
+    assert set(bundles) == {None, "gpu", "cpu-big"}
+    # Environments sharing a queue share one upload; the default env uses the default-pool bundle.
+    assert by_env["gpu_a"].serialization_context.code_bundle is bundles["gpu"]
+    assert by_env["gpu_b"].serialization_context.code_bundle is bundles["gpu"]
+    assert by_env["default"].serialization_context.code_bundle is bundles[None]
+    # Every context can reach the bundle for a task that overrides its environment's queue.
+    assert by_env["default"].serialization_contexts["cpu-big"].code_bundle is bundles["cpu-big"]
+    assert all(c.queue is None for c in by_env.values())
+
+
+@pytest.mark.asyncio
+async def test_apply_queue_override_uploads_a_single_bundle_for_every_environment():
+    bundles, by_env = await _apply_with_fakes(_queue_plan(), queue="forced")
+
+    assert set(bundles) == {"forced"}
+    assert all(c.serialization_context.code_bundle is bundles["forced"] for c in by_env.values())
+    assert all(c.queue == "forced" for c in by_env.values())
+
+
+@pytest.mark.asyncio
+async def test_deploy_task_env_serializes_each_task_against_its_queue_bundle():
+    from flyte._deploy import _deploy_task_env
+    from flyte._deployer import DeploymentContext
+
+    plan = _queue_plan()
+    env = plan.envs["default"]
+    scs = {q: SerializationContext(version="v1", code_bundle=Mock(name=f"bundle-{q}")) for q in (None, "cpu-big")}
+    context = DeploymentContext(
+        environment=env, serialization_context=scs[None], dryrun=True, serialization_contexts=scs
+    )
+
+    with patch("flyte._deploy.ensure_client"), patch("flyte._deploy._deploy_task", new=AsyncMock()) as deploy_task:
+        await _deploy_task_env(context)
+
+    # Task names are environment-qualified ("default.light"); key on the short name.
+    by_task = {c.args[0].name.rsplit(".", 1)[-1]: c for c in deploy_task.await_args_list}
+    assert by_task["light"].args[1] is scs[None]
+    assert by_task["heavy"].args[1] is scs["cpu-big"]
+    assert all(c.kwargs["queue"] is None for c in by_task.values())
+
+    context.queue = "forced"
+    deploy_task.reset_mock()
+    with patch("flyte._deploy.ensure_client"), patch("flyte._deploy._deploy_task", new=AsyncMock()) as deploy_task:
+        await _deploy_task_env(context)
+    # No bundle was uploaded for "forced" in this (synthetic) context: fall back to the env's own.
+    assert all(c.args[1] is scs[None] and c.kwargs["queue"] == "forced" for c in deploy_task.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("override", "expected_queues"),
+    [
+        # No override: a trigger runs on its own queue, else the task's (here the env's "gpu").
+        (None, ["gpu", "own"]),
+        # The deploy-wide override pins every trigger.
+        ("forced", ["forced", "forced"]),
+    ],
+)
+async def test_deploy_task_offloads_trigger_inputs_via_the_trigger_queue(monkeypatch, override, expected_queues):
+    """Trigger inputs are uploaded to the pool of the queue the fired run lands on, and that queue
+    is recorded on the trigger's RunSpec so a scheduled fire executes where its artifacts live."""
+    from flyteidl2.task import task_definition_pb2
+
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+
+    env = flyte.TaskEnvironment(name="test_env", image="python:3.10", queue="gpu")
+
+    @env.task()
+    async def task(x: int) -> None:
+        pass
+
+    task = replace(task, triggers=(Mock(task_version=None), Mock(task_version=None)))
+    context = SerializationContext(version="v1", root_dir=root_dir)
+    config = Mock(sync_local_sys_paths=False)
+
+    def _task_triggers():
+        inherits = task_definition_pb2.TaskTrigger(name="inherits")
+        inherits.spec.inputs.literals.add(name="x")
+        own = task_definition_pb2.TaskTrigger(name="own")
+        own.spec.inputs.literals.add(name="x")
+        own.spec.run_spec.queue = "own"
+        return [inherits, own]
+
+    offload = AsyncMock(return_value=None)
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=config),
+        patch("flyte._deploy.get_client", return_value=Mock(task_service=Mock(deploy_task=AsyncMock()))),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        patch("flyte._internal.runtime.trigger_serde.to_task_trigger", AsyncMock(side_effect=_task_triggers())),
+        patch("flyte._internal.runtime.trigger_serde.offload_trigger_inputs", offload),
+    ):
+        deployed = await _deploy_task(task, context, dryrun=False, queue=override)
+
+    assert [c.kwargs["queue"] for c in offload.await_args_list] == expected_queues
+    assert [t.spec.run_spec.queue for t in deployed.deployed_triggers] == expected_queues
+
+
+def _pinned_deploy_setup(monkeypatch, root_dir):
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+    env = flyte.TaskEnvironment(name="test_env", image="python:3.10")
+
+    @env.task()
+    async def task(x: int, y: str = "new") -> None:
+        pass
+
+    return replace(task, triggers=(Mock(task_version="v1"),))
+
+
+@pytest.mark.asyncio
+async def test_deploy_task_builds_pinned_trigger_inputs_from_the_pinned_version(monkeypatch):
+    """A trigger pinned to an older version launches that version, so its inputs are built from the
+    pinned version's interface and defaults, not the ones being deployed, and offloaded against it."""
+    from flyteidl2.core import interface_pb2
+    from flyteidl2.task import task_definition_pb2, task_service_pb2
+
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    task = _pinned_deploy_setup(monkeypatch, root_dir)
+    context = SerializationContext(version="v2", root_dir=root_dir)
+
+    pinned_spec = task_definition_pb2.TaskSpec()
+    pinned_spec.task_template.interface.inputs.variables.add(key="x")
+    pinned_spec.default_inputs.add(name="z")
+    get_details = AsyncMock(
+        return_value=task_service_pb2.GetTaskDetailsResponse(details=task_definition_pb2.TaskDetails(spec=pinned_spec))
+    )
+    trigger = task_definition_pb2.TaskTrigger(name="daily")
+    trigger.spec.inputs.literals.add(name="x")
+    to_trigger = AsyncMock(return_value=trigger)
+    offload = AsyncMock(return_value=None)
+    client = Mock(task_service=Mock(deploy_task=AsyncMock(), get_task_details=get_details))
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=Mock(sync_local_sys_paths=False)),
+        patch("flyte._deploy.get_client", return_value=client),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        patch("flyte._internal.runtime.trigger_serde.to_task_trigger", to_trigger),
+        patch("flyte._internal.runtime.trigger_serde.offload_trigger_inputs", offload),
+    ):
+        await _deploy_task(task, context, dryrun=False)
+
+    assert get_details.await_args.args[0].task_id.version == "v1"
+    kwargs = to_trigger.await_args.kwargs
+    assert isinstance(kwargs["task_inputs"], interface_pb2.VariableMap)
+    assert [v.key for v in kwargs["task_inputs"].variables] == ["x"]
+    assert [p.name for p in kwargs["task_default_inputs"]] == ["z"]
+    assert offload.await_args.kwargs["task_version"] == "v1"
+    assert offload.await_args.kwargs["task_name"] is not None
+    assert "task_spec" not in offload.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_deploy_task_rejects_a_pin_to_an_undeployed_version(monkeypatch):
+    from connectrpc.code import Code
+    from connectrpc.errors import ConnectError
+
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    task = _pinned_deploy_setup(monkeypatch, root_dir)
+    context = SerializationContext(version="v2", root_dir=root_dir)
+    deploy = AsyncMock()
+    client = Mock(
+        task_service=Mock(
+            deploy_task=deploy, get_task_details=AsyncMock(side_effect=ConnectError(Code.NOT_FOUND, "missing"))
+        )
+    )
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=Mock(sync_local_sys_paths=False)),
+        patch("flyte._deploy.get_client", return_value=client),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        pytest.raises(flyte.errors.DeploymentError, match='pins task version "v1", which is not deployed'),
+    ):
+        await _deploy_task(task, context, dryrun=False)
+    deploy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_build_images_forwards_queue_to_remote_builder():
+    from flyte._internal.imagebuild.image_builder import ImageBuildEngine
+    from flyte._internal.imagebuild.remote_builder import RemoteImageBuilder
+
+    flyte.init(image_builder="remote")
+    image = flyte.Image.from_debian_base().with_pip_packages("requests")
+    env = flyte.TaskEnvironment(name="queued-build", image=image)
+    builder = RemoteImageBuilder()
+    ImageBuildEngine._build.cache_clear()
+    with (
+        patch.object(ImageBuildEngine, "_get_builder", return_value=builder),
+        patch.object(ImageBuildEngine, "image_exists", new=AsyncMock(return_value=None)),
+        patch.object(
+            builder, "build_image", new=AsyncMock(return_value=ImageBuild(uri="registry/image:tag", remote_run=None))
+        ) as build,
+        patch("flyte._internal.imagebuild.image_builder._write_image_cache"),
+    ):
+        await build_images.aio(env, queue="union-serverless")
+        assert build.await_args.kwargs["queue"] == "union-serverless"
+    ImageBuildEngine._build.cache_clear()

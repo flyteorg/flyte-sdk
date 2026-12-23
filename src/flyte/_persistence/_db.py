@@ -2,7 +2,9 @@ import asyncio
 import shutil
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from flyte._initialize import get_init_config
 
@@ -167,10 +169,15 @@ class LocalDB:
         # aiosqlite `await` in `_initialize_async`: a second coroutine hitting a held
         # sync lock would block the loop thread, the aiosqlite worker callback could
         # never be delivered, and the first coroutine's await would never resolve.
-        if LocalDB._initialized:
+        #
+        # Gate on the async connection itself, not `_initialized`: a sync-only init
+        # (e.g. run persistence warming the DB from a plain thread before any task
+        # runs) sets the flag without opening the async connection, and skipping
+        # async init on that basis leaves `get_async()` unable to ever connect.
+        if LocalDB._conn is not None:
             return
         async with LocalDB._get_async_lock():
-            if LocalDB._initialized:
+            if LocalDB._conn is not None:
                 return
             if HAS_AIOSQLITE:
                 await LocalDB._initialize_async()
@@ -187,19 +194,21 @@ class LocalDB:
             await conn.execute(idx_stmt)
         await conn.commit()
         LocalDB._conn = conn
-        # Also open a sync connection for sync callers
-        sync_conn = sqlite3.connect(db_path, check_same_thread=False)
-        for ddl in _ALL_TABLE_DDLS:
-            sync_conn.execute(ddl)
-        _migrate_sync(sync_conn)
-        LocalDB._conn_sync = sync_conn
+        # Also open a sync connection for sync callers, unless a sync-only init
+        # already beat us to it.
+        if LocalDB._conn_sync is None:
+            sync_conn = sqlite3.connect(db_path, check_same_thread=False)
+            for ddl in _ALL_TABLE_DDLS:
+                sync_conn.execute(ddl)
+            _migrate_sync(sync_conn)
+            LocalDB._conn_sync = sync_conn
         LocalDB._initialized = True
 
     @staticmethod
     def initialize_sync():
         """Open sync connection and create all tables."""
         with LocalDB._lock:
-            if LocalDB._initialized:
+            if LocalDB._conn_sync is not None:
                 return
             LocalDB._initialize_sync_inner()
 
@@ -216,16 +225,24 @@ class LocalDB:
     @staticmethod
     def get_sync() -> sqlite3.Connection:
         """Get sync connection, auto-initializing if needed."""
-        if not LocalDB._initialized:
+        if LocalDB._conn_sync is None:
             LocalDB.initialize_sync()
         if LocalDB._conn_sync is None:
             raise RuntimeError("LocalDB not properly initialized (sync)")
         return LocalDB._conn_sync
 
     @staticmethod
+    @contextmanager
+    def sync_conn() -> Iterator[sqlite3.Connection]:
+        """Yield the shared sync connection while holding `_write_lock`, so reads are serialized too."""
+        conn = LocalDB.get_sync()
+        with LocalDB._write_lock:
+            yield conn
+
+    @staticmethod
     async def get_async() -> "aiosqlite.Connection":
         """Get async connection, auto-initializing if needed."""
-        if not LocalDB._initialized:
+        if LocalDB._conn is None:
             await LocalDB.initialize()
         if LocalDB._conn is None:
             raise RuntimeError("LocalDB not properly initialized (async)")

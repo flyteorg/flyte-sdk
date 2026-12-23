@@ -3,6 +3,8 @@ from __future__ import annotations
 import inspect
 import os
 import re
+import sys
+import sysconfig
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
@@ -29,6 +31,40 @@ def is_snake_or_kebab_with_numbers(s: str) -> bool:
     return re.fullmatch(r"^[a-z0-9]+([_-][a-z0-9]+)*$", s) is not None
 
 
+def _is_within(path: str, root: str) -> bool:
+    path, root = os.path.normcase(path), os.path.normcase(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def _is_sdk_file(abs_path: str) -> bool:
+    """
+    Whether `abs_path` belongs to the flyte SDK (or a flyteplugins package).
+
+    Decided by package location, not by a substring of the path: a user whose
+    project lives under a directory named `flyte` (e.g. a `/home/flyte` home
+    directory) must not have their own files mistaken for SDK internals.
+    """
+    roots = [os.path.dirname(os.path.abspath(__file__))]
+    plugins = sys.modules.get("flyteplugins")
+    roots.extend(os.path.abspath(p) for p in getattr(plugins, "__path__", []) or [])
+    return any(_is_within(abs_path, root) for root in roots)
+
+
+def _is_stdlib_file(abs_path: str) -> bool:
+    """
+    Whether `abs_path` is part of the Python standard library (e.g. `importlib`).
+
+    Installed packages can sit under the stdlib directory (`site-packages` in
+    many Docker images), so those are not counted as stdlib.
+    """
+    paths = sysconfig.get_paths()
+    stdlib = [paths[k] for k in ("stdlib", "platstdlib") if paths.get(k)]
+    installed = [paths[k] for k in ("purelib", "platlib") if paths.get(k)]
+    if any(_is_within(abs_path, p) for p in installed) or "site-packages" in abs_path or "dist-packages" in abs_path:
+        return False
+    return any(_is_within(abs_path, p) for p in stdlib)
+
+
 @rich.repr.auto
 @dataclass(init=True, repr=True)
 class Environment:
@@ -40,26 +76,30 @@ class Environment:
     You typically don't instantiate `Environment` directly — use
     `TaskEnvironment` for tasks or `AppEnvironment` for long-running apps.
 
-    :param name: Name of the environment (required). Must be snake_case or
-        kebab-case.
-    :param image: Docker image for the environment. Can be a string (image URI),
-        an `Image` object, or `"auto"` to use the default image.
-    :param resources: Compute resources (CPU, memory, GPU, disk) via a
-        `Resources` object.
-    :param env_vars: Environment variables as `dict[str, str]`.
-    :param secrets: Secrets to inject into the environment.
-    :param pod_template: Kubernetes pod template as a string reference to a
-        named template or a `PodTemplate` object.
-    :param description: Human-readable description (max 255 characters).
-    :param interruptible: Whether the environment can be scheduled on
-        spot/preemptible instances.
-    :param depends_on: List of other environments to deploy alongside this one.
-    :param include: Extra files to bundle with the environment's code (e.g., HTML
-        templates, config files, non-Python assets). Paths may be relative (resolved
-        against the directory of the file where the environment is instantiated),
-        absolute, directories (recursively included), or glob patterns. Files
-        listed here are bundled **in addition to** the default ``copy_style``
-        discovery (``loaded_modules`` or ``all``), not in place of it.
+    Args:
+        name: Name of the environment (required). Must be snake_case or
+            kebab-case.
+        image: Docker image for the environment. Can be a string (image URI),
+            an `Image` object, or `"auto"` to use the default image.
+        resources: Compute resources (CPU, memory, GPU, disk) via a
+            `Resources` object.
+        env_vars: Environment variables as `dict[str, str]`.
+        secrets: Secrets to inject into the environment.
+        service_account: Kubernetes service account to run task pods as.
+        pod_template: Kubernetes pod template as a string reference to a
+            named template or a `PodTemplate` object. To set a termination grace
+            period without depending on the `kubernetes` package, use
+            `flyte.PodTemplate().with_termination_grace_period(...)`.
+        description: Human-readable description (max 255 characters).
+        interruptible: Whether the environment can be scheduled on
+            spot/preemptible instances.
+        depends_on: List of other environments to deploy alongside this one.
+        include: Extra files to bundle with the environment's code (e.g., HTML
+            templates, config files, non-Python assets). Paths may be relative (resolved
+            against the directory of the file where the environment is instantiated),
+            absolute, directories (recursively included), or glob patterns. Files
+            listed here are bundled **in addition to** the default `copy_style`
+            discovery (`loaded_modules` or `all`), not in place of it.
     """
 
     name: str
@@ -72,6 +112,7 @@ class Environment:
     interruptible: bool = False
     image: Union[str, Image, Literal["auto"], None] = "auto"
     include: Tuple[str, ...] = field(default_factory=tuple)
+    service_account: Optional[str] = None
 
     # Absolute path of the user file where this environment was instantiated.
     # Populated in __post_init__. Used to anchor relative `include` paths.
@@ -86,7 +127,7 @@ class Environment:
         Return the absolute path of the user file that instantiated this environment.
 
         Walks the call stack to skip flyte SDK internals. Used to anchor relative
-        `include` paths. Returns ``None`` only if no user file is discoverable
+        `include` paths. Returns `None` only if no user file is discoverable
         (shouldn't happen in normal usage).
         """
 
@@ -96,7 +137,7 @@ class Environment:
             if not os.path.exists(filename):
                 return False
             abs_path = os.path.abspath(filename)
-            return ("site-packages/flyte" not in abs_path and "/flyte/" not in abs_path) or "/examples/" in abs_path
+            return not _is_sdk_file(abs_path) and not _is_stdlib_file(abs_path)
 
         frame = inspect.currentframe()
         while frame is not None:
@@ -111,8 +152,6 @@ class Environment:
             if is_user_file(filename):
                 return os.path.abspath(filename)
 
-        import sys
-
         main = sys.modules.get("__main__")
         main_file = getattr(main, "__file__", None)
         if main_file and os.path.exists(main_file):
@@ -125,6 +164,8 @@ class Environment:
             raise TypeError(f"Expected image to be of type str or Image, got {type(self.image)}")
         if self.secrets and not isinstance(self.secrets, (str, Secret, List)):
             raise TypeError(f"Expected secrets to be of type SecretRequest, got {type(self.secrets)}")
+        if self.service_account is not None and not isinstance(self.service_account, str):
+            raise TypeError(f"Expected service_account to be of type str, got {type(self.service_account)}")
         for dep in self.depends_on:
             if not isinstance(dep, Environment):
                 raise TypeError(f"Expected depends_on to be of type List[Environment], got {type(dep)}")
@@ -166,7 +207,8 @@ class Environment:
         Duplicate dependencies are silently ignored. An environment cannot
         depend on itself.
 
-        :param env: One or more `Environment` instances to add as dependencies.
+        Args:
+            env: One or more `Environment` instances to add as dependencies.
         """
         for e in env:
             if not isinstance(e, Environment):
@@ -204,6 +246,8 @@ class Environment:
             kwargs["resources"] = self.resources
         if self.secrets is not None:
             kwargs["secrets"] = self.secrets
+        if self.service_account is not None:
+            kwargs["service_account"] = self.service_account
         if self.env_vars is not None:
             kwargs["env_vars"] = self.env_vars
         if self.pod_template is not None:

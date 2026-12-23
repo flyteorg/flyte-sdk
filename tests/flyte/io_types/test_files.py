@@ -1,17 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import filecmp
 import os
 import tempfile
 from typing import Optional
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 import pytest
 from mashumaro.jsonschema.models import JSONSchema
 
 import flyte
-from flyte.io._file import File, FileTransformer
+from flyte.io._file import File, FileTransformer, guess_content_type
 from flyte.io._hashing_io import HashlibAccumulator, PrecomputedValue
 from flyte.storage import S3
 from flyte.types import TypeEngine
@@ -184,6 +185,60 @@ def test_from_local_sync_with_local_files():
             content = f.read()
         content = content.decode("utf-8")
         assert content == test_content
+
+
+@pytest.mark.asyncio
+async def test_from_local_with_file_uri_destination(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest = tmp_path / "destination.txt"
+
+    result = await File.from_local(str(local_path), dest.as_uri())
+
+    assert dest.read_text() == TEST_CONTENT
+    assert os.path.samefile(result.path, dest)
+
+
+def test_from_local_sync_with_file_uri_destination(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest = tmp_path / "destination.txt"
+
+    result = File.from_local_sync(str(local_path), dest.as_uri())
+
+    assert dest.read_text() == TEST_CONTENT
+    assert os.path.samefile(result.path, dest)
+
+
+def test_from_local_sync_with_file_uri_destination_hashed(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest = tmp_path / "destination.txt"
+
+    result = File.from_local_sync(
+        str(local_path), dest.as_uri(), hash_method=HashlibAccumulator.from_hash_name("sha256")
+    )
+
+    assert dest.read_text() == TEST_CONTENT
+    assert result.hash == TEST_SHA256
+
+
+def test_from_local_sync_with_percent_encoded_file_uri_destination(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest_dir = tmp_path / "my dir"
+    dest_dir.mkdir()
+    dest = dest_dir / "destination.txt"
+    assert "%20" in dest.as_uri()
+
+    result = File.from_local_sync(str(local_path), dest.as_uri())
+
+    assert dest.read_text() == TEST_CONTENT
+    assert os.path.samefile(result.path, dest)
 
 
 @pytest.mark.sandbox
@@ -464,7 +519,100 @@ async def test_download_file_with_no_local_target_local(tmp_path, ctx_with_test_
     assert downloaded_path.endswith(suffix)
 
 
+@pytest.mark.asyncio
+async def test_download_local_file_with_no_target_skips_copy(tmp_path):
+    """A file already on the local filesystem (e.g. a volume mount) is returned as-is, not copied."""
+    local_file = tmp_path / "data.bin"
+    local_file.write_bytes(os.urandom(100))
+    file = File(path=str(local_file))
+
+    with patch("flyte.io._file.aiofiles.open") as mock_open:
+        assert await file.download() == str(local_file)
+        assert await file.download(str(local_file)) == str(local_file)
+    mock_open.assert_not_called()
+
+    with patch("flyte.io._file.shutil.copy2") as mock_copy:
+        assert file.download_sync() == str(local_file)
+        assert file.download_sync(local_file) == str(local_file)
+    mock_copy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_download_local_file_to_other_path_still_copies(tmp_path):
+    """An explicit, different target path still gets a copy of a local file."""
+    local_file = tmp_path / "data.bin"
+    local_file.write_bytes(os.urandom(100))
+    file = File(path=str(local_file))
+
+    async_target = tmp_path / "out" / "async.bin"
+    assert await file.download(str(async_target)) == str(async_target)
+    assert filecmp.cmp(local_file, async_target, shallow=False)
+
+    sync_target = tmp_path / "out" / "sync.bin"
+    assert file.download_sync(str(sync_target)) == str(sync_target)
+    assert filecmp.cmp(local_file, sync_target, shallow=False)
+
+
 # Tests for lazy_uploader functionality
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    [
+        ("report.html", "text/html"),
+        ("chart.png", "image/png"),
+        ("data.csv", "text/csv"),
+        ("model.bin", "application/octet-stream"),
+        ("weights", None),  # no extension -> let the object store decide
+        ("report.html.gz", None),  # encoding: text/html would mis-serve the compressed bytes
+    ],
+)
+def test_guess_content_type(name, expected):
+    assert guess_content_type(name) == expected
+
+
+def test_guess_content_type_consistent():
+    """Office registers .csv as Excel in the Windows registry.
+    This makes sure guess_content_type is not affected by it."""
+    with patch("mimetypes.guess_type", return_value=("application/vnd.ms-excel", None)):
+        assert guess_content_type("data.csv") == "text/csv"
+
+
+def test_guess_content_type_falls_back_for_unknown_extension():
+    """Extensions missing from Python's built-in table (e.g. `.webp` before Python 3.13)
+    still get a type from the OS lookup. A made-up extension is used so the test
+    takes the fallback path on every Python version."""
+    with patch("mimetypes.guess_type", return_value=("application/x-flyte-test", None)):
+        assert guess_content_type("file.flytetest") == "application/x-flyte-test"
+
+
+@pytest.mark.asyncio
+async def test_lazy_uploader_sends_content_type():
+    """Without a Content-Type the object is stored as binary/octet-stream and a browser
+    downloads its presigned URL instead of rendering it. That also used to clobber an
+    artifact card: uploads are keyed by md5 + filename, so publishing one html file as both
+    the artifact value and its card writes the same object twice, and the untyped write won."""
+    flyte.init()
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        local_path = os.path.join(temp_dir, "report.html")
+        with open(local_path, "w") as f:  # noqa: ASYNC230
+            f.write("<h1>report</h1>")
+
+        captured = {}
+
+        async def fake_upload(fp, **kwargs):
+            captured.update(kwargs)
+            return "md5", "s3://bucket/report.html"
+
+        file = await File.from_local(local_path)
+        with (
+            patch("flyte._run._get_main_run_mode", return_value="remote"),
+            patch("flyte.remote.upload_file.aio", side_effect=fake_upload),
+        ):
+            await file.lazy_uploader()
+
+        assert captured["content_type"] == "text/html"
 
 
 @pytest.mark.asyncio
@@ -588,6 +736,25 @@ def test_download_sync_delegates_to_fs_get(tmp_path):
     assert result == local_target
 
 
+@pytest.mark.parametrize("trailing_sep", [True, False])
+def test_download_sync_remote_to_directory(tmp_path, trailing_sep):
+    """download_sync into a directory should return the path of the file inside it, like download()."""
+    flyte.init()
+
+    mock_fs = MagicMock()
+    mock_fs.protocol = ("s3",)
+
+    remote_file = File(path="s3://bucket/large_file.bin")
+    local_target = str(tmp_path) + (os.sep if trailing_sep else "")
+    expected = str(tmp_path / "large_file.bin")
+
+    with patch("flyte.storage.get_underlying_filesystem", return_value=mock_fs):
+        result = remote_file.download_sync(local_target)
+
+    mock_fs.get.assert_called_once_with("s3://bucket/large_file.bin", expected)
+    assert result == expected
+
+
 def test_from_local_sync_with_hash_local_files():
     """from_local_sync with hash should compute hash via chunked HashingWriter on local files."""
     flyte.init()
@@ -610,79 +777,144 @@ def test_from_local_sync_with_hash_local_files():
 
 
 def test_from_local_sync_remote_no_hash(tmp_path):
-    """from_local_sync should use chunked copyfileobj when uploading to remote without hash."""
+    """from_local_sync should upload through the obstore-aware storage.put (auto-sized multipart parts)."""
     flyte.init()
 
     local_file = tmp_path / "source.bin"
     local_file.write_bytes(b"test data")
 
-    written_data = bytearray()
-    mock_dst = MagicMock()
-    mock_dst.write.side_effect = written_data.extend
-
-    mock_fs = MagicMock()
-    mock_fs.protocol = ("s3",)
-    mock_fs.open.return_value.__enter__ = MagicMock(return_value=mock_dst)
-    mock_fs.open.return_value.__exit__ = MagicMock(return_value=False)
-
-    with patch("flyte.storage.get_underlying_filesystem", return_value=mock_fs):
-        with patch("fsspec.utils.get_protocol", return_value="s3"):
-            result = File.from_local_sync(str(local_file), "s3://bucket/dest.bin")
+    mock_put = AsyncMock(return_value="s3://bucket/dest.bin")
+    with patch("flyte.storage.put", mock_put):
+        result = File.from_local_sync(str(local_file), "s3://bucket/dest.bin")
 
     assert result.path == "s3://bucket/dest.bin"
     assert result.hash is None
-    assert bytes(written_data) == b"test data"
+    mock_put.assert_awaited_once_with(str(local_file), "s3://bucket/dest.bin", chunk_size=None, max_concurrency=None)
+
+
+def _capturing_put_stream(written: bytearray, captured: dict):
+    """Fake storage.put_stream that drains the async iterable (so hashing runs) and records kwargs."""
+
+    async def _put_stream(data_iterable, *, to_path, **kwargs):
+        async for chunk in data_iterable:
+            written.extend(chunk)
+        captured.update(kwargs)
+        return to_path
+
+    return _put_stream
 
 
 def test_from_local_sync_remote_with_hash(tmp_path):
-    """from_local_sync should compute hash via chunked HashingWriter when uploading to remote."""
+    """from_local_sync should stream through storage.put_stream with a size_hint while hashing."""
     flyte.init()
 
     local_file = tmp_path / "source.txt"
     local_file.write_text(TEST_CONTENT)
 
     written_data = bytearray()
-    mock_dst = MagicMock()
-    mock_dst.write.side_effect = written_data.extend
-
-    mock_fs = MagicMock()
-    mock_fs.protocol = ("s3",)
-    mock_fs.open.return_value.__enter__ = MagicMock(return_value=mock_dst)
-    mock_fs.open.return_value.__exit__ = MagicMock(return_value=False)
-
+    captured: dict = {}
     acc = HashlibAccumulator.from_hash_name("sha256")
 
-    with patch("flyte.storage.get_underlying_filesystem", return_value=mock_fs):
-        with patch("fsspec.utils.get_protocol", return_value="s3"):
-            result = File.from_local_sync(str(local_file), "s3://bucket/dest.txt", hash_method=acc)
+    with patch("flyte.storage.put_stream", _capturing_put_stream(written_data, captured)):
+        result = File.from_local_sync(str(local_file), "s3://bucket/dest.txt", hash_method=acc)
 
     assert result.path == "s3://bucket/dest.txt"
     assert result.hash == TEST_SHA256
     assert bytes(written_data).decode("utf-8") == TEST_CONTENT
+    assert captured["size_hint"] == local_file.stat().st_size
 
 
 def test_from_local_sync_remote_with_precomputed_hash(tmp_path):
-    """from_local_sync with PrecomputedValue should skip hash computation and use the given value."""
+    """from_local_sync with PrecomputedValue should skip hash computation and use storage.put."""
     flyte.init()
 
     local_file = tmp_path / "source.bin"
     local_file.write_bytes(b"some data")
 
-    written_data = bytearray()
-    mock_dst = MagicMock()
-    mock_dst.write.side_effect = written_data.extend
-
-    mock_fs = MagicMock()
-    mock_fs.protocol = ("s3",)
-    mock_fs.open.return_value.__enter__ = MagicMock(return_value=mock_dst)
-    mock_fs.open.return_value.__exit__ = MagicMock(return_value=False)
-
     precomputed = PrecomputedValue("my-precomputed-hash")
 
-    with patch("flyte.storage.get_underlying_filesystem", return_value=mock_fs):
-        with patch("fsspec.utils.get_protocol", return_value="s3"):
-            result = File.from_local_sync(str(local_file), "s3://bucket/dest.bin", hash_method=precomputed)
+    mock_put = AsyncMock(return_value="s3://bucket/dest.bin")
+    with patch("flyte.storage.put", mock_put):
+        result = File.from_local_sync(str(local_file), "s3://bucket/dest.bin", hash_method=precomputed)
 
     assert result.path == "s3://bucket/dest.bin"
     assert result.hash == "my-precomputed-hash"
-    assert bytes(written_data) == b"some data"
+    mock_put.assert_awaited_once_with(str(local_file), "s3://bucket/dest.bin", chunk_size=None, max_concurrency=None)
+
+
+@pytest.mark.asyncio
+async def test_from_local_remote_with_hash_passes_size_hint(tmp_path):
+    """Async from_local with a HashMethod should stream via put_stream with the file size as size_hint."""
+    flyte.init()
+
+    local_file = tmp_path / "source.txt"
+    local_file.write_text(TEST_CONTENT)
+
+    written_data = bytearray()
+    captured: dict = {}
+    acc = HashlibAccumulator.from_hash_name("sha256")
+
+    with patch("flyte.storage.put_stream", _capturing_put_stream(written_data, captured)):
+        result = await File.from_local(str(local_file), "s3://bucket/dest.txt", hash_method=acc)
+
+    assert result.path == "s3://bucket/dest.txt"
+    assert result.hash == TEST_SHA256
+    assert bytes(written_data).decode("utf-8") == TEST_CONTENT
+    assert captured["size_hint"] == local_file.stat().st_size
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+async def test_from_local_forwards_chunk_size_and_concurrency(tmp_path, sync):
+    """from_local / from_local_sync pass the multipart knobs to storage.put (unhashed uploads)."""
+    await flyte.init.aio()
+
+    local_file = tmp_path / "source.bin"
+    local_file.write_bytes(b"test data")
+
+    mock_put = AsyncMock(return_value="s3://bucket/dest.bin")
+    with patch("flyte.storage.put", mock_put):
+        if sync:
+            await asyncio.to_thread(
+                File.from_local_sync,
+                str(local_file),
+                "s3://bucket/dest.bin",
+                chunk_size=64 * 2**20,
+                max_concurrency=4,
+            )
+        else:
+            await File.from_local(str(local_file), "s3://bucket/dest.bin", chunk_size=64 * 2**20, max_concurrency=4)
+
+    mock_put.assert_awaited_once_with(str(local_file), "s3://bucket/dest.bin", chunk_size=64 * 2**20, max_concurrency=4)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True])
+async def test_from_local_with_hash_forwards_chunk_size_and_concurrency(tmp_path, sync):
+    """from_local / from_local_sync pass the multipart knobs to storage.put_stream (hashed uploads)."""
+    await flyte.init.aio()
+
+    local_file = tmp_path / "source.txt"
+    local_file.write_text(TEST_CONTENT)
+
+    captured: dict = {}
+    acc = HashlibAccumulator.from_hash_name("sha256")
+
+    with patch("flyte.storage.put_stream", _capturing_put_stream(bytearray(), captured)):
+        if sync:
+            result = await asyncio.to_thread(
+                File.from_local_sync,
+                str(local_file),
+                "s3://bucket/dest.txt",
+                hash_method=acc,
+                chunk_size=64 * 2**20,
+                max_concurrency=4,
+            )
+        else:
+            result = await File.from_local(
+                str(local_file), "s3://bucket/dest.txt", hash_method=acc, chunk_size=64 * 2**20, max_concurrency=4
+            )
+
+    assert result.hash == TEST_SHA256
+    assert captured["chunk_size"] == 64 * 2**20
+    assert captured["max_concurrency"] == 4

@@ -1,3 +1,4 @@
+import contextlib
 import datetime
 from unittest.mock import MagicMock, patch
 
@@ -287,8 +288,8 @@ class TestBootstrapSslFromServer:
         mock_conn.get_peer_cert_chain.return_value = [fake_cert_1, fake_cert_2]
 
         with (
-            patch(f"{_SESSION_MOD}.SSL") as mock_ssl,
-            patch(f"{_SESSION_MOD}.crypto") as mock_crypto,
+            patch("OpenSSL.SSL") as mock_ssl,
+            patch("OpenSSL.crypto") as mock_crypto,
             patch(f"{_SESSION_MOD}.socket") as mock_socket,
         ):
             mock_ssl.Connection.return_value = mock_conn
@@ -308,8 +309,8 @@ class TestBootstrapSslFromServer:
         mock_conn.get_peer_cert_chain.return_value = [MagicMock()]
 
         with (
-            patch(f"{_SESSION_MOD}.SSL") as mock_ssl,
-            patch(f"{_SESSION_MOD}.crypto") as mock_crypto,
+            patch("OpenSSL.SSL") as mock_ssl,
+            patch("OpenSSL.crypto") as mock_crypto,
             patch(f"{_SESSION_MOD}.socket") as mock_socket,
         ):
             mock_ssl.Connection.return_value = mock_conn
@@ -326,8 +327,8 @@ class TestBootstrapSslFromServer:
         mock_conn.get_peer_cert_chain.return_value = []
 
         with (
-            patch(f"{_SESSION_MOD}.SSL") as mock_ssl,
-            patch(f"{_SESSION_MOD}.crypto"),
+            patch("OpenSSL.SSL") as mock_ssl,
+            patch("OpenSSL.crypto"),
             patch(f"{_SESSION_MOD}.socket"),
         ):
             mock_ssl.Connection.return_value = mock_conn
@@ -343,8 +344,8 @@ class TestBootstrapSslFromServer:
         mock_sock = MagicMock()
 
         with (
-            patch(f"{_SESSION_MOD}.SSL") as mock_ssl,
-            patch(f"{_SESSION_MOD}.crypto") as mock_crypto,
+            patch("OpenSSL.SSL") as mock_ssl,
+            patch("OpenSSL.crypto") as mock_crypto,
             patch(f"{_SESSION_MOD}.socket") as mock_socket,
         ):
             mock_socket.create_connection.return_value = mock_sock
@@ -357,13 +358,48 @@ class TestBootstrapSslFromServer:
         mock_sock.settimeout.assert_called_once_with(None)
         mock_conn.close.assert_called_once()
 
+    def test_dns_failure_raises_initialization_error(self):
+        """FLYTE-SDK-6Z: a bare socket.gaierror escaped `flyte deploy` naming
+        neither the endpoint nor the cause."""
+        import socket as real_socket
+
+        from flyte.errors import InitializationError
+
+        with (
+            patch("OpenSSL.SSL"),
+            patch("OpenSSL.crypto"),
+            patch(f"{_SESSION_MOD}.socket") as mock_socket,
+        ):
+            mock_socket.create_connection.side_effect = real_socket.gaierror(
+                8, "nodename nor servname provided, or not known"
+            )
+            with pytest.raises(InitializationError, match=r"Could not reach endpoint \[example.com:443\]"):
+                _bootstrap_ssl_from_server("https://example.com:443")
+
+    def test_connect_failure_preserves_cause(self):
+        """The original OSError stays on __cause__ so Sentry's chain walk sees it."""
+        from flyte.errors import InitializationError
+
+        original = ConnectionRefusedError(111, "Connection refused")
+        with (
+            patch("OpenSSL.SSL"),
+            patch("OpenSSL.crypto"),
+            patch(f"{_SESSION_MOD}.socket") as mock_socket,
+        ):
+            mock_socket.create_connection.side_effect = original
+            with pytest.raises(InitializationError) as exc_info:
+                _bootstrap_ssl_from_server("https://example.com:443")
+
+        assert exc_info.value.__cause__ is original
+        assert exc_info.value.kind == "user"
+
     def test_closes_socket_if_connection_setup_fails(self):
         """Socket is closed if SSL.Connection() raises before conn is set."""
         mock_sock = MagicMock()
 
         with (
-            patch(f"{_SESSION_MOD}.SSL") as mock_ssl,
-            patch(f"{_SESSION_MOD}.crypto"),
+            patch("OpenSSL.SSL") as mock_ssl,
+            patch("OpenSSL.crypto"),
             patch(f"{_SESSION_MOD}.socket") as mock_socket,
         ):
             mock_socket.create_connection.return_value = mock_sock
@@ -372,6 +408,73 @@ class TestBootstrapSslFromServer:
                 _bootstrap_ssl_from_server("https://example.com:443")
 
         mock_sock.close.assert_called_once()
+
+
+class TestPyOpenSSLImportFailure:
+    """A pyOpenSSL/cryptography version mismatch must not take down unrelated commands.
+
+    pyOpenSSL binds names out of the cryptography C bindings at class-body time, so an
+    incompatible pair fails during import with `AttributeError: module 'lib' has no
+    attribute 'GEN_EMAIL'` (FLYTE-SDK-7T) instead of a clean ImportError.
+    """
+
+    _BOOM_MESSAGE = "module 'lib' has no attribute 'GEN_EMAIL'"
+
+    @contextlib.contextmanager
+    def _broken_pyopenssl(self):
+        """Make `import OpenSSL` raise the way a mismatched pyOpenSSL/cryptography pair does."""
+        import builtins
+
+        boom = AttributeError(self._BOOM_MESSAGE)
+        real_import = builtins.__import__
+
+        def fake_import(name, *args, **kwargs):
+            if name == "OpenSSL":
+                raise boom
+            return real_import(name, *args, **kwargs)
+
+        with patch.object(builtins, "__import__", fake_import):
+            yield boom
+
+    def test_module_does_not_import_pyopenssl(self):
+        """Importing the session module is what `flyte deploy` does; it must not touch pyOpenSSL."""
+        import subprocess
+        import sys
+
+        code = f"import sys, {_SESSION_MOD}; assert 'OpenSSL' not in sys.modules"
+        subprocess.run([sys.executable, "-c", code], check=True)
+
+    def test_bootstrap_reports_broken_pyopenssl_as_user_error(self):
+        from flyte.errors import InitializationError
+
+        with self._broken_pyopenssl() as boom, patch(f"{_SESSION_MOD}.socket") as mock_socket:
+            with pytest.raises(InitializationError) as exc_info:
+                _bootstrap_ssl_from_server("https://example.com:443")
+
+        # Raised before any connection is attempted -- nothing to clean up.
+        mock_socket.create_connection.assert_not_called()
+
+        err = exc_info.value
+        assert err.kind == "user"
+        assert err.__cause__ is boom
+        message = str(err)
+        assert "pyOpenSSL" in message
+        assert "cryptography" in message
+        assert self._BOOM_MESSAGE in message
+
+    def test_broken_pyopenssl_error_is_not_reported_to_sentry(self):
+        """The point of the conversion: a broken install is the environment, not a bug."""
+        from unittest import mock as _mock
+
+        from flyte import _sentry
+        from flyte.errors import InitializationError
+
+        with self._broken_pyopenssl(), pytest.raises(InitializationError) as exc_info:
+            _bootstrap_ssl_from_server("https://example.com:443")
+
+        with _mock.patch.object(_sentry, "init") as init_mock:
+            _sentry.capture_exception(exc_info.value)
+        init_mock.assert_not_called()
 
 
 class TestClientSetSessionConfig:
@@ -392,3 +495,100 @@ class TestClientSetSessionConfig:
         assert cfg.endpoint == "https://example.com"
         assert cfg.interceptors == ("a",)
         assert cfg.http_client == "fake"
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=["auth1"])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_retry_interceptors_wrap_auth_interceptors(mock_get_session, mock_proxy, mock_auth):
+    """Retry must be outside auth so a transient failure while refreshing credentials is retried."""
+    from flyte.remote._client.auth._interceptors.retry import RetryServerStreamInterceptor, RetryUnaryInterceptor
+
+    mock_get_session.return_value = MagicMock()
+    result = await create_session_config("example.com:443", insecure=False, rpc_retries=3)
+    interceptors = list(result.interceptors)
+
+    auth_idx = interceptors.index("auth1")
+    retry_idx = [
+        i for i, x in enumerate(interceptors) if isinstance(x, (RetryUnaryInterceptor, RetryServerStreamInterceptor))
+    ]
+    assert len(retry_idx) == 2
+    assert all(i < auth_idx for i in retry_idx)
+
+
+def _make_api_key(endpoint: str, client_id: str = "example-app", client_secret: str = "not-a-real-secret") -> str:
+    """Encode a made-up API key in the layout `decode_api_key` reads: endpoint:client_id:client_secret:org.
+
+    `decode_api_key` splits on the first three colons, so the endpoint is a bare host.
+    """
+    import base64
+
+    return base64.b64encode(f"{endpoint}:{client_id}:{client_secret}:example-org".encode()).decode()
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_explicit_endpoint_wins_over_api_key_endpoint(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+    api_key = _make_api_key("cp.example.com")
+
+    result = await create_session_config("dns:///dp.example.com:443", api_key, insecure=False)
+
+    assert result.endpoint == "https://dp.example.com:443"
+    assert result.api_key == api_key
+    assert result.auth_kwargs["auth_type"] == "ClientSecret"
+    assert result.auth_kwargs["client_id"] == "example-app"
+    assert result.auth_kwargs["client_secret"] == "not-a-real-secret"
+    assert result.auth_kwargs["client_credentials_secret"] == "not-a-real-secret"
+    # The key's credentials are issued by the key's endpoint, so auth goes there.
+    mock_auth.assert_called_once()
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://cp.example.com"
+    assert mock_auth.call_args.kwargs["auth_type"] == "ClientSecret"
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_explicit_auth_endpoint_wins_over_api_key_endpoint(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+    api_key = _make_api_key("cp.example.com")
+
+    result = await create_session_config(
+        "dns:///dp.example.com:443", api_key, insecure=False, auth_endpoint="https://auth.example.com"
+    )
+
+    assert result.endpoint == "https://dp.example.com:443"
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://auth.example.com"
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_api_key_alone_supplies_endpoint(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+    api_key = _make_api_key("cp.example.com")
+
+    result = await create_session_config(None, api_key, insecure=False)
+
+    assert result.endpoint == "https://cp.example.com"
+    assert result.auth_kwargs["auth_type"] == "ClientSecret"
+    assert result.auth_kwargs["client_id"] == "example-app"
+    mock_auth.assert_called_once()
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://cp.example.com"
+
+
+@pytest.mark.asyncio
+@patch("flyte.remote._client.auth._session.create_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.create_proxy_auth_interceptors", return_value=[])
+@patch("flyte.remote._client.auth._session.get_async_session")
+async def test_auth_endpoint_defaults_to_endpoint_without_api_key(mock_get_session, mock_proxy, mock_auth):
+    mock_get_session.return_value = MagicMock()
+
+    await create_session_config("dns:///dp.example.com:443", insecure=False)
+
+    assert mock_auth.call_args.kwargs["endpoint"] == "https://dp.example.com:443"

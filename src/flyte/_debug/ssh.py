@@ -1,34 +1,40 @@
 """SSH-into-task debug over WebSocket.
 
-Pod-side counterpart to ``_debug/vscode.py``. Instead of a browser code-server
+Pod-side counterpart to `_debug/vscode.py`. Instead of a browser code-server
 this starts an in-process SSH server (asyncssh) bound to loopback and a small
 in-process server on the debug port the dataplane already routes to (:6060) that
 (a) answers the cluster's code-server HTTP readiness probe with 200 so the pod
 goes Ready, and (b) terminates incoming WebSockets and bridges them to the local
 SSH server.
 
-```
+```text
 desktop ssh -> ws stdio proxy (ProxyCommand) -> wss:// -> Cloudflare
    -> Envoy (per-pod :6060 route) -> pod: ws bridge -> 127.0.0.1:2222 asyncssh
 ```
 
-We use asyncssh (a pure-Python SSH server) rather than the system ``sshd``
-binary because the default task image runs as the non-root ``flyte`` user with a
-root-owned venv — so neither ``apt-get install openssh-server`` nor the binary
-is available at runtime. asyncssh is a flyte dependency (pure-Python, ~370 KB,
-its only requirement ``cryptography`` already ships via pyOpenSSL), so it's
-always present in the image with no runtime install. The ``import asyncssh`` is
-kept local to the server methods (not module-level), so importing this module —
-e.g. for the ``WsBridge`` — doesn't pull asyncssh; only actually starting the
-ssh debug server does.
+We use asyncssh (a pure-Python SSH server) rather than the system `sshd`
+binary because the default task image runs as the non-root `flyte` user with a
+root-owned venv — so neither `apt-get install openssh-server` nor the binary
+is available at runtime. asyncssh is pure-Python (~370 KB, its only
+requirement `cryptography` already ships via pyOpenSSL) but is an optional
+dependency — the `flyte[ssh]` extra — because its license (EPL-2.0 OR
+GPL-2.0-or-later) is blocked by some users' policies. The default image
+installs it, so ssh debug works there with no runtime install. On an image
+without it, `_start_ssh_server` installs it for the session into the debug
+scratch dir (the venv may be root-owned, the scratch dir is the user's) and
+adds that to `sys.path`, so ssh debug keeps working on any image that can reach
+a package index; `flyte[ssh]` in the image skips the install. The
+`import asyncssh` is kept local to the server methods (not
+module-level), so importing this module — e.g. for the `WsBridge` — doesn't
+pull asyncssh; only actually starting the ssh debug server does.
 
-We terminate the WebSocket in-process (rather than running ``wstunnel server``)
-because the dataplane rewrites the request path to ``/?target_port=6060``, which
+We terminate the WebSocket in-process (rather than running `wstunnel server`)
+because the dataplane rewrites the request path to `/?target_port=6060`, which
 would clobber wstunnel's path-encoded tunnel addressing. The matching client is
-``flyteplugins.union.remote._ws_proxy`` (a standard-WebSocket stdio proxy).
+`flyteplugins.union.remote._ws_proxy` (a standard-WebSocket stdio proxy).
 
-Triggered by the ``_F_E_SSH`` env var (parallel to ``_F_E_VS``); the user's
-public key arrives via ``_F_SSH_PK``. See ``prds/ssh-debug-wstunnel.md``.
+Triggered by the `_F_E_SSH` env var (parallel to `_F_E_VS`); the user's
+public key arrives via `_F_SSH_PK`. See `prds/ssh-debug-wstunnel.md`.
 """
 
 import asyncio
@@ -66,6 +72,74 @@ from flyte._logging import logger
 _MAX_WS_FRAME = 64 * 1024 * 1024
 
 
+_ASYNCSSH_HINT = 'Add it to the task image with `.with_pip_packages("flyte[ssh]")`.'
+
+
+def _asyncssh_importable() -> bool:
+    import importlib
+
+    importlib.invalidate_caches()
+    try:
+        import asyncssh  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _asyncssh_install_command(target: Path) -> Optional[list]:
+    """`uv pip install` (or pip) of flyte's `ssh` extra into *target*, or None when neither installer is around.
+
+    `--no-deps`: asyncssh's requirements (`cryptography`, `typing_extensions`) are already flyte's, and resolving
+    them again into *target* would shadow the copies the process may already have imported.
+    """
+    from flyte._image import _ssh_extra_requirements
+
+    requirements = list(_ssh_extra_requirements() or ("asyncssh",))
+    uv = shutil.which("uv")
+    if uv:
+        return [uv, "pip", "install", "--python", sys.executable, "--target", str(target), "--no-deps", *requirements]
+    import importlib.util
+
+    if importlib.util.find_spec("pip") is not None:
+        return [sys.executable, "-m", "pip", "install", "--target", str(target), "--no-deps", *requirements]
+    return None
+
+
+async def _ensure_asyncssh(scratch_dir: Path = SSH_DEBUG_DIR) -> None:
+    """Make asyncssh importable, installing it for this session when the image doesn't have it.
+
+    asyncssh is the optional `flyte[ssh]` extra. Images that don't carry it (a custom base with plain `flyte`)
+    get it installed with `--target` into the scratch dir, which is appended to `sys.path` so the image's own
+    packages still win. Fails with an install hint when it can't be installed (no installer, no index access).
+    """
+    if _asyncssh_importable():
+        return
+    target = Path(scratch_dir) / "site-packages"
+    if str(target) not in sys.path:
+        sys.path.append(str(target))
+    if _asyncssh_importable():  # installed by an earlier session in this pod
+        return
+    cmd = _asyncssh_install_command(target)
+    if cmd is None:
+        raise ImportError(
+            "asyncssh is required for SSH debugging, and neither uv nor pip is available to install it. "
+            + _ASYNCSSH_HINT
+        )
+    logger.warning(
+        f"asyncssh is not in the task image; installing it into {target} for this debug session. "
+        "Add `flyte[ssh]` to the image to skip this."
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    out, _ = await proc.communicate()
+    if proc.returncode != 0 or not _asyncssh_importable():
+        output = out.decode(errors="replace").strip()
+        raise ImportError(
+            f"asyncssh is required for SSH debugging and installing it failed: {output}\n{_ASYNCSSH_HINT}"
+        )
+    logger.info(f"Installed asyncssh into {target}.")
+
+
 def _get_pubkey() -> str:
     """Read the authorized public key from the environment."""
     pubkey = os.getenv(FLYTE_SSH_PUBKEY_KEY)
@@ -88,16 +162,27 @@ def _get_ssh_user() -> str:
         return DEFAULT_SSH_USER
 
 
-def _build_forwarding_server():
-    """An ``SSHServer`` subclass that permits client-initiated TCP forwarding.
+def _is_login_shell(shell: str) -> bool:
+    """Whether *shell* can actually host a session.
 
-    VS Code Remote-SSH opens a dynamic SOCKS forward (``ssh -D``) over the
-    connection to reach its in-pod server. asyncssh rejects ``direct-tcpip``
-    channels by default, which surfaces client-side as ``channel open failed:
-    Connection refused`` / ``Failed to set up socket for dynamic port forward …
-    TCP port forwarding may be disabled``. Returning ``True`` from
-    ``connection_requested`` makes asyncssh open the forwarded connection itself
-    — the equivalent of OpenSSH's ``AllowTcpForwarding yes``. Safe here: a
+    Images that run as a non-root uid without a passwd entry often synthesize one at
+    container start with a no-login shell — e.g. Apache Spark's `entrypoint.sh` appends
+    `<uid>:x:<uid>:0:anonymous uid:/opt/spark:/bin/false`. Seeding `SHELL` from that
+    would exec `/bin/false -c <cmd>` for every session: exit 1, no output.
+    """
+    return os.path.basename(shell) not in ("false", "nologin", "true") and os.access(shell, os.X_OK)
+
+
+def _build_forwarding_server():
+    """An `SSHServer` subclass that permits client-initiated TCP forwarding.
+
+    VS Code Remote-SSH opens a dynamic SOCKS forward (`ssh -D`) over the
+    connection to reach its in-pod server. asyncssh rejects `direct-tcpip`
+    channels by default, which surfaces client-side as `channel open failed:
+    Connection refused` / `Failed to set up socket for dynamic port forward …
+    TCP port forwarding may be disabled`. Returning `True` from
+    `connection_requested` makes asyncssh open the forwarded connection itself
+    — the equivalent of OpenSSH's `AllowTcpForwarding yes`. Safe here: a
     single-tenant debug pod with sshd on loopback behind authenticated ingress.
 
     Built lazily so importing this module doesn't import asyncssh.
@@ -114,11 +199,11 @@ def _build_forwarding_server():
 class SshServer:
     """In-process asyncssh server: generate keys, authorize the user, serve shells.
 
-    Replaces a system ``sshd`` subprocess. Binds to loopback only; reachable
+    Replaces a system `sshd` subprocess. Binds to loopback only; reachable
     solely via the WebSocket bridge. Each session spawns the container's login
-    shell (or runs an ``ssh host <cmd>`` exec), with a PTY when the client asks
+    shell (or runs an `ssh host <cmd>` exec), with a PTY when the client asks
     for one. SFTP is handled by asyncssh's filesystem server so VS Code
-    Remote-SSH (and ``scp``) work.
+    Remote-SSH (and `scp`) work.
     """
 
     def __init__(
@@ -183,7 +268,7 @@ class SshServer:
         )
 
     async def _handle_session(self, process) -> None:
-        """Run one SSH session: a PTY login shell, or an ``ssh host <cmd>`` exec."""
+        """Run one SSH session: a PTY login shell, or an `ssh host <cmd>` exec."""
         import asyncssh
 
         try:
@@ -202,9 +287,12 @@ class SshServer:
                 if pw.pw_dir:
                     env["HOME"] = pw.pw_dir
                 env["USER"] = env["LOGNAME"] = pw.pw_name
-                if pw.pw_shell:
+                if pw.pw_shell and _is_login_shell(pw.pw_shell):
                     env.setdefault("SHELL", pw.pw_shell)
-            shell = env.get("SHELL") or shutil.which("bash") or "/bin/bash"
+            shell = env.get("SHELL")
+            if not shell or not _is_login_shell(shell):
+                shell = shutil.which("bash") or shutil.which("sh") or "/bin/sh"
+                env["SHELL"] = shell
             argv = [shell, "-c", command] if command else [shell, "-l"]
             if term:
                 env["TERM"] = term
@@ -302,7 +390,7 @@ class SshServer:
         process.exit(rc if rc is not None and rc >= 0 else 1)
 
     async def _run_pipe(self, process, argv, env) -> None:
-        """No PTY (typical for ``ssh host <cmd>`` / VS Code exec): pipe std streams."""
+        """No PTY (typical for `ssh host <cmd>` / VS Code exec): pipe std streams."""
         from asyncio.subprocess import PIPE
 
         import asyncssh
@@ -374,12 +462,12 @@ def _write_debug_helpers(ctx) -> Optional[str]:
     task body runs — so you attach a shell to a live pod and launch the task
     yourself. This writes:
 
-    - ``.vscode/launch.json`` (reused from the code-server path) so VS Code
+    - `.vscode/launch.json` (reused from the code-server path) so VS Code
       Remote-SSH can run "Interactive Debugging" with the exact entrypoint args.
-    - ``flyte-debug-task.sh`` — the same entrypoint under ``python -m pdb`` for a
+    - `flyte-debug-task.sh` — the same entrypoint under `python -m pdb` for a
       plain terminal debugger.
 
-    Returns the path to the pdb helper script, or ``None`` if ctx is unavailable.
+    Returns the path to the pdb helper script, or `None` if ctx is unavailable.
     """
     if ctx is None:
         return None
@@ -524,10 +612,10 @@ class WsBridge:
       1. Plain HTTP GET (the cluster's code-server readiness probe) -> 200, so the
          pod goes Ready and the dataplane actually routes to it (else 503).
       2. WebSocket upgrade -> complete the handshake and bridge the WS payload to
-         the local sshd at ``sshd_host:sshd_port``.
+         the local sshd at `sshd_host:sshd_port`.
 
-    We terminate the WebSocket here (rather than running ``wstunnel server``)
-    because the dataplane rewrites the request path to ``/?target_port=6060``,
+    We terminate the WebSocket here (rather than running `wstunnel server`)
+    because the dataplane rewrites the request path to `/?target_port=6060`,
     which clobbers wstunnel's path-encoded tunnel addressing. A raw WS bridge
     ignores the path entirely, so it survives the rewrite. The client side uses
     any standard WS tunnel (e.g. websocat, or the bundled stdio proxy).
@@ -632,7 +720,7 @@ async def _prepare_workspace(ctx) -> Optional[str]:
     """Download+extract the task code bundle and make login shells start there.
 
     The ssh server blocks the entrypoint *before* the normal code-bundle download
-    runs, so — exactly like ``_start_vscode_server`` — we fetch it here. Otherwise
+    runs, so — exactly like `_start_vscode_server` — we fetch it here. Otherwise
     you ssh in and the task code isn't on disk. Returns the absolute code dir.
     """
     if ctx is None:
@@ -667,9 +755,10 @@ def _write_login_cd_hook(code_dir: str):
 async def _start_ssh_server(ctx=None):
     """Start the asyncssh server + the in-process WS bridge, then block until uptime/death.
 
-    ``ctx`` carries the runtime args (code bundle, dest, version) used to stage
+    `ctx` carries the runtime args (code bundle, dest, version) used to stage
     the workspace and the debug helpers.
     """
+    await _ensure_asyncssh()
     server = SshServer(_get_pubkey(), user=_get_ssh_user())
 
     # Stage the task code (the entrypoint is blocked here before the normal
