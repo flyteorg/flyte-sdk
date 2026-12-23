@@ -22,6 +22,7 @@ reserved for flyteplugins-union.
 from __future__ import annotations
 
 import asyncio
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import rich_click as click
@@ -138,7 +139,7 @@ def _peek_declared_args(args: Sequence[str], declared_params: List[click.Paramet
     return ctx.params, list(ctx.args)
 
 
-class RerunCommand(click.RichCommand):
+class RerunCommand(common.BoolFlagValueHintMixin, click.RichCommand):
     """`flyte rerun`, with an option per input of the source run's task.
 
     Those inputs come from the platform rather than from local code, so they can only be
@@ -336,8 +337,12 @@ async def _execute(
             **new_inputs,
         )
     except Exception as e:
-        console.print(f"[red]✕ {'Recovery' if recover else 'Re-run'} failed:[/red] {e}")
-        return
+        console.print(
+            common.get_panel(
+                "Exception", f"[red]✕ {'Recovery' if recover else 'Re-run'} failed:[/red] {e}", config.output_format
+            )
+        )
+        sys.exit(1)
 
     if config.output_format in ("json", "table-simple"):
         run_info = f"Created Run: {result.name}"

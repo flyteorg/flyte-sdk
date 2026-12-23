@@ -4,9 +4,11 @@ import asyncio
 import concurrent.futures
 import os
 import threading
+import uuid
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, Awaitable, DefaultDict, Tuple, TypeVar, cast
@@ -19,9 +21,9 @@ import flyte.errors
 import flyte.storage as storage
 from flyte._code_bundle import build_pkl_bundle
 from flyte._context import internal_ctx
-from flyte._internal.controllers import TaskCallSequencer, TraceInfo
+from flyte._internal.controllers import TraceInfo
 from flyte._internal.controllers.remote._action import Action
-from flyte._internal.controllers.remote._core import Controller
+from flyte._internal.controllers.remote._core import Controller, _trace_record_unconfirmed
 from flyte._internal.controllers.remote._service_protocol import ClientSet
 from flyte._internal.runtime import convert, io
 from flyte._internal.runtime.task_serde import translate_task_to_wire
@@ -29,15 +31,28 @@ from flyte._internal.runtime.types_serde import transform_native_to_typed_interf
 from flyte._logging import logger
 from flyte._metrics import Stopwatch
 from flyte._task import TaskTemplate
-from flyte._utils.helpers import _selector_policy
-from flyte.models import MAX_INLINE_IO_BYTES, ActionID, NativeInterface, SerializationContext
+from flyte._utils.helpers import _selector_policy, jittered
+from flyte.models import MAX_INLINE_IO_BYTES, ActionID, NativeInterface, SerializationContext, TaskContext
 
 if TYPE_CHECKING:
+    from flyte._internal.controllers.remote._input_overrides import ChildOverrides
     from flyte.remote._task import TaskDetails
 
 R = TypeVar("R")
 
 MAX_TRACE_BYTES = MAX_INLINE_IO_BYTES
+
+
+async def child_overrides(tctx: TaskContext, *args: Any, **kwargs: Any) -> ChildOverrides | None:
+    """What the run's fork overrides change for a child (see _input_overrides.child_overrides).
+
+    Only a fork with overrides sets the context key, so every other run skips loading the module.
+    """
+    if not (tctx.custom_context or {}).get(convert.ACTION_OVERRIDES_CONTEXT_KEY):
+        return None
+    from flyte._internal.controllers.remote import _input_overrides
+
+    return await _input_overrides.child_overrides(tctx, *args, **kwargs)
 
 
 def _trace_error_is_recoverable(err: execution_pb2.ExecutionError | None) -> bool:
@@ -107,6 +122,37 @@ async def handle_action_failure(action: Action, task_name: str) -> Exception:
     return exc
 
 
+# Reading a child's outputs is tried this many times before its failure is
+# raised as it is (a user error), for a transient object-store failure.
+OUTPUT_READ_ATTEMPTS = 3
+# The first wait between tries, doubled for each next one and jittered.
+OUTPUT_READ_BACKOFF_SEC = 0.5
+
+
+async def load_outputs_with_retries(path: str, max_bytes: int):
+    """Loads outputs, trying again after a failure that a retry can fix.
+
+    An output over `max_bytes` fails the same way every time, so it is raised
+    at once. Anything else is retried up to [`OUTPUT_READ_ATTEMPTS`] in all,
+    then raised unchanged.
+    """
+    for attempt in range(1, OUTPUT_READ_ATTEMPTS + 1):
+        try:
+            return await io.load_outputs(path, max_bytes=max_bytes)
+        except flyte.errors.InlineIOMaxBytesBreached:
+            raise
+        except Exception as e:
+            if attempt == OUTPUT_READ_ATTEMPTS:
+                raise
+            backoff = jittered(OUTPUT_READ_BACKOFF_SEC * (2 ** (attempt - 1)))
+            logger.warning(
+                f"Reading outputs at {path} failed (attempt {attempt}/{OUTPUT_READ_ATTEMPTS}), "
+                f"retrying in {backoff:.2f}s: {e}"
+            )
+            await asyncio.sleep(backoff)
+    raise AssertionError("unreachable")
+
+
 async def load_and_convert_outputs(iface: NativeInterface, realized_outputs_uri: str, max_bytes: int) -> Any:
     """
     Load outputs from the given URI and convert them to native format.
@@ -120,7 +166,7 @@ async def load_and_convert_outputs(iface: NativeInterface, realized_outputs_uri:
         The converted native outputs
     """
     outputs_file_path = io.outputs_path(realized_outputs_uri)
-    outputs = await io.load_outputs(outputs_file_path, max_bytes=max_bytes)
+    outputs = await load_outputs_with_retries(outputs_file_path, max_bytes=max_bytes)
     return await convert.convert_outputs_to_native(iface, outputs)
 
 
@@ -150,16 +196,17 @@ class RemoteController(Controller):
         self._parent_action_semaphore: DefaultDict[str, asyncio.Semaphore] = defaultdict(
             lambda: asyncio.Semaphore(default_parent_concurrency)
         )
-        self._sequencer = TaskCallSequencer()
         self._submit_loop: asyncio.AbstractEventLoop | None = None
         self._submit_thread: threading.Thread | None = None
         self._submit_init_lock = threading.Lock()
         self._pending_conditions: dict[str, Action] = {}
+        # Running sessions, by action name.
+        self._sessions: dict[str, Action] = {}
 
-    def generate_task_call_sequence(self, call_key: str, action_id: ActionID, group: str | None = None) -> int:
+    def generate_task_call_sequence(self, call_key: str, tctx: TaskContext, group: str | None = None) -> int:
         """
         Generate a task call sequence for the given call identity (task identity + inputs hash)
-        and action ID. This is used to track the number of times an identical call is made
+        and the current task context. This is used to track the number of times an identical call is made
         within an action; keying by inputs keeps sequence assignment independent of async
         scheduling order across calls with different inputs. The group is folded into the
         call key because it is folded into the action name: identical calls made from
@@ -168,9 +215,8 @@ class RemoteController(Controller):
         """
         if group:
             call_key = f"{call_key}:{group}"
-        action_key = unique_action_name(action_id)
-        seq = self._sequencer.next_seq(call_key, action_key)
-        logger.info(f"For action {action_key}, task call sequence is {seq}")
+        seq = tctx._call_counter.next(call_key)
+        logger.info(f"For action {tctx.action.name}, task call sequence is {seq}")
         return seq
 
     async def _submit(self, _task: TaskTemplate, *args, **kwargs) -> Any:
@@ -233,7 +279,7 @@ class RemoteController(Controller):
         )
         task_call_seq = self.generate_task_call_sequence(
             f"{task_identity}:{name_inputs_hash}",
-            current_action_id,
+            tctx,
             tctx.group_data.name if tctx.group_data else None,
         )
         sub_action_id, sub_action_output_path = convert.generate_sub_action_id_and_output_path(
@@ -241,12 +287,33 @@ class RemoteController(Controller):
         )
         logger.info(f"Sub action {sub_action_id} output path {sub_action_output_path}")
 
-        serialized_inputs = inputs.proto_inputs.SerializeToString(deterministic=True)
+        # The name above is computed from this pod's code and the original inputs, so that it
+        # matches an override key; everything below (stored inputs, cache key) uses the overrides.
+        # A code override makes the child run, and be serialized against, its own bundle. Only the
+        # bundle changes: the rest of the child's TaskTemplate (interface, image, resources, cache,
+        # retries) is still built from this pod's _task. The fork client rejects a changed interface.
+        proto_inputs = inputs.proto_inputs
+        overrides = await child_overrides(
+            tctx, sub_action_id.name, _task.name, proto_inputs, _task.native_interface.inputs, code_bundle
+        )
+        if overrides and overrides.code_bundle is not None:
+            task_spec = translate_task_to_wire(
+                _task, replace(new_serialization_context, code_bundle=overrides.code_bundle), task_context=tctx
+            )
+        if overrides and overrides.inputs is not None:
+            proto_inputs = overrides.inputs
+            inputs_hash = convert.generate_inputs_hash_from_proto(proto_inputs)
+
+        serialized_inputs = proto_inputs.SerializeToString(deterministic=True)
         inputs_uri = io.inputs_path(sub_action_output_path)
         await upload_inputs_with_retry(serialized_inputs, inputs_uri, max_bytes=_task.max_inline_io_bytes)
 
         cache_key = None
-        if task_spec.task_template.metadata and task_spec.task_template.metadata.discoverable:
+        if (
+            not (overrides and overrides.skip_cache)
+            and task_spec.task_template.metadata
+            and task_spec.task_template.metadata.discoverable
+        ):
             discovery_version = task_spec.task_template.metadata.discovery_version
             cache_key = convert.generate_cache_key_hash(
                 _task.name,
@@ -254,7 +321,7 @@ class RemoteController(Controller):
                 task_spec.task_template.interface,
                 discovery_version,
                 ignored_input_vars,
-                inputs.proto_inputs,
+                proto_inputs,
             )
 
         # Clear to free memory
@@ -278,6 +345,7 @@ class RemoteController(Controller):
             run_output_base=tctx.run_base_dir,
             cache_key=cache_key,
             queue=_task.queue,
+            override_applied=bool(overrides and overrides.applied),
         )
 
         try:
@@ -337,9 +405,10 @@ class RemoteController(Controller):
         if tctx.task_action is None:
             raise flyte.errors.RuntimeSystemError("BadContext", "Task action not initialized")
         # Concurrency is gated per real running task (task_action), consistent with the trace path and
-        # finalize_parent_action. The call sequence is generated inside _submit (keyed on `action` and
-        # the call identity) once the inputs hash is known, keeping sub-action names unique-per-scope
-        # and deterministic for replay regardless of async scheduling order.
+        # finalize_parent_action. The call sequence is generated inside _submit (counted on the task
+        # context, which scopes it to `action`, and keyed on the call identity) once the inputs hash is
+        # known, keeping sub-action names unique-per-scope and deterministic for replay regardless of
+        # async scheduling order.
         task_action = tctx.task_action
         async with self._parent_action_semaphore[unique_action_name(task_action)]:
             sw = Stopwatch(f"controller-submit-{unique_action_name(task_action)}")
@@ -407,7 +476,6 @@ class RemoteController(Controller):
         )
         await super()._finalize_parent_action(run_id=run_id, parent_action_name=action_id.name)
         self._parent_action_semaphore.pop(unique_action_name(action_id), None)
-        self._sequencer.clear(unique_action_name(action_id))
 
     async def get_action_outputs(
         self, _interface: NativeInterface, _func: Callable, *args, **kwargs
@@ -442,7 +510,7 @@ class RemoteController(Controller):
         inputs_hash = convert.generate_inputs_hash_from_proto(inputs.proto_inputs)
         invoke_seq_num = self.generate_task_call_sequence(
             f"{trace_identity}:{inputs_hash}",
-            current_action_id,
+            tctx,
             tctx.group_data.name if tctx.group_data else None,
         )
 
@@ -495,7 +563,7 @@ class RemoteController(Controller):
             else:
                 logger.warning(f"Action {prev_action.action_id.name} failed, but no error was found, re-running trace!")
         elif prev_action.realized_outputs_uri:
-            o = await io.load_outputs(prev_action.realized_outputs_uri, max_bytes=MAX_TRACE_BYTES)
+            o = await load_outputs_with_retries(prev_action.realized_outputs_uri, max_bytes=MAX_TRACE_BYTES)
             _ctx = ctx.new_in_driver_literal_conversion(True) if ctx.is_task_context() else nullcontext()
             with _ctx:
                 outputs = await convert.convert_outputs_to_native(_interface, o)
@@ -572,7 +640,14 @@ class RemoteController(Controller):
                     f" Parent:[{trace_action.parent_action_name}],"
                     f" Trace fn:[{info.name}], action:[{info.action.name}]"
                 )
-                await self.submit_and_wait_for_action(trace_action)
+                recorded = await self.submit_and_wait_for_action(trace_action)
+                if isinstance(recorded.client_err, Exception):
+                    # The launch failed for good, so the server has no record of this trace. The task
+                    # carries on as before; the failure is counted.
+                    logger.error(
+                        f"Trace [{info.name}] action id: {info.action.name} was not recorded: {recorded.client_err}",
+                        extra=_trace_record_unconfirmed("launch_failed"),
+                    )
                 logger.info(f"Trace Action for [{info.name}] action id: {info.action.name}, completed!")
             except asyncio.CancelledError:
                 # If the action is cancelled, we need to cancel the action on the server as well
@@ -610,19 +685,27 @@ class RemoteController(Controller):
         )
         invoke_seq_num = self.generate_task_call_sequence(
             f"{task_identity}:{name_inputs_hash}",
-            current_action_id,
+            tctx,
             tctx.group_data.name if tctx.group_data else None,
         )
         sub_action_id, sub_action_output_path = convert.generate_sub_action_id_and_output_path(
             tctx, task_identity, name_inputs_hash, invoke_seq_num
         )
 
-        serialized_inputs = inputs.proto_inputs.SerializeToString(deterministic=True)
+        proto_inputs = inputs.proto_inputs
+        overrides = await child_overrides(
+            tctx, sub_action_id.name, task_name, proto_inputs, native_interface.inputs, task_ref=True
+        )
+        if overrides and overrides.inputs is not None:
+            proto_inputs = overrides.inputs
+            inputs_hash = convert.generate_inputs_hash_from_proto(proto_inputs)
+
+        serialized_inputs = proto_inputs.SerializeToString(deterministic=True)
         inputs_uri = io.inputs_path(sub_action_output_path)
         await upload_inputs_with_retry(serialized_inputs, inputs_uri, _task.max_inline_io_bytes)
         # cache key - task name, task signature, inputs, cache version
         cache_key = None
-        if md and md.discoverable:
+        if md and md.discoverable and not (overrides and overrides.skip_cache):
             discovery_version = md.discovery_version
             cache_key = convert.generate_cache_key_hash(
                 task_name,
@@ -630,7 +713,7 @@ class RemoteController(Controller):
                 pb_interface,
                 discovery_version,
                 ignored_input_vars,
-                inputs.proto_inputs,
+                proto_inputs,
             )
 
         # Clear to free memory
@@ -654,6 +737,7 @@ class RemoteController(Controller):
             run_output_base=tctx.run_base_dir,
             cache_key=cache_key,
             queue=None,
+            override_applied=bool(overrides and overrides.applied),
         )
 
         try:
@@ -694,7 +778,7 @@ class RemoteController(Controller):
         async with self._parent_action_semaphore[unique_action_name(task_action)]:
             return await self._submit_task_ref(_task, *args, **kwargs)
 
-    async def register_condition(self, condition: Any):
+    async def _register_condition(self, condition: Any):
         """
         Register a condition by submitting a condition action to the backend.
         Returns immediately after the action is enqueued (fire-and-forget).
@@ -719,7 +803,7 @@ class RemoteController(Controller):
         # @trace still parent to the task rather than the trace pseudo-action.
         task_action = tctx.task_action
         invoke_seq = self.generate_task_call_sequence(
-            condition.name, current_action_id, tctx.group_data.name if tctx.group_data else None
+            condition.name, tctx, tctx.group_data.name if tctx.group_data else None
         )
 
         # Generate a deterministic action name from condition name + sequence
@@ -756,13 +840,13 @@ class RemoteController(Controller):
             f"Run:[{action.run_name}], Parent:[{action.parent_action_name}]"
         )
 
-        # Store for wait_for_condition to retrieve later
+        # Store for _wait_for_condition to retrieve later
         self._pending_conditions[condition.name] = action
 
         # Submit without waiting — returns immediately
         await self.start_action(action)
 
-    async def wait_for_condition(self, condition: Any) -> Any:
+    async def _wait_for_condition(self, condition: Any) -> Any:
         """
         Wait for a previously registered condition to be signaled by the backend.
 
@@ -784,7 +868,7 @@ class RemoteController(Controller):
             raise TypeError(f"Expected _Condition, got {type(condition)}")
 
         if condition.name not in self._pending_conditions:
-            raise RuntimeError(f"Condition '{condition.name}' was not registered. Call register_condition first.")
+            raise RuntimeError(f"Condition '{condition.name}' was not registered. Call register_action first.")
 
         action = self._pending_conditions.pop(condition.name)
 
@@ -810,3 +894,130 @@ class RemoteController(Controller):
         if n.condition_output is not None:
             return Action.literal_to_python(n.condition_output, condition.data_type)
         return None
+
+    async def register_action(self, spec: Any):
+        """
+        Register a condition or a session as a child action of the running task. Returns once it is enqueued.
+
+        Args:
+            spec: A `_Condition` or a `_Session`
+        """
+        from flyte._condition import _Condition
+        from flyte._session import _Session, _session_task_spec
+
+        if isinstance(spec, _Condition):
+            return await self._register_condition(spec)
+        if not isinstance(spec, _Session):
+            raise TypeError(f"Expected _Condition or _Session, got {type(spec)}")
+        if self._actions_service is None:
+            raise flyte.errors.RuntimeSystemError(
+                "SessionsUnsupported", "Sessions need the actions service, which this controller is not using."
+            )
+
+        ctx = internal_ctx()
+        tctx = ctx.data.task_context
+        if tctx is None:
+            raise flyte.errors.RuntimeSystemError("BadContext", "Task context not initialized")
+        if tctx.task_action is None:
+            raise flyte.errors.RuntimeSystemError("BadContext", "Task action not initialized")
+
+        current_action_id = tctx.action
+        # Like conditions, sessions nest under the real running task, even when started inside a @trace.
+        task_action = tctx.task_action
+        invoke_seq = self.generate_task_call_sequence(
+            spec.name, tctx, tctx.group_data.name if tctx.group_data else None
+        )
+        # A random inputs hash makes the name unique per session, so a retried parent starts new sessions instead
+        # of reattaching to the previous attempt's, which are gone.
+        sub_action_id, sub_action_output_path = convert.generate_sub_action_id_and_output_path(
+            tctx, spec.name, uuid.uuid4().hex, invoke_seq
+        )
+        action = Action.from_session(
+            parent_action_name=task_action.name,
+            action_id=identifier_pb2.ActionIdentifier(
+                name=sub_action_id.name,
+                run=identifier_pb2.RunIdentifier(
+                    name=current_action_id.run_name,
+                    project=current_action_id.project,
+                    domain=current_action_id.domain,
+                    org=current_action_id.org,
+                ),
+            ),
+            task_spec=_session_task_spec(spec.task, tctx),
+            run_output_base=tctx.run_base_dir,
+            inputs_uri=io.inputs_path(sub_action_output_path),
+            group_data=tctx.group_data,
+            queue=spec.queue,
+        )
+        logger.info(
+            f"Starting session '{spec.name}' as action [{action.name}] "
+            f"Run:[{action.run_name}], Parent:[{action.parent_action_name}]"
+        )
+        spec.action_name = action.name
+        self._sessions[action.name] = action
+        await self.start_action(action)
+
+    async def wait_for_registered_action(self, spec: Any) -> Any:
+        """
+        Wait for a condition's signalled payload, or for a session's address.
+
+        Args:
+            spec: A `_Condition` or `_Session` passed to `register_action`
+
+        Raises:
+            flyte.errors.ActionAbortedError: The session was aborted before it was ready.
+            flyte.errors.RuntimeSystemError: The session ended before it was ready, or was not ready in time (it is
+                aborted first).
+        """
+        from flyte._condition import _Condition
+        from flyte._session import _Session
+
+        if isinstance(spec, _Condition):
+            return await self._wait_for_condition(spec)
+        if not isinstance(spec, _Session):
+            raise TypeError(f"Expected _Condition or _Session, got {type(spec)}")
+        action = self._sessions.get(spec.action_name or "")
+        if action is None:
+            raise RuntimeError(f"Session '{spec.name}' was not started, or was aborted. Call register_action first.")
+
+        try:
+            n = await asyncio.wait_for(self.wait_for_action_ready(action), timeout=spec.ready_timeout)
+        except asyncio.TimeoutError:
+            await self.abort_registered_action(spec, f"not ready within {spec.ready_timeout}s")
+            raise flyte.errors.RuntimeSystemError(
+                "SessionNotReady", f"Session '{spec.name}' ({action.name}) was not ready within {spec.ready_timeout}s."
+            ) from None
+
+        if n.address is not None and not n.is_terminal():
+            return n.address
+
+        # Ended, or was dropped, before it was ever addressable.
+        self._sessions.pop(action.name, None)
+        if n.phase == phase_pb2.ACTION_PHASE_ABORTED:
+            raise flyte.errors.ActionAbortedError(
+                f"Session '{spec.name}' ({action.name}) was aborted before it was ready."
+            )
+        if n.has_error() or n.phase in (phase_pb2.ACTION_PHASE_FAILED, phase_pb2.ACTION_PHASE_TIMED_OUT):
+            raise await handle_action_failure(n, spec.name)
+        raise flyte.errors.RuntimeSystemError(
+            "SessionNotReady", f"Session '{spec.name}' ({action.name}) ended before it was ready."
+        )
+
+    async def abort_registered_action(self, spec: Any, reason: str = ""):
+        """
+        Abort a session and stop tracking it. Safe to call more than once. Conditions are left to their own timeout.
+
+        Args:
+            spec: A `_Session` passed to `register_action`
+            reason: Why it is aborted
+        """
+        from flyte._session import _Session
+
+        if not isinstance(spec, _Session):
+            return
+        action = self._sessions.pop(spec.action_name or "", None)
+        if action is None:
+            return
+        logger.info(f"Aborting session '{spec.name}' ({action.name}): {reason}")
+        current = await self.get_action(action.action_id, action.parent_action_name)
+        await self.cancel_action(current or action)
