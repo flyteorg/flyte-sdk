@@ -43,6 +43,17 @@ T = TypeVar("T", default=Any)
 _EMPTY_DIR_SENTINEL = "::flyte-empty-dir::"
 
 
+def _join_dir_and_file(fs: Any, dir_path: str, file_name: str) -> str:
+    # Mirror os.path.join: an absolute local path or fully-qualified URI replaces dir_path entirely.
+    if os.path.isabs(file_name) or get_protocol(file_name) != "file":
+        return file_name
+    # Local filesystem keeps native joins; remote stores join on fs.sep so POSIX keys never pick up
+    # Windows backslashes, stripping any trailing separator on dir_path to avoid "dir//file".
+    if "file" in fs.protocol:
+        return os.path.join(dir_path, file_name)
+    return fs.sep.join([dir_path.rstrip(fs.sep), file_name])
+
+
 class Dir(BaseModel, Generic[T], SerializableType):
     """
     A generic directory class representing a directory with files of a specified format.
@@ -613,6 +624,8 @@ class Dir(BaseModel, Generic[T], SerializableType):
         remote_destination: Optional[str] = None,
         dir_cache_key: Optional[str] = None,
         batch_size: Optional[int] = None,
+        chunk_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
     ) -> Dir[T]:
         """
         Asynchronously create a new Dir by uploading a local directory to remote storage.
@@ -660,6 +673,14 @@ class Dir(BaseModel, Generic[T], SerializableType):
                           directory attributes.
             batch_size: Optional concurrency limit for uploading files. If not specified, the default value is
               determined by the FLYTE_IO_BATCH_SIZE environment variable (default: 32).
+            chunk_size: Optional minimum multipart part size in bytes. If not specified, the default value is
+              determined by the FLYTE_IO_UPLOAD_CHUNK_SIZE environment variable (default: 5 MiB). A larger part
+              size means fewer upload requests, which helps when the object store throttles on request rate.
+              Applies to S3, GCS and Azure; ignored by other filesystems.
+            max_concurrency: Optional number of parts of a single file uploaded at once. If not specified, the
+              default value is determined by the FLYTE_IO_UPLOAD_MAX_CONCURRENCY environment variable
+              (default: 12). Peak upload memory is roughly chunk_size x max_concurrency x batch_size. Applies to
+              S3, GCS and Azure; ignored by other filesystems.
 
         Returns:
             A new Dir instance pointing to the uploaded directory
@@ -696,7 +717,12 @@ class Dir(BaseModel, Generic[T], SerializableType):
 
         # todo: in the future, mirror File and set the file to_path here
         output_path = await storage.put(
-            from_path=local_path_str, to_path=resolved_remote_path, recursive=True, batch_size=batch_size
+            from_path=local_path_str,
+            to_path=resolved_remote_path,
+            recursive=True,
+            batch_size=batch_size,
+            chunk_size=chunk_size,
+            max_concurrency=max_concurrency,
         )
         return cls(path=output_path, name=dirname, hash=dir_cache_key)
 
@@ -706,6 +732,9 @@ class Dir(BaseModel, Generic[T], SerializableType):
         local_path: Union[str, Path],
         remote_destination: Optional[str] = None,
         dir_cache_key: Optional[str] = None,
+        batch_size: Optional[int] = None,
+        chunk_size: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
     ) -> Dir[T]:
         """
         Synchronously create a new Dir by uploading a local directory to remote storage.
@@ -752,6 +781,16 @@ class Dir(BaseModel, Generic[T], SerializableType):
             dir_cache_key: Optional precomputed hash value to use for cache key computation when this Dir is used
                           as an input to discoverable tasks. If not specified, the cache key will be based on
                           directory attributes.
+            batch_size: Optional concurrency limit for uploading files. If not specified, the default value is
+              determined by the FLYTE_IO_BATCH_SIZE environment variable (default: 32).
+            chunk_size: Optional minimum multipart part size in bytes. If not specified, the default value is
+              determined by the FLYTE_IO_UPLOAD_CHUNK_SIZE environment variable (default: 5 MiB). A larger part
+              size means fewer upload requests, which helps when the object store throttles on request rate.
+              Applies to S3, GCS and Azure; ignored by other filesystems.
+            max_concurrency: Optional number of parts of a single file uploaded at once. If not specified, the
+              default value is determined by the FLYTE_IO_UPLOAD_MAX_CONCURRENCY environment variable
+              (default: 12). Peak upload memory is roughly chunk_size x max_concurrency x batch_size. Applies to
+              S3, GCS and Azure; ignored by other filesystems.
 
         Returns:
             A new Dir instance pointing to the uploaded directory
@@ -792,7 +831,14 @@ class Dir(BaseModel, Generic[T], SerializableType):
         # ~48.8 GiB per-file ceiling (10,000-part S3 limit). storage.put auto-sizes the part
         # size to each file, so large files upload correctly. Mirrors the async from_local()
         # above and download_sync().
-        output_path = syncify(storage.put)(from_path=local_path_str, to_path=resolved_remote_path, recursive=True)
+        output_path = syncify(storage.put)(
+            from_path=local_path_str,
+            to_path=resolved_remote_path,
+            recursive=True,
+            batch_size=batch_size,
+            chunk_size=chunk_size,
+            max_concurrency=max_concurrency,
+        )
         return cls(path=output_path, name=dirname, hash=dir_cache_key)
 
     @classmethod
@@ -936,10 +982,10 @@ class Dir(BaseModel, Generic[T], SerializableType):
             A File instance if the file exists, None otherwise
         """
         fs = storage.get_underlying_filesystem(path=self.path)
-        file_path = fs.sep.join([self.path, file_name])
+        file_path = _join_dir_and_file(fs, self.path, file_name)
         file = File[T](path=file_path)
 
-        if fs.exists(file_path):
+        if await file.exists():
             return file
         return None
 
@@ -968,7 +1014,8 @@ class Dir(BaseModel, Generic[T], SerializableType):
         Returns:
             A File instance if the file exists, None otherwise
         """
-        file_path = os.path.join(self.path, file_name)
+        fs = storage.get_underlying_filesystem(path=self.path)
+        file_path = _join_dir_and_file(fs, self.path, file_name)
         file = File[T](path=file_path)
 
         if file.exists_sync():

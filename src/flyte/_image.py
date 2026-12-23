@@ -15,12 +15,11 @@ import rich.repr
 if TYPE_CHECKING:
     from flyte import Secret, SecretRequest
 
-# Supported Python versions
-PYTHON_3_10 = (3, 10)
-PYTHON_3_11 = (3, 11)
-PYTHON_3_12 = (3, 12)
-PYTHON_3_13 = (3, 13)
-PYTHON_3_14 = (3, 14)
+# Oldest Python that this version of flyte runs on. Default images are not published below it.
+_MIN_DEFAULT_IMAGE_PYTHON_VERSION = (3, 11)
+# Newest flyte release that published default images for a Python version that is no longer supported.
+# Its release line (2.14 for 2.14.1) is the last one with images for that Python.
+_LAST_RELEASE_WITH_PYTHON = {(3, 10): "2.14.1"}
 
 # 0 is a file, 1 is a directory
 CopyConfigType = Literal[0, 1]
@@ -603,9 +602,54 @@ _CREATE_FLYTE_USER_CMD = (
 )
 
 
+def _ssh_extra_requirements() -> Tuple[str, ...]:
+    """
+    The requirements of flyte's `ssh` extra (ssh debug's in-process server), read from the installed flyte's
+    metadata so pyproject stays their only source. The default image installs them so ssh debug works there.
+    Empty when flyte's metadata can't be found, e.g. when running from a source tree that isn't installed.
+    """
+    from importlib.metadata import PackageNotFoundError, requires
+
+    from packaging.requirements import Requirement
+
+    try:
+        specs = requires("flyte") or []
+    except PackageNotFoundError:
+        return ()
+    out = []
+    for spec in specs:
+        req = Requirement(spec)
+        if req.marker is not None and req.marker.evaluate({"extra": "ssh"}):
+            req.marker = None
+            out.append(str(req))
+    return tuple(out)
+
+
+def _get_configured_registry() -> Optional[str]:
+    """
+    Returns the push registry the user configured, or `None`.
+
+    1. The registry recorded at init time (`image.registry` from the config file passed to
+       `flyte.init_from_config`, or `flyte.init(image_registry=...)`). This honors an
+       explicit `--config` path, which ambient discovery below would miss.
+    2. The ambient `image.registry` config entry or the `FLYTE_IMAGE_REGISTRY` environment
+       variable — covers images defined before init, or init calls that didn't set a registry.
+
+    Images are given this registry when they are constructed. Unlike `_get_push_registry`, it
+    never guesses one from the endpoint: when an image is defined it is not yet known which
+    builder will build it, and the localhost dev registry is only right for a local build.
+    """
+    from flyte._initialize import _get_init_config
+    from flyte.config._config import ImageConfig
+
+    init_config = _get_init_config()
+    return (init_config.image_registry if init_config else None) or ImageConfig.auto().registry or None
+
+
 def _get_push_registry() -> Optional[str]:
     """
-    Returns the registry to *push* freshly built images to, or `None` when none is resolved.
+    Returns the registry a *local* build pushes freshly built images to, or `None` when none is
+    resolved.
 
     This is deliberately distinct from the base/pull registry (`_get_base_registry`): the
     default base registry (`ghcr.io/flyteorg`) is world-readable for *pulling* the released
@@ -615,23 +659,23 @@ def _get_push_registry() -> Optional[str]:
 
     Resolution order (first hit wins):
 
-    1. The registry recorded at init time (`image.registry` from the config file passed to
-       `flyte.init_from_config`, or `flyte.init(image_registry=...)`). This honors an
-       explicit `--config` path, which ambient discovery below would miss.
-    2. The ambient `image.registry` config entry or the `FLYTE_IMAGE_REGISTRY` environment
-       variable — covers images defined before init, or init calls that didn't set a registry.
-    3. The localhost registry, if the Flyte config endpoint contains 'localhost' (a real,
-       pushable dev registry).
-    4. `None` — nothing resolved. Never `ghcr.io/flyteorg`.
+    1. The configured registry (`_get_configured_registry`).
+    2. The localhost registry, if the Flyte config endpoint contains 'localhost' (a real,
+       pushable dev registry, e.g. `flyte start devbox`'s).
+    3. `None` — nothing resolved. Never `ghcr.io/flyteorg`.
+
+    Only local builds use step 2. A remote builder pushes from the cluster, where `localhost`
+    is the build pod rather than this machine, and it picks its own repository for an image
+    that names none; an image named `localhost:30000/<name>` would get that repository
+    prefixed onto it.
     """
     from flyte._initialize import _get_init_config
-    from flyte.config._config import ImageConfig
 
-    init_config = _get_init_config()
-    registry = (init_config.image_registry if init_config else None) or ImageConfig.auto().registry
+    registry = _get_configured_registry()
     if registry:
         return registry
 
+    init_config = _get_init_config()
     if init_config and init_config.client:
         endpoint = init_config.client.endpoint
         if endpoint and "localhost" in endpoint:
@@ -659,6 +703,33 @@ def _detect_python_version() -> Tuple[int, int]:
     return sys.version_info.major, sys.version_info.minor
 
 
+_warned_python_version_inferred = False
+
+
+def _warn_python_version_inferred(python_version: Tuple[int, int]) -> None:
+    """
+    Warn, once per process, that an image's Python version came from the local interpreter.
+
+    The inferred version is right most of the time, but it silently follows whichever interpreter
+    launched the program, so a virtual environment or lockfile built for another Python version
+    ends up in an image that does not match it. Inside a task or app container the interpreter is
+    the image's own, so there is nothing to warn about there.
+    """
+    global _warned_python_version_inferred  # noqa: PLW0603
+    if _warned_python_version_inferred or os.environ.get("FLYTE_INTERNAL_EXECUTION_PROJECT"):
+        return
+    _warned_python_version_inferred = True
+
+    from flyte._logging import logger
+
+    major, minor = python_version
+    logger.warning(
+        f"No python_version was given for the image, so it uses Python {major}.{minor} from the local "
+        f"interpreter ({sys.executable}). If your dependencies or virtual environment target a different "
+        f"Python version, pin it, for example Image.from_debian_base(python_version=({major}, {minor}))."
+    )
+
+
 @dataclass(frozen=True, repr=True, eq=True)
 class Image:
     """
@@ -671,7 +742,7 @@ class Image:
 
     ```python
     image = (
-        flyte.Image.from_debian_base(python="3.12")
+        flyte.Image.from_debian_base(python_version=(3, 12))
         .with_pip_packages("pandas", "scikit-learn")
         .with_apt_packages("curl", "git")
     )
@@ -726,14 +797,6 @@ class Image:
     # Only settable internally.
     _tag: Optional[str] = field(default=None, init=False)
 
-    _DEFAULT_IMAGE_PREFIXES: ClassVar = {
-        PYTHON_3_10: "py3.10-",
-        PYTHON_3_11: "py3.11-",
-        PYTHON_3_12: "py3.12-",
-        PYTHON_3_13: "py3.13-",
-        PYTHON_3_14: "py3.14-",
-    }
-
     # class-level token not included in __init__
     _token: ClassVar[object] = object()
 
@@ -774,6 +837,31 @@ class Image:
 
         from flyte._version import __version__
 
+        # Without an explicit flyte_version the image carries this version of flyte, which neither
+        # installs on an older Python nor has a published image for it. Values that are not a
+        # (major, minor) tuple are left alone here.
+        if (
+            install_flyte
+            and not flyte_version
+            and isinstance(python_version, tuple)
+            and python_version < _MIN_DEFAULT_IMAGE_PYTHON_VERSION
+        ):
+            min_major, min_minor = _MIN_DEFAULT_IMAGE_PYTHON_VERSION
+            major, minor = python_version[0], python_version[1]
+            message = (
+                f"The default flyte image is not available for Python {major}.{minor}: flyte requires Python "
+                f"{min_major}.{min_minor} or newer. Use python_version=({min_major}, {min_minor}) or newer."
+            )
+            last_release = _LAST_RELEASE_WITH_PYTHON.get((major, minor))
+            if last_release:
+                release_line = last_release.rsplit(".", 1)[0]
+                message += (
+                    f" The {release_line} releases were the last with Python {major}.{minor} images; to keep using "
+                    f"one, pass flyte_version explicitly, for example "
+                    f'Image.from_debian_base(python_version=({major}, {minor}), flyte_version="{last_release}").'
+                )
+            raise ValueError(message)
+
         dev_mode = (__version__ and "dev" in __version__) and not flyte_version and install_flyte
         if not install_flyte:
             preset_tag = f"py{python_version[0]}.{python_version[1]}"
@@ -789,15 +877,15 @@ class Image:
                 # clones keep the multi-arch default.
                 return Image._new(
                     base_image=f"{_BASE_REGISTRY}/{_DEFAULT_IMAGE_NAME}:{preset_tag}",
-                    registry=_get_push_registry(),
+                    registry=_get_configured_registry(),
                     name=_DEFAULT_IMAGE_NAME,
                     python_version=python_version,
                     platform=_DEFAULT_PLATFORMS if platform is None else platform,
                     extendable=True,
                 )
         image = Image._new(
-            base_image=f"python:{python_version[0]}.{python_version[1]}-slim-bookworm",
-            registry=_get_push_registry(),
+            base_image=f"python:{python_version[0]}.{python_version[1]}-slim-trixie",
+            registry=_get_configured_registry(),
             name=_DEFAULT_IMAGE_NAME,
             python_version=python_version,
             platform=_DEFAULT_PLATFORMS if platform is None else platform,
@@ -826,6 +914,8 @@ class Image:
         )
         image = image.with_apt_packages("build-essential", "ca-certificates")
         if install_flyte and dev_mode:
+            if ssh_requirements := _ssh_extra_requirements():
+                image = image.with_pip_packages(*ssh_requirements)
             if os.path.exists(DIST_FOLDER):
                 image = image.with_local_v2()
                 # Bake locally-built plugin wheels (built into dist/ via `make dist-plugins`) when
@@ -871,8 +961,11 @@ class Image:
         Default images are multi-arch amd/arm64
 
         Args:
-            python_version: If not specified, will use the current Python version
-            flyte_version: Flyte version to use
+            python_version: Python version for the image, as a (major, minor) tuple such as (3, 13). If not
+                specified, the version of the local interpreter is used and a one-time warning is logged.
+                Must be (3, 11) or newer, unless `flyte_version` pins an older release or `install_flyte`
+                is False.
+            flyte_version: Flyte version to use. Defaults to the installed version.
             install_flyte: If True, will install the flyte library in the image
             registry: Registry to use for the image
             registry_secret: Secret to use to pull/push the private image.
@@ -885,6 +978,7 @@ class Image:
         """
         if python_version is None:
             python_version = _detect_python_version()
+            _warn_python_version_inferred(python_version)
 
         base_image = cls._get_default_image_for(
             python_version=python_version,
@@ -1264,11 +1358,23 @@ class Image:
         """
         Returns the URI of the image in the format <registry>/<name>:<tag>
         """
+        from flyte.errors import ImageBuildError
+
         if not self._is_cloned:
-            assert self.base_image is not None, "Base image must be set for non-cloned images"
+            if not self.base_image:
+                raise ImageBuildError(
+                    f"Image has no base image URI (got {self.base_image!r}). This usually means"
+                    " `Image.from_base()` was given `None` or an empty string, for example from"
+                    " an unset environment variable. Pass a full image URI such as"
+                    " `<registry>/<name>:<tag>`."
+                )
             return self.base_image
         tag = self._final_tag
-        assert self.name is not None, "Name must be set for cloned images"
+        if not self.name:
+            raise ImageBuildError(
+                f"Image has no name (got {self.name!r}), so its URI cannot be computed."
+                " Pass `name=` when calling `clone()` on an image."
+            )
         if self.registry:
             return f"{self.registry}/{self.name}:{tag}"
         return f"{self.name}:{tag}"
