@@ -10,6 +10,7 @@ from typing import Any, Optional
 _MAX_DBT_INVOCATION_ERROR_RESULTS = 10
 
 DbtEventCallback = Callable[[Any], None]
+DbtTaskHook = Callable[[], None]
 
 
 @dataclass
@@ -233,6 +234,36 @@ def callback_import_path(callback: DbtEventCallback, source_dir: pathlib.Path | 
     return import_path
 
 
+def task_hook_import_path(hook: DbtTaskHook, source_dir: pathlib.Path | None = None) -> str:
+    """Return the import path for a task hook that can be loaded remotely."""
+    name = getattr(hook, "__name__", None)
+    qualname = getattr(hook, "__qualname__", None)
+    if not qualname or "<locals>" in qualname or name == "<lambda>":
+        raise ValueError("dbt task hooks used in DbtTask must be importable functions when running remotely.")
+
+    if source_dir is None:
+        module = getattr(hook, "__module__", None)
+        if not module:
+            raise ValueError("dbt task hooks used in DbtTask must be importable functions when running remotely.")
+    else:
+        from flyte._module import extract_obj_module
+
+        module, _ = extract_obj_module(hook, source_dir=source_dir)
+
+    import_path = f"{module}:{qualname}"
+    if hook.__module__ == "__main__" and source_dir is not None:
+        return import_path
+    try:
+        resolved_hook = import_callback(import_path)
+    except (AttributeError, ModuleNotFoundError):
+        if source_dir is not None:
+            return import_path
+        raise
+    if resolved_hook is not hook:
+        raise ValueError(f"dbt task hook {import_path!r} must resolve to the original hook object when imported.")
+    return import_path
+
+
 def _import_dotted_path(import_path: str) -> Any:
     parts = import_path.split(".")
     for module_end in range(len(parts), 0, -1):
@@ -288,21 +319,51 @@ def callback_import_paths(
     return paths
 
 
+def resolve_hooks(hooks: Sequence[DbtTaskHook | str | None]) -> list[DbtTaskHook]:
+    return [import_callback(hook) if isinstance(hook, str) else hook for hook in hooks if hook is not None]
+
+
+def hook_import_paths(
+    hooks: Sequence[DbtTaskHook | str | None],
+    source_dir: pathlib.Path | None = None,
+) -> list[str]:
+    paths = []
+    for hook in hooks:
+        if hook is None:
+            paths.append("")
+        elif isinstance(hook, str):
+            import_callback(hook)
+            paths.append(hook)
+        else:
+            paths.append(task_hook_import_path(hook, source_dir=source_dir))
+    return paths
+
+
 def invoke_dbt(
     cli_args: list[str],
     callbacks: Sequence[DbtEventCallback | str] | None = None,
+    before_dbt: DbtTaskHook | str | None = None,
+    after_dbt: DbtTaskHook | str | None = None,
 ) -> list[DbtNodeResult]:
     """Run exactly one dbtRunner invocation and return a serializable summary."""
-    from dbt.cli.main import dbtRunner
-
     args = list(cli_args)
     event_callbacks = resolve_callbacks(callbacks)
+    resolved_before = resolve_hooks([before_dbt])
+    resolved_after = resolve_hooks([after_dbt])
 
-    runner_result = dbtRunner(callbacks=event_callbacks).invoke(args)
-    results = summarize_dbt_runner_result(runner_result)
-    write_dbt_report(results)
-    if not runner_result.success:
-        if runner_result.exception is not None:
-            raise runner_result.exception
-        raise DbtInvocationError(args, results)
-    return results
+    for hook in resolved_before:
+        hook()
+    try:
+        from dbt.cli.main import dbtRunner
+
+        runner_result = dbtRunner(callbacks=event_callbacks).invoke(args)
+        results = summarize_dbt_runner_result(runner_result)
+        write_dbt_report(results)
+        if not runner_result.success:
+            if runner_result.exception is not None:
+                raise runner_result.exception
+            raise DbtInvocationError(args, results)
+        return results
+    finally:
+        for hook in resolved_after:
+            hook()

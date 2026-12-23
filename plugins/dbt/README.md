@@ -81,3 +81,20 @@ dbt_test = DbtTask(
     callbacks=["my_project.callbacks.log_dbt_node"],
 )
 ```
+
+## Task hooks
+
+Use `before_dbt` and `after_dbt` for setup and cleanup around the dbt invocation. Each hook is a no-argument function and can be passed directly or as an import path. `after_dbt` runs after the invocation even when dbt raises an error.
+
+```python
+dbt_task = DbtTask(
+    name="dbt-build",
+    task_environment=env,
+    project_dir=project_dir,
+    profiles_dir=f"{project_dir}/profiles_flyte",
+    before_dbt="hemmelig.dbt_hooks:gsm_to_env",
+    report=True,
+)
+```
+
+For remote execution, hooks must be importable functions.

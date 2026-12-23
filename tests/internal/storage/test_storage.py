@@ -19,6 +19,7 @@ from flyte.storage._storage import (
     _compute_upload_chunk_size,
     _int_from_env,
     _is_obstore_supported_protocol,
+    _obstore_filesystem_class,
     _open_obstore_bypass,
 )
 
@@ -589,7 +590,8 @@ def test_is_remote(path, expected):
 class TestAzureAccountFromUri:
     @staticmethod
     def _store_config(path: str, **fs_kwargs) -> dict:
-        fs = fsspec.filesystem(get_protocol(path), skip_instance_cache=True, **fs_kwargs)
+        # Flyte's own filesystem class: the fsspec registry may belong to adlfs when it is installed.
+        fs = _obstore_filesystem_class(get_protocol(path))(skip_instance_cache=True, **fs_kwargs)
         bucket, _ = fs._split_path(path)
         return fs._construct_store(bucket).config
 
@@ -651,10 +653,46 @@ class TestAzureAccountFromUri:
 
     def test_azure_protocols_use_account_aware_store(self):
         for protocol in ("abfs", "abfss"):
-            assert issubclass(fsspec.get_filesystem_class(protocol), _AzureFsspecStore)
+            assert issubclass(_obstore_filesystem_class(protocol), _AzureFsspecStore)
 
 
 def test_azure_account_from_bucket():
     assert _azure_account_from_bucket("c@acct.dfs.core.windows.net") == "acct"
     assert _azure_account_from_bucket("c@acct.blob.core.windows.net") == "acct"
     assert _azure_account_from_bucket("container") is None
+
+
+@pytest.mark.parametrize(
+    "paths,expected",
+    [
+        # Remote S3 paths
+        (("s3://b/run#1", "outputs.pb"), "s3://b/run#1/outputs.pb"),
+        (("s3://my-bucket/workflows", "run-123", "inputs.pb"), "s3://my-bucket/workflows/run-123/inputs.pb"),
+        (("s3://bucket", "folder/"), "s3://bucket/folder/"),
+        (("s3://bucket/", "folder/", "file.txt"), "s3://bucket/folder/file.txt"),
+        (("s3://bucket", "dir\\subdir", "file.txt"), "s3://bucket/dir/subdir/file.txt"),
+        (("s3://bucket", "/leading", "file.txt"), "s3://bucket/leading/file.txt"),
+        (("s3://bucket", "", "file.txt"), "s3://bucket/file.txt"),
+        (("s3://bucket", ""), "s3://bucket/"),
+        (("s3://b/x", ""), "s3://b/x/"),
+        (("s3://bucket", "folder\\"), "s3://bucket/folder/"),
+        (("s3://single-bucket",), "s3://single-bucket"),
+        # Remote GCS paths
+        (("gs://my-bucket/data", "partition-001", "data.parquet"), "gs://my-bucket/data/partition-001/data.parquet"),
+        # Remote Azure paths
+        (("abfs://container/raw", "2026", "events.json"), "abfs://container/raw/2026/events.json"),
+        (("abfss://container", "folder", "data.csv"), "abfss://container/folder/data.csv"),
+        # HTTP/HTTPS remote paths
+        (("https://example.com/api", "v1", "data.json"), "https://example.com/api/v1/data.json"),
+        # file:// URIs
+        (("file:///", "x"), "file:///x"),
+        (("file://", "x"), "file://x"),
+        (("file:///tmp", "dir", "file.txt"), "file:///tmp/dir/file.txt"),
+        (("file:///C:/Users", "dir", "file.txt"), "file:///C:/Users/dir/file.txt"),
+        # Local paths
+        (("relative", "path", "file.txt"), os.path.join("relative", "path", "file.txt")),
+        ((), ""),
+    ],
+)
+def test_storage_join(paths, expected):
+    assert storage.join(*paths) == expected
