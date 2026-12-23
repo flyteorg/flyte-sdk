@@ -187,6 +187,60 @@ def test_from_local_sync_with_local_files():
         assert content == test_content
 
 
+@pytest.mark.asyncio
+async def test_from_local_with_file_uri_destination(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest = tmp_path / "destination.txt"
+
+    result = await File.from_local(str(local_path), dest.as_uri())
+
+    assert dest.read_text() == TEST_CONTENT
+    assert os.path.samefile(result.path, dest)
+
+
+def test_from_local_sync_with_file_uri_destination(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest = tmp_path / "destination.txt"
+
+    result = File.from_local_sync(str(local_path), dest.as_uri())
+
+    assert dest.read_text() == TEST_CONTENT
+    assert os.path.samefile(result.path, dest)
+
+
+def test_from_local_sync_with_file_uri_destination_hashed(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest = tmp_path / "destination.txt"
+
+    result = File.from_local_sync(
+        str(local_path), dest.as_uri(), hash_method=HashlibAccumulator.from_hash_name("sha256")
+    )
+
+    assert dest.read_text() == TEST_CONTENT
+    assert result.hash == TEST_SHA256
+
+
+def test_from_local_sync_with_percent_encoded_file_uri_destination(tmp_path):
+    flyte.init()
+    local_path = tmp_path / "source.txt"
+    local_path.write_text(TEST_CONTENT)
+    dest_dir = tmp_path / "my dir"
+    dest_dir.mkdir()
+    dest = dest_dir / "destination.txt"
+    assert "%20" in dest.as_uri()
+
+    result = File.from_local_sync(str(local_path), dest.as_uri())
+
+    assert dest.read_text() == TEST_CONTENT
+    assert os.path.samefile(result.path, dest)
+
+
 @pytest.mark.sandbox
 @pytest.mark.asyncio
 async def test_from_local_to_s3(ctx_with_test_local_s3_stack_raw_data_path):
@@ -517,6 +571,21 @@ def test_guess_content_type(name, expected):
     assert guess_content_type(name) == expected
 
 
+def test_guess_content_type_consistent():
+    """Office registers .csv as Excel in the Windows registry.
+    This makes sure guess_content_type is not affected by it."""
+    with patch("mimetypes.guess_type", return_value=("application/vnd.ms-excel", None)):
+        assert guess_content_type("data.csv") == "text/csv"
+
+
+def test_guess_content_type_falls_back_for_unknown_extension():
+    """Extensions missing from Python's built-in table (e.g. `.webp` before Python 3.13)
+    still get a type from the OS lookup. A made-up extension is used so the test
+    takes the fallback path on every Python version."""
+    with patch("mimetypes.guess_type", return_value=("application/x-flyte-test", None)):
+        assert guess_content_type("file.flytetest") == "application/x-flyte-test"
+
+
 @pytest.mark.asyncio
 async def test_lazy_uploader_sends_content_type():
     """Without a Content-Type the object is stored as binary/octet-stream and a browser
@@ -665,6 +734,25 @@ def test_download_sync_delegates_to_fs_get(tmp_path):
 
     mock_fs.get.assert_called_once_with("s3://bucket/large_file.bin", local_target)
     assert result == local_target
+
+
+@pytest.mark.parametrize("trailing_sep", [True, False])
+def test_download_sync_remote_to_directory(tmp_path, trailing_sep):
+    """download_sync into a directory should return the path of the file inside it, like download()."""
+    flyte.init()
+
+    mock_fs = MagicMock()
+    mock_fs.protocol = ("s3",)
+
+    remote_file = File(path="s3://bucket/large_file.bin")
+    local_target = str(tmp_path) + (os.sep if trailing_sep else "")
+    expected = str(tmp_path / "large_file.bin")
+
+    with patch("flyte.storage.get_underlying_filesystem", return_value=mock_fs):
+        result = remote_file.download_sync(local_target)
+
+    mock_fs.get.assert_called_once_with("s3://bucket/large_file.bin", expected)
+    assert result == expected
 
 
 def test_from_local_sync_with_hash_local_files():
