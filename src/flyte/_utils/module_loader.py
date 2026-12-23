@@ -110,7 +110,8 @@ def load_python_modules(
             except ValueError:
                 # Outside the root, so there is no module name to import it under.
                 rel_path = None
-            if rel_path is not None:
+            # `rel_path.parts` is empty when `path` is the root itself, which has no module name either.
+            if rel_path is not None and rel_path.parts:
                 mod = ".".join(rel_path.parts)
                 try:
                     imported_module = importlib.import_module(mod)

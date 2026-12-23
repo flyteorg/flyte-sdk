@@ -482,6 +482,17 @@ def test_load_python_modules_package_outside_root_is_skipped(tmp_path):
     assert failed == []
 
 
+def test_load_python_modules_root_itself_is_skipped(tmp_path):
+    """The root directory has no module name of its own, so a root with no .py files is a skip.
+
+    `flyte deploy --recursive .` in such a directory reaches here with an empty relative path, and
+    `importlib.import_module("")` raises `ValueError`, which is not an error in the user's code."""
+    modules, failed = load_python_modules(tmp_path, root_dir=tmp_path.resolve(), recursive=True)
+
+    assert modules == []
+    assert failed == []
+
+
 def test_load_python_modules_package_loads_healthy_package(tmp_path):
     """The happy path is unchanged: an importable package is loaded."""
     root, pkg = _package_project(tmp_path, "pkg_healthy", "VALUE = 1\n")
