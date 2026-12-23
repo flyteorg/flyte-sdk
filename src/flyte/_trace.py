@@ -282,6 +282,7 @@ def trace(func: Callable[..., T]) -> Callable[..., T]:
                 if info.output is not None:
                     for item in info.output:
                         yield item
+                    return
                 elif info.error:
                     raise info.error
             start_time = time.time()

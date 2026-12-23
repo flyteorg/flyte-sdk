@@ -6,7 +6,7 @@ Covers: context propagation, syncify non-blocking, correctness, error propagatio
 import asyncio
 import threading
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -192,3 +192,47 @@ def test_fetch_action_outputs_passes_args_and_kwargs():
 
     assert captured["args"] == (1, 2)
     assert captured["kwargs"] == {"key": "val"}
+
+
+# ---------------------------------------------------------------------------
+# 5. Replay - a recorded trace is served from its outputs, not re-executed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_generator_trace_replay_does_not_reexecute():
+    """A replayed async generator trace yields its recorded items once and does not run the function again."""
+    import flyte
+    from flyte._context import Context, ContextData
+    from flyte.models import RawDataPath, TaskContext
+    from flyte.report import Report
+
+    calls = []
+
+    @flyte.trace
+    async def numbers(n: int):
+        calls.append(n)
+        for i in range(n):
+            yield i
+
+    action = ActionID(name="parent", run_name="test-run")
+    raw_data_path = RawDataPath(path="/tmp/raw")
+    tctx = TaskContext(
+        action=action,
+        version="v1",
+        raw_data_path=raw_data_path,
+        output_path="/tmp/output",
+        run_base_dir="/tmp",
+        report=Report(name=action.name),
+    )
+    controller = MagicMock()
+    controller.get_action_outputs = AsyncMock(return_value=(_make_trace_info(output=[0, 1, 2]), True))
+    controller.record_trace = AsyncMock()
+
+    with patch("flyte._internal.controllers.get_controller", return_value=controller):
+        async with Context(ContextData(task_context=tctx, raw_data_path=raw_data_path)):
+            items = [i async for i in numbers(3)]
+
+    assert items == [0, 1, 2]
+    assert calls == []
+    controller.record_trace.assert_not_awaited()
