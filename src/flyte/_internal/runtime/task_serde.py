@@ -135,6 +135,17 @@ def _backoff_to_proto(backoff: Backoff) -> literals_pb2.Backoff:
     return proto
 
 
+def _retry_policy_to_proto(policy: RetryStrategy | int) -> literals_pb2.RetryPolicy:
+    # `RetryStrategy` normalizes an int to a `RetryStrategy` at construction, but it is a mutable
+    # dataclass, so a field assigned afterwards can still hold a bare count.
+    if isinstance(policy, int):
+        return literals_pb2.RetryPolicy(retries=policy)
+    proto = literals_pb2.RetryPolicy(retries=policy.count)
+    if policy.backoff is not None:
+        proto.backoff.CopyFrom(_backoff_to_proto(policy.backoff))
+    return proto
+
+
 def get_proto_retry_strategy(
     retries: RetryStrategy | int | None,
 ) -> Optional[literals_pb2.RetryStrategy]:
@@ -147,6 +158,10 @@ def get_proto_retry_strategy(
     proto = literals_pb2.RetryStrategy(retries=retries.count)
     if retries.backoff is not None:
         proto.backoff.CopyFrom(_backoff_to_proto(retries.backoff))
+    # The system policy is written only when the task sets one: an unset field and a policy of 0
+    # retries mean different things to the backend.
+    if retries.on_system_error is not None:
+        proto.on_system_error.CopyFrom(_retry_policy_to_proto(retries.on_system_error))
     return proto
 
 
@@ -462,7 +477,9 @@ def _get_k8s_pod(primary_container: tasks_pb2.Container, pod_template: PodTempla
     pod_spec = ApiClient().sanitize_for_serialization(pod_template.pod_spec)
 
     metadata = tasks_pb2.K8sObjectMetadata(labels=pod_template.labels, annotations=pod_template.annotations)
-    return tasks_pb2.K8sPod(pod_spec=pod_spec, metadata=metadata)
+    # A task with a pod template has no `Container` on the wire, so this is where the backend finds `data_config`.
+    data_config = primary_container.data_config if primary_container.HasField("data_config") else None
+    return tasks_pb2.K8sPod(pod_spec=pod_spec, metadata=metadata, data_config=data_config)
 
 
 def _bundle_from_args(args: typing.Sequence[str]) -> Optional[CodeBundle]:
