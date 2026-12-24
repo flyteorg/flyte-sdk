@@ -45,6 +45,11 @@ def _context(action: ActionID):
             {"X-Union-Run": "r1", "X-Union-Action": "a1"},
             id="no-project-or-domain",
         ),
+        pytest.param(
+            ActionID(name="a1", run_name="r1\nr2", project="proyecto-ñ", domain="development"),
+            {"X-Union-Domain": "development", "X-Union-Action": "a1"},
+            id="not-printable-ascii",
+        ),
     ],
 )
 def test_headers_name_the_current_action(action, expected):
@@ -62,3 +67,4 @@ def test_headers_in_a_local_run():
     headers = run.outputs()[0]
     assert headers["X-Union-Run"] == "r1"
     assert headers["X-Union-Action"]
+    assert "X-Union-Project" not in headers
