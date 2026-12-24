@@ -28,6 +28,7 @@ from flyte._docstring import Docstring
 from flyte._image import CodeBundleLayer, resolve_code_bundle_layer
 from flyte._internal.imagebuild.image_builder import ImageCache
 from flyte._internal.runtime.types_serde import transform_native_to_typed_interface
+from flyte.extras import ContainerTask
 from flyte.models import NativeInterface, SerializationContext
 
 
@@ -745,6 +746,28 @@ async def test_deploy_task_without_triggers_emits_no_trigger_count(monkeypatch):
         await _deploy_task(task, context, dryrun=False)
 
     count_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [[], ["-c"], ["-c", "print('Hello World')"]])
+async def test_deploy_raw_container_task_with_short_arguments(monkeypatch, arguments):
+    root_dir = pathlib.Path(__file__).parents[2].resolve()
+    monkeypatch.setattr(sys, "path", [str(root_dir / "src"), *sys.path])
+    task = ContainerTask(name="raw-container-task", image="python:3.12", command=[], arguments=arguments)
+    flyte.TaskEnvironment.from_task("raw-container-task-env", task)
+    context = SerializationContext(version="v1", root_dir=root_dir)
+
+    with (
+        patch("flyte._deploy.ensure_client"),
+        patch("flyte._deploy.get_init_config", return_value=Mock(sync_local_sys_paths=False)),
+        patch("flyte._deploy.get_client", return_value=Mock(task_service=Mock(deploy_task=AsyncMock()))),
+        patch("flyte._internal.runtime.convert.convert_upload_default_inputs", AsyncMock(return_value=[])),
+        patch("flyte._deploy.status.step") as step,
+    ):
+        deployed = await _deploy_task(task, context)
+
+    assert list(deployed.deployed_task.task_template.container.args) == arguments
+    assert step.call_args.args[0] == "Deploying task raw-container-task, with image python:3.12 version v1"
 
 
 @pytest.mark.parametrize(
