@@ -150,6 +150,15 @@ class TestRunListallFilters:
 
         return mock_client.run_service.list_runs.call_args
 
+    def test_stops_after_limit_with_continuation_token(self, mock_client, mock_init_config, mock_run_service):
+        first = _make_list_runs_response([_make_run_pb2()])
+        first.token = "more"
+        mock_run_service.list_runs.side_effect = [first, TimeoutError("unnecessary second page")]
+
+        self._call_listall(mock_client, mock_init_config, limit=1)
+
+        mock_run_service.list_runs.assert_awaited_once()
+
     def test_defaults_use_config_project_and_domain(self, mock_client, mock_init_config):
         call_args = self._call_listall(mock_client, mock_init_config)
         req = call_args[0][0]
