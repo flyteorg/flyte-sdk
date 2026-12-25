@@ -379,11 +379,8 @@ async def create_session_config(
             proxy_origins=(endpoint, auth_endpoint or endpoint),
             **kwargs,
         )
-        interceptors.extend(
-            create_proxy_auth_interceptors(
-                endpoint, proxy_command=proxy_command, http_session=auth_http_session, **kwargs
-            )
-        )
+        # One proxy authenticator serves RPCs and the auth session, so a login refresh reuses the RPCs' proxy token.
+        interceptors.extend(create_proxy_auth_interceptors(proxy_authenticator))
     else:
         auth_http_session = get_async_session(ca_cert_file_path=ca_cert_file_path, **kwargs)
 

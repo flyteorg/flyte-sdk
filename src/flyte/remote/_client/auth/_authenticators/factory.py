@@ -92,20 +92,13 @@ def create_auth_interceptors(
     ]
 
 
-def create_proxy_auth_interceptors(endpoint: str, proxy_command: typing.List[str], **kwargs) -> list:
+def create_proxy_auth_interceptors(proxy_authenticator: Authenticator) -> list[_BaseAuthInterceptor]:
     """
     Returns a list of ConnectRPC interceptors to perform authentication with a proxy in front of Flyte.
 
     Args:
-        endpoint: The endpoint URL for authentication
-        proxy_command: Command to execute to get proxy authentication token
-        kwargs: Additional arguments passed to the authenticator, including:
-            - proxy_env: Environment variables for the proxy command
-            - proxy_timeout: Timeout for the proxy command
-            - header_key: Header key to use for authentication (defaults to "proxy-authorization")
-            - http_session: httpx.AsyncClient session to use for requests
-            - verify: Whether to verify SSL certificates
-            - ca_cert_path: Optional path to CA certificate file
+        proxy_authenticator: The authenticator that fetches the proxy token. The auth HTTP session uses the same
+            one, so RPCs and OAuth requests share one proxy token.
 
     Returns:
         List of ConnectRPC interceptors
@@ -117,10 +110,9 @@ def create_proxy_auth_interceptors(endpoint: str, proxy_command: typing.List[str
         AuthUnaryInterceptor,
     )
 
-    def authenticator_factory() -> Authenticator:
-        return get_async_proxy_authenticator(endpoint=endpoint, proxy_command=proxy_command, **kwargs)
+    def get_authenticator() -> Authenticator:
+        return proxy_authenticator
 
-    get_authenticator = _shared(authenticator_factory)
     return [
         AuthUnaryInterceptor(get_authenticator),
         AuthClientStreamInterceptor(get_authenticator),

@@ -4,7 +4,7 @@ import datetime
 import json
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Container, Iterator
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -546,6 +546,16 @@ class _FakeKeyring:
         self.entries.pop((service, key), None)
 
 
+def _proxy_command(fail_marker: Path) -> list[str]:
+    """A proxy command that prints proxy-token, and fails once fail_marker exists."""
+    return [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import sys; sys.exit(1) if Path(sys.argv[1]).exists() else print('proxy-token')",
+        str(fail_marker),
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("expire_login", [False, True], ids=["cold-proxy", "warm-proxy"])
 async def test_proxy_and_login_challenges_use_their_own_credentials(tmp_path: Path, expire_login: bool) -> None:
@@ -595,13 +605,7 @@ async def test_proxy_and_login_challenges_use_their_own_credentials(tmp_path: Pa
                 insecure=False,
                 auth_type="ExternalCommand" if expire_login else "Pkce",
                 command=["echo", "refreshed-login-token"] if expire_login else None,
-                proxy_command=[
-                    sys.executable,
-                    "-c",
-                    "from pathlib import Path; import sys; "
-                    "sys.exit(1) if Path(sys.argv[1]).exists() else print('proxy-token')",
-                    str(fail_proxy),
-                ],
+                proxy_command=_proxy_command(fail_proxy),
             )
             response = await asyncio.wait_for(
                 client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5
@@ -740,16 +744,23 @@ def _serve(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
             thread.join()
 
 
-def _flyte_behind_proxy(*, token_endpoint: str, device_endpoint: str = "") -> type[BaseHTTPRequestHandler]:
-    """Flyte behind a proxy that wants the proxy token. UserInfo also needs the login, and discovery is open."""
+def _flyte_behind_proxy(
+    *, logins: Container[str] = ("login-token",), token_endpoint: str = "", device_endpoint: str = ""
+) -> type[BaseHTTPRequestHandler]:
+    """Flyte behind a proxy that wants the proxy token. UserInfo also needs a login, and discovery is open.
+
+    Without a token_endpoint, Flyte serves its own behind the proxy and hands out refreshed-login-token.
+    """
 
     class FlyteBehindProxy(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("content-length", "0")))
             method = self.path.rsplit("/", 1)[-1]
+            login = self.headers.get("authorization", "").removeprefix("Bearer ")
             if method == "GetOAuth2Metadata":
                 metadata = auth_service_pb2.GetOAuth2MetadataResponse(
-                    token_endpoint=token_endpoint, device_authorization_endpoint=device_endpoint
+                    token_endpoint=token_endpoint or f"http://{self.headers['Host']}/token",
+                    device_authorization_endpoint=device_endpoint,
                 )
                 _reply(self, HTTPStatus.OK, metadata.SerializeToString(), "application/proto")
             elif method == "GetPublicClientConfig":
@@ -759,10 +770,12 @@ def _flyte_behind_proxy(*, token_endpoint: str, device_endpoint: str = "") -> ty
                 _reply(self, HTTPStatus.OK, config.SerializeToString(), "application/proto")
             elif self.headers.get("proxy-authorization") != "Bearer proxy-token":
                 _reply(self, HTTPStatus.UNAUTHORIZED, b'{"code":"unauthenticated","message":"proxy auth required"}')
-            elif self.headers.get("authorization") != "Bearer login-token":
+            elif method == "token":
+                _reply(self, HTTPStatus.OK, b'{"access_token":"refreshed-login-token","expires_in":3600}')
+            elif login not in logins:
                 _reply(self, HTTPStatus.UNAUTHORIZED, b'{"code":"unauthenticated","message":"login expired"}')
             else:
-                user = identity_pb2.UserInfoResponse(subject="login-token")
+                user = identity_pb2.UserInfoResponse(subject=login)
                 _reply(self, HTTPStatus.OK, user.SerializeToString(), "application/proto")
 
     return FlyteBehindProxy
@@ -808,6 +821,34 @@ async def test_proxy_token_stays_off_an_external_identity_provider(auth_type: st
 
     assert response.subject == "login-token"
     assert set(idp_proxy_headers) == {None}
+
+
+@pytest.mark.asyncio
+async def test_login_refresh_reuses_the_proxy_token_rpcs_fetched(tmp_path: Path) -> None:
+    fail_proxy = tmp_path / "fail-proxy-command"
+    logins = {"login-token"}
+    fake_keyring = _FakeKeyring()
+    with (
+        patch.dict(auth_base.KeyringStore.store.__globals__, {"_get_keyring_backend": lambda: fake_keyring}),
+        _serve(_flyte_behind_proxy(logins=logins)) as endpoint,
+    ):
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="login-token", refresh_token="login-refresh")
+        )
+        client = await ClientSet.for_endpoint(
+            endpoint, insecure=False, auth_type="Pkce", proxy_command=_proxy_command(fail_proxy)
+        )
+        first = await asyncio.wait_for(client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5)
+        # The login expires and the proxy command stops working, so the refresh must reuse the RPCs' proxy token.
+        logins.remove("login-token")
+        logins.add("refreshed-login-token")
+        fail_proxy.touch()
+        second = await asyncio.wait_for(client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5)
+        cached = auth_base.KeyringStore.retrieve(endpoint)
+
+    assert (first.subject, second.subject) == ("login-token", "refreshed-login-token")
+    assert cached is not None
+    assert (cached.access_token, cached.refresh_token) == ("refreshed-login-token", "login-refresh")
 
 
 def _make_api_key(endpoint: str, client_id: str = "example-app", client_secret: str = "not-a-real-secret") -> str:
