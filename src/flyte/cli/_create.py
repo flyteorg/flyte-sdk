@@ -682,7 +682,7 @@ def config(
 @click.option(
     "--auto-activate/--no-auto-activate",
     default=True,
-    help="Whether the trigger is activated as soon as it is created. Use --no-auto-activate to create it inactive.",
+    help="Whether the trigger is activated as soon as it is created. Use `--no-auto-activate` to create it inactive.",
     show_default=True,
 )
 @click.option(
