@@ -16,6 +16,7 @@ from flyte.remote._client._connect_compat import codec_kwargs
 
 from ._authenticators.base import get_async_session
 from ._authenticators.factory import (
+    PROXY_AUTHORIZATION_HEADER,
     create_auth_interceptors,
     create_proxy_auth_interceptors,
     get_async_proxy_authenticator,
@@ -372,13 +373,14 @@ async def create_session_config(
     if proxy_command:
         proxy_authenticator = get_async_proxy_authenticator(endpoint=endpoint, proxy_command=proxy_command, **kwargs)
         auth_http_session = get_async_session(
-            ca_cert_file_path=ca_cert_file_path, proxy_authenticator=proxy_authenticator, **kwargs
+            ca_cert_file_path=ca_cert_file_path,
+            proxy_authenticator=proxy_authenticator,
+            # The proxy fronts the Flyte endpoints, so token and device endpoints on another origin never get its token.
+            proxy_origins=(endpoint, auth_endpoint or endpoint),
+            **kwargs,
         )
-        interceptors.extend(
-            create_proxy_auth_interceptors(
-                endpoint, proxy_command=proxy_command, http_session=auth_http_session, **kwargs
-            )
-        )
+        # One proxy authenticator serves RPCs and the auth session, so a login refresh reuses the RPCs' proxy token.
+        interceptors.extend(create_proxy_auth_interceptors(proxy_authenticator))
     else:
         auth_http_session = get_async_session(ca_cert_file_path=ca_cert_file_path, **kwargs)
 
@@ -394,6 +396,7 @@ async def create_session_config(
             insecure_skip_verify=insecure_skip_verify,
             ca_cert_file_path=ca_cert_file_path,
             http_session=auth_http_session,
+            proxy_auth_header=kwargs.get("header_key", PROXY_AUTHORIZATION_HEADER) if proxy_command else None,
             **kwargs,
         )
         interceptors.extend(auth_interceptors)

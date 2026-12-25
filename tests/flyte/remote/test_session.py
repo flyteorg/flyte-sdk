@@ -1,10 +1,24 @@
+import asyncio
 import contextlib
 import datetime
+import json
+import sys
+import threading
+from collections.abc import Container, Iterator
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pyqwest
 import pytest
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
+from flyteidl2.auth import auth_service_pb2, identity_pb2
 
+from flyte.remote._client.auth._authenticators import base as auth_base
+from flyte.remote._client.auth._authenticators.external_command import AsyncCommandAuthenticator
+from flyte.remote._client.auth._interceptors.auth import AuthUnaryInterceptor
 from flyte.remote._client.auth._session import (
     SessionConfig,
     _bootstrap_ssl_from_server,
@@ -13,6 +27,8 @@ from flyte.remote._client.auth._session import (
     _supports_system_certs,
     create_session_config,
 )
+from flyte.remote._client.auth.errors import AuthenticationError
+from flyte.remote._client.controlplane import ClientSet
 
 
 def _make_valid_cert_pem() -> bytes:
@@ -515,6 +531,346 @@ async def test_retry_interceptors_wrap_auth_interceptors(mock_get_session, mock_
     ]
     assert len(retry_idx) == 2
     assert all(i < auth_idx for i in retry_idx)
+
+
+class _FakeKeyring:
+    def __init__(self) -> None:
+        self.entries: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service: str, key: str) -> str | None:
+        return self.entries.get((service, key))
+
+    def set_password(self, service: str, key: str, value: str) -> None:
+        self.entries[(service, key)] = value
+
+    def delete_password(self, service: str, key: str) -> None:
+        self.entries.pop((service, key), None)
+
+
+def _proxy_command(fail_marker: Path) -> list[str]:
+    """A proxy command that prints proxy-token, and fails once fail_marker exists."""
+    return [
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import sys; sys.exit(1) if Path(sys.argv[1]).exists() else print('proxy-token')",
+        str(fail_marker),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expire_login", [False, True], ids=["cold-proxy", "warm-proxy"])
+async def test_proxy_and_login_challenges_use_their_own_credentials(tmp_path: Path, expire_login: bool) -> None:
+    fail_proxy = tmp_path / "fail-proxy-command"
+    expected_login = "Bearer login-token"
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            login = self.headers.get("authorization", "")
+            if self.headers.get("proxy-authorization") != "Bearer proxy-token":
+                status = HTTPStatus.FORBIDDEN if expire_login else HTTPStatus.UNAUTHORIZED
+                content_type = "application/json"
+                code = "permission_denied" if expire_login else "unauthenticated"
+                body = f'{{"code":"{code}","message":"proxy auth required"}}'.encode()
+            elif login != expected_login:
+                status = HTTPStatus.UNAUTHORIZED
+                content_type = "application/json"
+                body = b'{"code":"unauthenticated","message":"login expired"}'
+            else:
+                status = HTTPStatus.OK
+                content_type = "application/proto"
+                body = identity_pb2.UserInfoResponse(subject=login).SerializeToString()
+            self.send_response(status)
+            self.send_header("content-type", content_type)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    fake_keyring = _FakeKeyring()
+    with (
+        ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler) as server,
+        patch.dict(
+            auth_base.KeyringStore.store.__globals__,
+            {"_get_keyring_backend": lambda: fake_keyring},
+        ),
+    ):
+        endpoint = f"http://127.0.0.1:{server.server_address[1]}"
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="login-token", refresh_token="login-refresh")
+        )
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            client = await ClientSet.for_endpoint(
+                endpoint=endpoint,
+                insecure=False,
+                auth_type="ExternalCommand" if expire_login else "Pkce",
+                command=["echo", "refreshed-login-token"] if expire_login else None,
+                proxy_command=_proxy_command(fail_proxy),
+            )
+            response = await asyncio.wait_for(
+                client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5
+            )
+            assert response.subject == expected_login
+            if expire_login:
+                expected_login = "Bearer refreshed-login-token"
+                fail_proxy.touch()
+                response = await asyncio.wait_for(
+                    client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5
+                )
+                assert response.subject == expected_login
+        finally:
+            server.shutdown()
+            thread.join()
+        cached = auth_base.KeyringStore.retrieve(endpoint)
+        assert cached is not None
+        if expire_login:
+            assert cached.access_token == "refreshed-login-token"
+        else:
+            assert (cached.access_token, cached.refresh_token) == ("login-token", "login-refresh")
+
+
+@pytest.mark.asyncio
+async def test_proxy_command_sends_proxy_authorization_header():
+    mock_backend = MagicMock()
+    # test_keyring_store.py reimports _keyring into a fresh module, leaving auth_base.KeyringStore
+    # bound to the original module's globals, so patch that dict directly.
+    with patch.dict(
+        getattr(auth_base.KeyringStore.store, "__globals__"),
+        {"_get_keyring_backend": mock_backend},
+    ):
+        cfg = await create_session_config(
+            "dns:///localhost:8090",
+            insecure=True,
+            ca_cert_file_path="/tmp/ca.pem",
+            proxy_command=["echo", "proxy-token"],
+            command=None,
+        )
+        interceptor = next(i for i in cfg.interceptors if isinstance(i, AuthUnaryInterceptor))
+        ctx = MagicMock(request_headers={})
+        sent: list[dict[str, str]] = []
+
+        async def call_next(request: object, ctx: MagicMock) -> str:
+            sent.append(dict(ctx.request_headers))
+            if ctx.request_headers.get("proxy-authorization") != "Bearer proxy-token":
+                raise ConnectError(Code.UNAUTHENTICATED, "proxy auth required")
+            return "ok"
+
+        assert await interceptor.intercept_unary(call_next, object(), ctx) == "ok"
+        assert "authorization" not in sent[-1]
+        mock_backend.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_kwargs", "expected_header"),
+    [
+        ({"default_header_key": "x-auth"}, "x-auth"),
+        ({"default_header_key": "x-auth", "header_key": "proxy-authorization"}, "proxy-authorization"),
+    ],
+    ids=["default_header_key", "header_key-wins"],
+)
+async def test_command_authenticator_header(header_kwargs: dict[str, str], expected_header: str) -> None:
+    authenticator = AsyncCommandAuthenticator(
+        command=["echo", "token"], endpoint="https://example.com", disable_keyring=True, **header_kwargs
+    )
+
+    await authenticator.refresh_credentials()
+    auth_headers = await authenticator.get_auth_headers()
+
+    assert auth_headers is not None
+    assert auth_headers.headers == {expected_header: "Bearer token"}
+
+
+@pytest.mark.asyncio
+async def test_proxy_command_preserves_login_keyring_entry():
+    fake_keyring = _FakeKeyring()
+    endpoint = "https://example.com:443"
+
+    with patch.dict(
+        getattr(auth_base.KeyringStore.store, "__globals__"),
+        {"_get_keyring_backend": MagicMock(return_value=fake_keyring)},
+    ):
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="login-token", refresh_token="login-refresh")
+        )
+        cfg = await create_session_config(
+            "dns:///example.com:443",
+            insecure=False,
+            auth_type="Pkce",
+            proxy_command=["echo", "proxy-token"],
+        )
+        proxy_interceptor, login_interceptor = [i for i in cfg.interceptors if isinstance(i, AuthUnaryInterceptor)]
+
+        proxy_ctx = MagicMock(request_headers={})
+        sent: list[dict[str, str]] = []
+
+        async def call_next(request: object, ctx: MagicMock) -> str:
+            sent.append(dict(ctx.request_headers))
+            if ctx.request_headers.get("proxy-authorization") != "Bearer proxy-token":
+                raise ConnectError(Code.UNAUTHENTICATED, "proxy auth required")
+            return "ok"
+
+        assert await proxy_interceptor.intercept_unary(call_next, object(), proxy_ctx) == "ok"
+        assert "proxy-authorization" not in sent[0]
+        assert sent[-1]["proxy-authorization"] == "Bearer proxy-token"
+
+        cached = auth_base.KeyringStore.retrieve(endpoint)
+        assert cached is not None
+        assert cached.access_token == "login-token"
+        assert cached.refresh_token == "login-refresh"
+
+        login_ctx = MagicMock(request_headers={})
+
+        async def capture_login(request: object, ctx: MagicMock) -> dict[str, str]:
+            return dict(ctx.request_headers)
+
+        login_headers = await login_interceptor.intercept_unary(capture_login, object(), login_ctx)
+        assert login_headers == {"authorization": "Bearer login-token"}
+
+        failing_cfg = await create_session_config(
+            "dns:///example.com:443",
+            insecure=False,
+            auth_type="Pkce",
+            proxy_command=[sys.executable, "-c", "raise SystemExit(1)"],
+        )
+        failing_proxy = next(i for i in failing_cfg.interceptors if isinstance(i, AuthUnaryInterceptor))
+        with pytest.raises(AuthenticationError):
+            await failing_proxy.authenticator.refresh_credentials()
+
+        cached_after_failure = auth_base.KeyringStore.retrieve(endpoint)
+        assert cached_after_failure is not None
+        assert cached_after_failure.access_token == "login-token"
+        assert cached_after_failure.refresh_token == "login-refresh"
+
+
+def _reply(
+    handler: BaseHTTPRequestHandler, status: HTTPStatus, body: bytes, content_type: str = "application/json"
+) -> None:
+    handler.send_response(status)
+    handler.send_header("content-type", content_type)
+    handler.send_header("content-length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+@contextlib.contextmanager
+def _serve(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _flyte_behind_proxy(
+    *, logins: Container[str] = ("login-token",), token_endpoint: str = "", device_endpoint: str = ""
+) -> type[BaseHTTPRequestHandler]:
+    """Flyte behind a proxy that wants the proxy token. UserInfo also needs a login, and discovery is open.
+
+    Without a token_endpoint, Flyte serves its own behind the proxy and hands out refreshed-login-token.
+    """
+
+    class FlyteBehindProxy(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            method = self.path.rsplit("/", 1)[-1]
+            login = self.headers.get("authorization", "").removeprefix("Bearer ")
+            if method == "GetOAuth2Metadata":
+                metadata = auth_service_pb2.GetOAuth2MetadataResponse(
+                    token_endpoint=token_endpoint or f"http://{self.headers['Host']}/token",
+                    device_authorization_endpoint=device_endpoint,
+                )
+                _reply(self, HTTPStatus.OK, metadata.SerializeToString(), "application/proto")
+            elif method == "GetPublicClientConfig":
+                config = auth_service_pb2.GetPublicClientConfigResponse(
+                    client_id="flytectl", authorization_metadata_key="authorization"
+                )
+                _reply(self, HTTPStatus.OK, config.SerializeToString(), "application/proto")
+            elif self.headers.get("proxy-authorization") != "Bearer proxy-token":
+                _reply(self, HTTPStatus.UNAUTHORIZED, b'{"code":"unauthenticated","message":"proxy auth required"}')
+            elif method == "token":
+                _reply(self, HTTPStatus.OK, b'{"access_token":"refreshed-login-token","expires_in":3600}')
+            elif login not in logins:
+                _reply(self, HTTPStatus.UNAUTHORIZED, b'{"code":"unauthenticated","message":"login expired"}')
+            else:
+                user = identity_pb2.UserInfoResponse(subject=login)
+                _reply(self, HTTPStatus.OK, user.SerializeToString(), "application/proto")
+
+    return FlyteBehindProxy
+
+
+def _identity_provider(proxy_headers: list[str | None]) -> type[BaseHTTPRequestHandler]:
+    """An identity provider on another origin that records the proxy token it is sent, if any."""
+
+    class IdentityProvider(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            proxy_headers.append(self.headers.get("proxy-authorization"))
+            if self.path == "/device":
+                grant = {"device_code": "dc", "user_code": "UC", "verification_uri": "https://idp", "expires_in": 60}
+            else:
+                grant = {"access_token": "login-token", "refresh_token": "login-refresh", "expires_in": 3600}
+            _reply(self, HTTPStatus.OK, json.dumps(grant).encode())
+
+    return IdentityProvider
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "refresh_token"), [("Pkce", "login-refresh"), ("DeviceFlow", None)], ids=["pkce", "device-flow"]
+)
+async def test_proxy_token_stays_off_an_external_identity_provider(auth_type: str, refresh_token: str | None) -> None:
+    idp_proxy_headers: list[str | None] = []
+    fake_keyring = _FakeKeyring()
+    with (
+        patch.dict(auth_base.KeyringStore.store.__globals__, {"_get_keyring_backend": lambda: fake_keyring}),
+        _serve(_identity_provider(idp_proxy_headers)) as idp,
+        _serve(_flyte_behind_proxy(token_endpoint=f"{idp}/token", device_endpoint=f"{idp}/device")) as endpoint,
+    ):
+        # PKCE refreshes the expired login at the token endpoint. Device flow has no refresh token, so it also
+        # calls the device endpoint.
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="expired-login", refresh_token=refresh_token)
+        )
+        client = await ClientSet.for_endpoint(
+            endpoint, insecure=False, auth_type=auth_type, proxy_command=["echo", "proxy-token"]
+        )
+        response = await asyncio.wait_for(client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5)
+
+    assert response.subject == "login-token"
+    assert set(idp_proxy_headers) == {None}
+
+
+@pytest.mark.asyncio
+async def test_login_refresh_reuses_the_proxy_token_rpcs_fetched(tmp_path: Path) -> None:
+    fail_proxy = tmp_path / "fail-proxy-command"
+    logins = {"login-token"}
+    fake_keyring = _FakeKeyring()
+    with (
+        patch.dict(auth_base.KeyringStore.store.__globals__, {"_get_keyring_backend": lambda: fake_keyring}),
+        _serve(_flyte_behind_proxy(logins=logins)) as endpoint,
+    ):
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="login-token", refresh_token="login-refresh")
+        )
+        client = await ClientSet.for_endpoint(
+            endpoint, insecure=False, auth_type="Pkce", proxy_command=_proxy_command(fail_proxy)
+        )
+        first = await asyncio.wait_for(client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5)
+        # The login expires and the proxy command stops working, so the refresh must reuse the RPCs' proxy token.
+        logins.remove("login-token")
+        logins.add("refreshed-login-token")
+        fail_proxy.touch()
+        second = await asyncio.wait_for(client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5)
+        cached = auth_base.KeyringStore.retrieve(endpoint)
+
+    assert (first.subject, second.subject) == ("login-token", "refreshed-login-token")
+    assert cached is not None
+    assert (cached.access_token, cached.refresh_token) == ("refreshed-login-token", "login-refresh")
 
 
 def _make_api_key(endpoint: str, client_id: str = "example-app", client_secret: str = "not-a-real-secret") -> str:

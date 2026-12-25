@@ -50,7 +50,9 @@ async def test_a_forced_refresh_on_its_own_still_fetches():
     "create",
     [
         lambda: factory.create_auth_interceptors("dns:///localhost"),
-        lambda: factory.create_proxy_auth_interceptors("dns:///localhost", proxy_command=["token"]),
+        lambda: factory.create_proxy_auth_interceptors(
+            factory.get_async_proxy_authenticator(endpoint="dns:///localhost", proxy_command=["token"])
+        ),
     ],
 )
 def test_unary_and_streaming_interceptors_share_one_authenticator(create):

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import typing
 
 from flyte.remote._client.auth._authenticators.base import Authenticator
@@ -5,6 +7,13 @@ from flyte.remote._client.auth._authenticators.external_command import (
     AsyncCommandAuthenticator,
 )
 from flyte.remote._client.auth._client_config import AuthType, ClientConfigStore, RemoteClientConfigStore
+
+if typing.TYPE_CHECKING:
+    import pyqwest
+
+    from flyte.remote._client.auth._interceptors.auth import _BaseAuthInterceptor
+
+PROXY_AUTHORIZATION_HEADER: str = "proxy-authorization"
 
 
 def _shared(factory: typing.Callable[[], Authenticator]) -> typing.Callable[[], Authenticator]:
@@ -21,13 +30,20 @@ def _shared(factory: typing.Callable[[], Authenticator]) -> typing.Callable[[], 
     return get
 
 
-def create_auth_interceptors(endpoint: str, http_client=None, **kwargs) -> list:
+def create_auth_interceptors(
+    endpoint: str,
+    http_client: pyqwest.Client | None = None,
+    *,
+    proxy_auth_header: str | None = None,
+    **kwargs: typing.Any,
+) -> list[_BaseAuthInterceptor]:
     """
     Returns a list of ConnectRPC interceptors to perform an OAuth2.0 auth flow.
 
     Args:
         endpoint: The endpoint URL for authentication
-        http_client: Optional httpx.AsyncClient for the config store
+        http_client: HTTP transport for auth discovery
+        proxy_auth_header: Defer login retries when the configured proxy header is absent
         kwargs: Additional arguments passed to the authenticator, including:
             - insecure: Whether to use an insecure channel
             - insecure_skip_verify: Whether to skip SSL certificate verification
@@ -69,27 +85,20 @@ def create_auth_interceptors(endpoint: str, http_client=None, **kwargs) -> list:
 
     get_authenticator = _shared(authenticator_factory)
     return [
-        AuthUnaryInterceptor(get_authenticator),
-        AuthClientStreamInterceptor(get_authenticator),
-        AuthServerStreamInterceptor(get_authenticator),
-        AuthBidiStreamInterceptor(get_authenticator),
+        AuthUnaryInterceptor(get_authenticator=get_authenticator, proxy_auth_header=proxy_auth_header),
+        AuthClientStreamInterceptor(get_authenticator=get_authenticator, proxy_auth_header=proxy_auth_header),
+        AuthServerStreamInterceptor(get_authenticator=get_authenticator, proxy_auth_header=proxy_auth_header),
+        AuthBidiStreamInterceptor(get_authenticator=get_authenticator, proxy_auth_header=proxy_auth_header),
     ]
 
 
-def create_proxy_auth_interceptors(endpoint: str, proxy_command: typing.List[str], **kwargs) -> list:
+def create_proxy_auth_interceptors(proxy_authenticator: Authenticator) -> list[_BaseAuthInterceptor]:
     """
     Returns a list of ConnectRPC interceptors to perform authentication with a proxy in front of Flyte.
 
     Args:
-        endpoint: The endpoint URL for authentication
-        proxy_command: Command to execute to get proxy authentication token
-        kwargs: Additional arguments passed to the authenticator, including:
-            - proxy_env: Environment variables for the proxy command
-            - proxy_timeout: Timeout for the proxy command
-            - header_key: Header key to use for authentication (defaults to "proxy-authorization")
-            - http_session: httpx.AsyncClient session to use for requests
-            - verify: Whether to verify SSL certificates
-            - ca_cert_path: Optional path to CA certificate file
+        proxy_authenticator: The authenticator that fetches the proxy token. The auth HTTP session uses the same
+            one, so RPCs and OAuth requests share one proxy token.
 
     Returns:
         List of ConnectRPC interceptors
@@ -101,10 +110,9 @@ def create_proxy_auth_interceptors(endpoint: str, proxy_command: typing.List[str
         AuthUnaryInterceptor,
     )
 
-    def authenticator_factory() -> Authenticator:
-        return get_async_proxy_authenticator(endpoint=endpoint, proxy_command=proxy_command, **kwargs)
+    def get_authenticator() -> Authenticator:
+        return proxy_authenticator
 
-    get_authenticator = _shared(authenticator_factory)
     return [
         AuthUnaryInterceptor(get_authenticator),
         AuthClientStreamInterceptor(get_authenticator),
@@ -236,6 +244,9 @@ def get_async_proxy_authenticator(endpoint: str, *, proxy_command: typing.List[s
     Returns:
         An authenticator instance for proxy authentication
     """
-    return AsyncCommandAuthenticator(
-        endpoint=endpoint, command=proxy_command, header_key="proxy-authorization", **kwargs
-    )
+    # kwargs is shared with the regular authenticator, so its own `command` would collide with proxy_command.
+    kwargs.pop("command", None)
+    kwargs.setdefault("header_key", PROXY_AUTHORIZATION_HEADER)
+    # Proxy tokens share the endpoint with login tokens, so do not read, overwrite, or delete the keyring entry.
+    kwargs["disable_keyring"] = True
+    return AsyncCommandAuthenticator(endpoint=endpoint, command=proxy_command, **kwargs)
