@@ -373,7 +373,11 @@ async def create_session_config(
     if proxy_command:
         proxy_authenticator = get_async_proxy_authenticator(endpoint=endpoint, proxy_command=proxy_command, **kwargs)
         auth_http_session = get_async_session(
-            ca_cert_file_path=ca_cert_file_path, proxy_authenticator=proxy_authenticator, **kwargs
+            ca_cert_file_path=ca_cert_file_path,
+            proxy_authenticator=proxy_authenticator,
+            # The proxy fronts the Flyte endpoints, so token and device endpoints on another origin never get its token.
+            proxy_origins=(endpoint, auth_endpoint or endpoint),
+            **kwargs,
         )
         interceptors.extend(
             create_proxy_auth_interceptors(

@@ -1,8 +1,10 @@
 import asyncio
 import contextlib
 import datetime
+import json
 import sys
 import threading
+from collections.abc import Iterator
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,7 +14,7 @@ import pyqwest
 import pytest
 from connectrpc.code import Code
 from connectrpc.errors import ConnectError
-from flyteidl2.auth import identity_pb2
+from flyteidl2.auth import auth_service_pb2, identity_pb2
 
 from flyte.remote._client.auth._authenticators import base as auth_base
 from flyte.remote._client.auth._interceptors.auth import AuthUnaryInterceptor
@@ -714,6 +716,98 @@ async def test_proxy_command_preserves_login_keyring_entry():
         assert cached_after_failure is not None
         assert cached_after_failure.access_token == "login-token"
         assert cached_after_failure.refresh_token == "login-refresh"
+
+
+def _reply(
+    handler: BaseHTTPRequestHandler, status: HTTPStatus, body: bytes, content_type: str = "application/json"
+) -> None:
+    handler.send_response(status)
+    handler.send_header("content-type", content_type)
+    handler.send_header("content-length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+@contextlib.contextmanager
+def _serve(handler: type[BaseHTTPRequestHandler]) -> Iterator[str]:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def _flyte_behind_proxy(*, token_endpoint: str, device_endpoint: str = "") -> type[BaseHTTPRequestHandler]:
+    """Flyte behind a proxy that wants the proxy token. UserInfo also needs the login, and discovery is open."""
+
+    class FlyteBehindProxy(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            method = self.path.rsplit("/", 1)[-1]
+            if method == "GetOAuth2Metadata":
+                metadata = auth_service_pb2.GetOAuth2MetadataResponse(
+                    token_endpoint=token_endpoint, device_authorization_endpoint=device_endpoint
+                )
+                _reply(self, HTTPStatus.OK, metadata.SerializeToString(), "application/proto")
+            elif method == "GetPublicClientConfig":
+                config = auth_service_pb2.GetPublicClientConfigResponse(
+                    client_id="flytectl", authorization_metadata_key="authorization"
+                )
+                _reply(self, HTTPStatus.OK, config.SerializeToString(), "application/proto")
+            elif self.headers.get("proxy-authorization") != "Bearer proxy-token":
+                _reply(self, HTTPStatus.UNAUTHORIZED, b'{"code":"unauthenticated","message":"proxy auth required"}')
+            elif self.headers.get("authorization") != "Bearer login-token":
+                _reply(self, HTTPStatus.UNAUTHORIZED, b'{"code":"unauthenticated","message":"login expired"}')
+            else:
+                user = identity_pb2.UserInfoResponse(subject="login-token")
+                _reply(self, HTTPStatus.OK, user.SerializeToString(), "application/proto")
+
+    return FlyteBehindProxy
+
+
+def _identity_provider(proxy_headers: list[str | None]) -> type[BaseHTTPRequestHandler]:
+    """An identity provider on another origin that records the proxy token it is sent, if any."""
+
+    class IdentityProvider(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("content-length", "0")))
+            proxy_headers.append(self.headers.get("proxy-authorization"))
+            if self.path == "/device":
+                grant = {"device_code": "dc", "user_code": "UC", "verification_uri": "https://idp", "expires_in": 60}
+            else:
+                grant = {"access_token": "login-token", "refresh_token": "login-refresh", "expires_in": 3600}
+            _reply(self, HTTPStatus.OK, json.dumps(grant).encode())
+
+    return IdentityProvider
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "refresh_token"), [("Pkce", "login-refresh"), ("DeviceFlow", None)], ids=["pkce", "device-flow"]
+)
+async def test_proxy_token_stays_off_an_external_identity_provider(auth_type: str, refresh_token: str | None) -> None:
+    idp_proxy_headers: list[str | None] = []
+    fake_keyring = _FakeKeyring()
+    with (
+        patch.dict(auth_base.KeyringStore.store.__globals__, {"_get_keyring_backend": lambda: fake_keyring}),
+        _serve(_identity_provider(idp_proxy_headers)) as idp,
+        _serve(_flyte_behind_proxy(token_endpoint=f"{idp}/token", device_endpoint=f"{idp}/device")) as endpoint,
+    ):
+        # PKCE refreshes the expired login at the token endpoint. Device flow has no refresh token, so it also
+        # calls the device endpoint.
+        auth_base.KeyringStore.store(
+            auth_base.Credentials(for_endpoint=endpoint, access_token="expired-login", refresh_token=refresh_token)
+        )
+        client = await ClientSet.for_endpoint(
+            endpoint, insecure=False, auth_type=auth_type, proxy_command=["echo", "proxy-token"]
+        )
+        response = await asyncio.wait_for(client.identity_service.user_info(identity_pb2.UserInfoRequest()), timeout=5)
+
+    assert response.subject == "login-token"
+    assert set(idp_proxy_headers) == {None}
 
 
 def _make_api_key(endpoint: str, client_id: str = "example-app", client_secret: str = "not-a-real-secret") -> str:

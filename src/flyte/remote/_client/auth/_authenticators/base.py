@@ -227,27 +227,35 @@ class Authenticator(object):
         ...
 
 
+def _origin(url: httpx.URL) -> tuple[str, str, int | None]:
+    # httpx lowercases the host and drops a port that is the default for the scheme.
+    return url.scheme, url.host, url.port
+
+
 class AsyncAuthenticatedClient(httpx.AsyncClient):
     """
-    An httpx.AsyncClient that automatically adds authentication headers to requests.
+    An httpx.AsyncClient that automatically adds authentication headers to requests for the given origins.
     This class extends httpx.AsyncClient which is inherently async for network operations.
     """
 
-    def __init__(self, authenticator: Authenticator, **kwargs):
+    def __init__(self, authenticator: Authenticator, *, origins: typing.Iterable[str], **kwargs):
         """
         Initialize the authenticated client.
 
         Args:
             authenticator: The authenticator to use for authentication
+            origins: URLs whose origins get the authentication headers. Requests to other origins are sent without
+                them.
             kwargs: Additional arguments passed to the httpx.AsyncClient constructor
         """
         super().__init__(**kwargs)
         self.auth_adapter = AsyncAuthenticationHTTPAdapter(authenticator)
         self.authenticator = authenticator
+        self._origins = frozenset(_origin(httpx.URL(url)) for url in origins)
 
     async def send(self, request: httpx.Request, **kwargs) -> httpx.Response:
         """
-        Sends the request with added authentication headers.
+        Sends the request with added authentication headers if it goes to one of the client's origins.
         Must be async because it performs network IO operations and may need to refresh credentials.
         If the response returns a 401 status code, refreshes the credentials and retries the request.
 
@@ -262,6 +270,10 @@ class AsyncAuthenticatedClient(httpx.AsyncClient):
         Returns:
             The response object.
         """
+        # Discovered token and device endpoints can belong to an external identity provider, which must not get
+        # this credential.
+        if _origin(request.url) not in self._origins:
+            return await super().send(request, **kwargs)
 
         creds_id = await self.auth_adapter.add_auth_header(request)
         response = await super().send(request, **kwargs)
@@ -312,7 +324,11 @@ class AsyncAuthenticationHTTPAdapter:
 
 
 def upgrade_async_session_to_proxy_authenticated(
-    http_session: httpx.AsyncClient, proxy_authenticator: typing.Optional[Authenticator] = None, **kwargs
+    http_session: httpx.AsyncClient,
+    proxy_authenticator: typing.Optional[Authenticator] = None,
+    *,
+    proxy_origins: typing.Iterable[str] = (),
+    **kwargs,
 ) -> httpx.AsyncClient:
     """
     Given an httpx.AsyncClient, it returns a new session that uses AsyncAuthenticationHTTPAdapter
@@ -321,6 +337,7 @@ def upgrade_async_session_to_proxy_authenticated(
     Args:
         http_session: httpx.AsyncClient Precreated session
         proxy_authenticator: Optional authenticator for proxy authentication
+        proxy_origins: URLs behind the proxy. Only requests to their origins carry the proxy credential.
         kwargs: Additional arguments passed to AsyncAuthenticatedClient, which may include:
             - auth: Authentication implementation to use
             - params: Query parameters to include in request URLs
@@ -345,7 +362,7 @@ def upgrade_async_session_to_proxy_authenticated(
         httpx.AsyncClient with authentication
     """
     if proxy_authenticator:
-        return AsyncAuthenticatedClient(proxy_authenticator, **kwargs)
+        return AsyncAuthenticatedClient(proxy_authenticator, origins=proxy_origins, **kwargs)
     else:
         return http_session
 
@@ -354,6 +371,7 @@ def get_async_session(
     proxy_authenticator: Authenticator | None = None,
     ca_cert_path: str | None = None,
     verify: bool | None = None,
+    proxy_origins: typing.Iterable[str] = (),
     **kwargs,
 ) -> httpx.AsyncClient:
     """
@@ -366,6 +384,7 @@ def get_async_session(
         proxy_authenticator: Optional authenticator for proxy authentication
         ca_cert_path: Optional path to CA certificate file for SSL verification
         verify: Optional SSL verification mode (True/False/path to certificate)
+        proxy_origins: URLs behind the proxy. Only requests to their origins carry the proxy credential.
         kwargs: Additional keyword arguments passed to httpx.AsyncClient constructor and AsyncAuthenticatedClient,
             which may include:
                - auth: Authentication implementation to use
@@ -436,6 +455,6 @@ def get_async_session(
     http_session = httpx.AsyncClient(**client_kwargs)
     if proxy_authenticator:
         http_session = upgrade_async_session_to_proxy_authenticated(
-            http_session, proxy_authenticator=proxy_authenticator, **client_kwargs
+            http_session, proxy_authenticator=proxy_authenticator, proxy_origins=proxy_origins, **client_kwargs
         )
     return http_session
