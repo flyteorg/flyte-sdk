@@ -12,13 +12,13 @@ class AsyncCommandAuthenticator(Authenticator):
     This Authenticator retrieves access_token using the provided command
     """
 
-    def __init__(self, command: typing.Optional[typing.List[str]], header_key: str = "authorization", **kwargs):
+    def __init__(self, command: typing.Optional[typing.List[str]], header_key: typing.Optional[str] = None, **kwargs):
         """
         Initialize the command authenticator.
 
         Args:
             command: List of command strings to execute for token retrieval
-            header_key: Header the token is sent in (defaults to "authorization")
+            header_key: Header the token is sent in. Overrides default_header_key, which defaults to "authorization".
             kwargs: Additional keyword arguments passed to the base Authenticator
                 **Keyword Arguments passed to base Authenticator**:
             endpoint: The endpoint URL for authentication
@@ -29,6 +29,7 @@ class AsyncCommandAuthenticator(Authenticator):
             http_proxy_url: Optional HTTP proxy URL
             verify: Whether to verify SSL certificates (default: True)
             ca_cert_path: Optional path to CA certificate file
+            default_header_key: Header the token is sent in when header_key is not given
                 **Additional Keyword Arguments**:
             proxy_env: Environment variables for the command execution
             proxy_timeout: Timeout for command execution
@@ -36,7 +37,9 @@ class AsyncCommandAuthenticator(Authenticator):
         self._cmd = command
         if not self._cmd:
             raise AuthenticationError("Command cannot be empty for command authenticator")
-        super().__init__(default_header_key=header_key, **kwargs)
+        if header_key is not None:
+            kwargs["default_header_key"] = header_key
+        super().__init__(**kwargs)
 
     async def _do_refresh_credentials(self) -> Credentials:
         """

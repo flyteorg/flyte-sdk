@@ -17,6 +17,7 @@ from connectrpc.errors import ConnectError
 from flyteidl2.auth import auth_service_pb2, identity_pb2
 
 from flyte.remote._client.auth._authenticators import base as auth_base
+from flyte.remote._client.auth._authenticators.external_command import AsyncCommandAuthenticator
 from flyte.remote._client.auth._interceptors.auth import AuthUnaryInterceptor
 from flyte.remote._client.auth._session import (
     SessionConfig,
@@ -658,6 +659,27 @@ async def test_proxy_command_sends_proxy_authorization_header():
         assert await interceptor.intercept_unary(call_next, object(), ctx) == "ok"
         assert "authorization" not in sent[-1]
         mock_backend.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("header_kwargs", "expected_header"),
+    [
+        ({"default_header_key": "x-auth"}, "x-auth"),
+        ({"default_header_key": "x-auth", "header_key": "proxy-authorization"}, "proxy-authorization"),
+    ],
+    ids=["default_header_key", "header_key-wins"],
+)
+async def test_command_authenticator_header(header_kwargs: dict[str, str], expected_header: str) -> None:
+    authenticator = AsyncCommandAuthenticator(
+        command=["echo", "token"], endpoint="https://example.com", disable_keyring=True, **header_kwargs
+    )
+
+    await authenticator.refresh_credentials()
+    auth_headers = await authenticator.get_auth_headers()
+
+    assert auth_headers is not None
+    assert auth_headers.headers == {expected_header: "Bearer token"}
 
 
 @pytest.mark.asyncio
