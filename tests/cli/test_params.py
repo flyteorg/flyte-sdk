@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import click
 import pytest
+from click.testing import CliRunner
 from flyteidl2.core.interface_pb2 import Variable
 from flyteidl2.core.types_pb2 import LiteralType, SimpleType
 
@@ -86,6 +87,21 @@ def test_datetime_type_accepts_iso8601(value, expected):
 def test_datetime_type_rejects_invalid_with_bad_parameter(value):
     with pytest.raises(click.BadParameter):
         DateTimeType().convert(value, param=None, ctx=None)
+
+
+@pytest.mark.parametrize("args", [[], ["--d", "2025-03-04"]])
+def test_date_option_accepts_date_default(args):
+    """A `datetime.date` default must reach the task as a date, like a date typed on the command line."""
+    literal_var = Variable(type=LiteralType(simple=SimpleType.DATETIME), description="")
+    option = to_click_option(
+        input_name="d", literal_var=literal_var, python_type=datetime.date, default_val=datetime.date(2024, 1, 2)
+    )
+    seen = {}
+    cmd = click.Command("cmd", params=[option], callback=lambda d: seen.setdefault("d", d))
+    result = CliRunner().invoke(cmd, args)
+
+    assert result.exception is None, result.output
+    assert seen["d"] == (datetime.date(2025, 3, 4) if args else datetime.date(2024, 1, 2))
 
 
 def test_boolean_flag_false_default():
