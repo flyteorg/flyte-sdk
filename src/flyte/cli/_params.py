@@ -229,7 +229,7 @@ def parse_human_durations(text: str) -> list[datetime.timedelta]:
         new_part = part.strip().lower()
 
         # Match 1:24 or :45
-        m_colon = re.match(r"^(?:(\d+):)?(\d+)$", new_part)
+        m_colon = re.match(r"^(?:(\d*):)?(\d+)$", new_part)
         if m_colon:
             minutes = int(m_colon.group(1)) if m_colon.group(1) else 0
             seconds = int(m_colon.group(2))

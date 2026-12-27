@@ -12,7 +12,7 @@ import pytest
 from flyteidl2.core.interface_pb2 import Variable
 from flyteidl2.core.types_pb2 import LiteralType, SimpleType
 
-from flyte.cli._params import DateTimeType, EnumParamType, JsonParamType, to_click_option
+from flyte.cli._params import DateTimeType, DurationParamType, EnumParamType, JsonParamType, to_click_option
 from flyte.cli._run import RunArguments
 from flyte.io import DataFrame, Dir, File
 
@@ -86,6 +86,21 @@ def test_datetime_type_accepts_iso8601(value, expected):
 def test_datetime_type_rejects_invalid_with_bad_parameter(value):
     with pytest.raises(click.BadParameter):
         DateTimeType().convert(value, param=None, ctx=None)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        # ":22" is advertised in DurationParamType.name.
+        (":22", datetime.timedelta(seconds=22)),
+        ("1:24", datetime.timedelta(minutes=1, seconds=24)),
+        ("22", datetime.timedelta(seconds=22)),
+        ("10 days | :30", datetime.timedelta(days=10, seconds=30)),
+        ("PT1H", datetime.timedelta(hours=1)),
+    ],
+)
+def test_duration_type_accepts_advertised_forms(value, expected):
+    assert DurationParamType().convert(value, param=None, ctx=None) == expected
 
 
 def test_boolean_flag_false_default():
