@@ -349,6 +349,36 @@ async def test_format_correct(ctx_with_test_raw_data_path):
     # assert res.format == "avro"
 
 
+@pytest.mark.parametrize(
+    "annotation, expected_format",
+    [((), "parquet"), (("parquet",), "parquet"), (("csv",), "csv"), ((OrderedDict(name=str, age=int), "csv"), "csv")],
+    ids=["undeclared", "parquet", "csv", "columns_and_csv"],
+)
+@pytest.mark.asyncio
+async def test_raw_dataframe_uses_declared_format(annotation, expected_format, ctx_with_test_raw_data_path):
+    """A task returning a bare pd.DataFrame writes the format its return annotation declares."""
+    annotated = typing.Annotated[(pd.DataFrame, *annotation)] if annotation else pd.DataFrame
+    original = generate_pandas()
+
+    lit = await TypeEngine.to_literal(original, annotated, TypeEngine.to_literal_type(annotated))
+
+    sd = lit.scalar.structured_dataset
+    assert sd.metadata.structured_dataset_type.format == expected_format
+    if expected_format == "csv":
+        pd.testing.assert_frame_equal(pd.read_csv(Path(sd.uri) / "data.csv"), original)
+    pd.testing.assert_frame_equal(await TypeEngine.to_python_value(lit, pd.DataFrame), original)
+
+
+@pytest.mark.asyncio
+async def test_raw_dataframe_with_unknown_format_fails(ctx_with_test_raw_data_path, monkeypatch):
+    """Same error as for a flyte.io.DataFrame, instead of silently writing parquet."""
+    # Other tests in this module register handlers for local files only, which would be used as a fallback here.
+    monkeypatch.delitem(DataFrameTransformerEngine.ENCODERS[pd.DataFrame], "file", raising=False)
+    annotated = typing.Annotated[pd.DataFrame, "no-such-format"]
+    with pytest.raises(ValueError, match="Failed to find a handler"):
+        await TypeEngine.to_literal(generate_pandas(), annotated, TypeEngine.to_literal_type(annotated))
+
+
 def test_protocol_detection(ctx_with_test_raw_data_path):
     # We don't register defaults to the transformer engine
     assert pd.DataFrame not in DataFrameTransformerEngine.DEFAULT_PROTOCOLS
