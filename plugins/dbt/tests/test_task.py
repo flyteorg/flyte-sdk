@@ -15,6 +15,7 @@ from flyteplugins.dbt import DbtInvocationError, DbtNodeResult, DbtTask, DbtTask
 from flyteplugins.dbt.runner import (
     callback_import_paths,
     dbt_results_to_html,
+    hook_import_paths,
     import_callback,
     invoke_dbt,
     write_dbt_report,
@@ -24,6 +25,14 @@ ROOT_DIR = Path(__file__).resolve().parents[3]
 
 
 def custom_dbt_callback(event):
+    return None
+
+
+def prepare_dbt_environment():
+    return None
+
+
+def clean_up_dbt_environment():
     return None
 
 
@@ -77,7 +86,7 @@ def test_dbt_task_container_args_include_resolver():
     assert args[resolver_index + 1] == "flyteplugins.dbt.resolver.DbtTaskResolver"
     loader_args = args[resolver_index + 2 :]
     assert loader_args[:2] == ["name", "dbt-test"]
-    assert loader_args[-2:] == ["callbacks_json", "[]"]
+    assert loader_args[-6:] == ["callbacks_json", "[]", "before_dbt", "", "after_dbt", ""]
 
 
 def test_dbt_task_registers_with_environment_and_inherits_settings():
@@ -116,7 +125,7 @@ def test_dbt_task_registers_with_environment_and_inherits_settings():
     resolver_index = args.index("--resolver")
     loader_args = args[resolver_index + 2 :]
     assert loader_args[:2] == ["name", "dbt-env.dbt-test"]
-    assert loader_args[-2:] == ["callbacks_json", "[]"]
+    assert loader_args[-6:] == ["callbacks_json", "[]", "before_dbt", "", "after_dbt", ""]
 
 
 def test_dbt_task_environment_settings_can_be_overridden():
@@ -165,6 +174,8 @@ def test_dbt_task_override_preserves_dbt_task_state():
     task = DbtTask(
         name="dbt-test",
         callbacks=[custom_dbt_callback],
+        before_dbt=prepare_dbt_environment,
+        after_dbt=clean_up_dbt_environment,
     )
 
     overridden = task.override(queue="dbt-queue")
@@ -173,6 +184,8 @@ def test_dbt_task_override_preserves_dbt_task_state():
     assert not isinstance(overridden, AsyncFunctionTaskTemplate)
     assert overridden.queue == "dbt-queue"
     assert overridden.callbacks == [custom_dbt_callback]
+    assert overridden.before_dbt is prepare_dbt_environment
+    assert overridden.after_dbt is clean_up_dbt_environment
 
 
 def test_dbt_task_resolver_round_trips_task():
@@ -183,6 +196,8 @@ def test_dbt_task_resolver_round_trips_task():
         profile="jaffle_shop",
         target_path="flyte-target",
         callbacks=[custom_dbt_callback],
+        before_dbt=prepare_dbt_environment,
+        after_dbt=clean_up_dbt_environment,
     )
     resolver = DbtTaskResolver()
 
@@ -196,6 +211,8 @@ def test_dbt_task_resolver_round_trips_task():
     assert reconstructed.profile == "jaffle_shop"
     assert reconstructed.target_path == "flyte-target"
     assert reconstructed.callbacks == ["test_task:custom_dbt_callback"]
+    assert reconstructed.before_dbt == "test_task:prepare_dbt_environment"
+    assert reconstructed.after_dbt == "test_task:clean_up_dbt_environment"
 
 
 def test_dbt_task_resolver_serializes_callbacks_as_json():
@@ -207,7 +224,31 @@ def test_dbt_task_resolver_serializes_callbacks_as_json():
 
     loader_args = resolver.loader_args(task)
 
-    assert loader_args[-2:] == ["callbacks_json", json.dumps(["test_task:custom_dbt_callback"])]
+    assert loader_args[-6:] == [
+        "callbacks_json",
+        json.dumps(["test_task:custom_dbt_callback"]),
+        "before_dbt",
+        "",
+        "after_dbt",
+        "",
+    ]
+
+
+def test_dbt_task_resolver_serializes_hook_import_paths():
+    task = DbtTask(
+        name="dbt-test",
+        before_dbt="test_task:prepare_dbt_environment",
+        after_dbt=clean_up_dbt_environment,
+    )
+
+    loader_args = DbtTaskResolver().loader_args(task)
+
+    assert loader_args[-4:] == [
+        "before_dbt",
+        "test_task:prepare_dbt_environment",
+        "after_dbt",
+        "test_task:clean_up_dbt_environment",
+    ]
 
 
 def test_dbt_callback_import_paths_rejects_non_importable_callbacks():
@@ -224,6 +265,16 @@ def test_dbt_callback_import_paths_rejects_non_importable_callbacks():
 def test_dbt_callback_import_paths_validates_string_callbacks():
     with pytest.raises(ModuleNotFoundError):
         callback_import_paths(["not_a_real_module.callback"])
+
+
+def test_dbt_task_hook_import_paths_validate_and_resolve_hooks():
+    paths = hook_import_paths([prepare_dbt_environment, "test_task:clean_up_dbt_environment"])
+
+    assert paths == ["test_task:prepare_dbt_environment", "test_task:clean_up_dbt_environment"]
+    with pytest.raises(ValueError, match="importable functions"):
+        hook_import_paths([lambda: None])
+    with pytest.raises(ModuleNotFoundError):
+        hook_import_paths(["not_a_real_module.hook"])
 
 
 def test_dbt_callback_import_paths_support_staticmethod_callbacks():
@@ -328,6 +379,8 @@ def test_dbt_task_forward_invokes_once(tmp_path):
             "--full-refresh",
         ],
         callbacks=[],
+        before_dbt=None,
+        after_dbt=None,
     )
 
 
@@ -341,6 +394,8 @@ def test_dbt_task_command_string_can_include_subcommand_tokens():
     p.assert_called_once_with(
         ["docs", "generate", "--target-path", "flyte-target"],
         callbacks=[],
+        before_dbt=None,
+        after_dbt=None,
     )
 
 
@@ -354,6 +409,8 @@ def test_dbt_task_command_accepts_list_tokens():
     p.assert_called_once_with(
         ["source", "freshness", "--select", "source:raw"],
         callbacks=[],
+        before_dbt=None,
+        after_dbt=None,
     )
 
 
@@ -368,6 +425,8 @@ def test_dbt_task_forward_passes_custom_callbacks():
     task = DbtTask(
         name="dbt-test",
         callbacks=[custom_dbt_callback],
+        before_dbt=prepare_dbt_environment,
+        after_dbt="test_task:clean_up_dbt_environment",
     )
 
     with patch("flyteplugins.dbt.task.invoke_dbt", return_value=[]) as p:
@@ -377,6 +436,8 @@ def test_dbt_task_forward_passes_custom_callbacks():
     p.assert_called_once_with(
         ["test", "--quiet"],
         callbacks=[custom_dbt_callback],
+        before_dbt=prepare_dbt_environment,
+        after_dbt="test_task:clean_up_dbt_environment",
     )
 
 
@@ -494,6 +555,53 @@ def test_invoke_dbt_passes_custom_callbacks_to_runner():
     assert result == []
     callbacks = dbt_cli_main_module.dbtRunner.call_args.kwargs["callbacks"]
     assert callbacks == [custom_dbt_callback]
+
+
+def test_invoke_dbt_runs_hooks_before_and_after_dbt():
+    events = []
+
+    def before_dbt():
+        events.append("before")
+
+    def after_dbt():
+        events.append("after")
+
+    runner = Mock()
+    runner.invoke.side_effect = lambda args: events.append("dbt") or Mock(success=True, result=[], exception=None)
+    dbt_module = types.ModuleType("dbt")
+    dbt_cli_module = types.ModuleType("dbt.cli")
+    dbt_cli_main_module = types.ModuleType("dbt.cli.main")
+    dbt_cli_main_module.dbtRunner = Mock(return_value=runner)
+
+    with (
+        patch.dict(
+            sys.modules,
+            {"dbt": dbt_module, "dbt.cli": dbt_cli_module, "dbt.cli.main": dbt_cli_main_module},
+        ),
+        patch("flyteplugins.dbt.runner.write_dbt_report", side_effect=lambda results: events.append("report")),
+    ):
+        invoke_dbt(["build"], before_dbt=before_dbt, after_dbt=after_dbt)
+
+    assert events == ["before", "dbt", "report", "after"]
+
+
+def test_invoke_dbt_runs_after_hook_when_dbt_raises():
+    events = []
+    runner = Mock()
+    runner.invoke.side_effect = RuntimeError("dbt failed")
+    dbt_module = types.ModuleType("dbt")
+    dbt_cli_module = types.ModuleType("dbt.cli")
+    dbt_cli_main_module = types.ModuleType("dbt.cli.main")
+    dbt_cli_main_module.dbtRunner = Mock(return_value=runner)
+
+    with patch.dict(
+        sys.modules,
+        {"dbt": dbt_module, "dbt.cli": dbt_cli_module, "dbt.cli.main": dbt_cli_main_module},
+    ):
+        with pytest.raises(RuntimeError, match="dbt failed"):
+            invoke_dbt(["build"], after_dbt=lambda: events.append("after"))
+
+    assert events == ["after"]
 
 
 def test_invoke_dbt_summarizes_wrapped_runner_result():

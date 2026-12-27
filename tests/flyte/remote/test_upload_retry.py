@@ -209,7 +209,7 @@ async def test_upload_honors_retry_after_seconds(upload_file):
         ctx.__aexit__.return_value = False
         mock_cls.return_value = ctx
 
-        with patch("flyte.remote._data.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        with patch("flyte.remote._data.asyncio", sleep=AsyncMock()) as mock_asyncio:
             result = await _upload_with_retry(
                 upload_file, "https://signed.url/upload", {}, verify=True, max_retries=3, min_backoff_sec=0.01
             )
@@ -217,7 +217,7 @@ async def test_upload_honors_retry_after_seconds(upload_file):
         assert result.status_code == 200
         assert client.put.call_count == 2
         # Honored the Retry-After value (2s) rather than the exponential value (~0.01s).
-        mock_sleep.assert_awaited_once_with(2.0)
+        mock_asyncio.sleep.assert_awaited_once_with(2.0)
 
 
 @pytest.mark.asyncio
@@ -234,7 +234,7 @@ async def test_upload_caps_absurd_retry_after(upload_file):
         ctx.__aexit__.return_value = False
         mock_cls.return_value = ctx
 
-        with patch("flyte.remote._data.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        with patch("flyte.remote._data.asyncio", sleep=AsyncMock()) as mock_asyncio:
             result = await _upload_with_retry(
                 upload_file,
                 "https://signed.url/upload",
@@ -246,7 +246,7 @@ async def test_upload_caps_absurd_retry_after(upload_file):
             )
 
         assert result.status_code == 200
-        mock_sleep.assert_awaited_once_with(5.0)
+        mock_asyncio.sleep.assert_awaited_once_with(5.0)
 
 
 @pytest.mark.asyncio
@@ -263,7 +263,7 @@ async def test_upload_429_without_retry_after_uses_exponential(upload_file):
         ctx.__aexit__.return_value = False
         mock_cls.return_value = ctx
 
-        with patch("flyte.remote._data.asyncio.sleep", new=AsyncMock()) as mock_sleep:
+        with patch("flyte.remote._data.asyncio", sleep=AsyncMock()) as mock_asyncio:
             result = await _upload_with_retry(
                 upload_file,
                 "https://signed.url/upload",
@@ -276,7 +276,7 @@ async def test_upload_429_without_retry_after_uses_exponential(upload_file):
 
         assert result.status_code == 200
         # Exponential value for the first retry: min_backoff_sec * 2**0 = 0.01
-        mock_sleep.assert_awaited_once_with(0.01)
+        mock_asyncio.sleep.assert_awaited_once_with(0.01)
 
 
 @pytest.mark.parametrize(

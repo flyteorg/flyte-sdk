@@ -8,6 +8,7 @@ from flyteidl2.core import identifier_pb2, interface_pb2, literals_pb2, tasks_pb
 from flyteidl2.core.security_pb2 import Secret as ProtoSecret
 from flyteidl2.core.security_pb2 import SecurityContext
 from flyteidl2.task import common_pb2, environment_pb2
+from google.protobuf.duration_pb2 import Duration
 from kubernetes.client import (
     CoreV1ResourceClaim,
     V1Container,
@@ -924,6 +925,64 @@ def test_get_proto_retry_strategy_backoff_constant_no_cap():
     assert proto.backoff.base.seconds == 2
     assert proto.backoff.factor == 1.0
     assert not proto.backoff.HasField("cap")
+
+
+def test_get_proto_retry_strategy_on_system_error_unset():
+    proto = get_proto_retry_strategy(RetryStrategy(count=5))
+    assert not proto.HasField("on_system_error")
+
+
+def test_get_proto_retry_strategy_on_system_error_zero_is_written():
+    # 0 retries is a policy of its own, distinct from the field being unset.
+    proto = get_proto_retry_strategy(RetryStrategy(count=5, on_system_error=0))
+    assert proto.retries == 5
+    assert proto.HasField("on_system_error")
+    assert proto.on_system_error.retries == 0
+    assert not proto.on_system_error.HasField("backoff")
+
+
+def test_get_proto_retry_strategy_on_system_error_with_backoff():
+    proto = get_proto_retry_strategy(
+        RetryStrategy(
+            count=3,
+            backoff=Backoff(base=timedelta(seconds=10), factor=2.0, cap=timedelta(minutes=5)),
+            on_system_error=RetryStrategy(
+                count=4, backoff=Backoff(base=timedelta(seconds=1), factor=3.0, cap=timedelta(seconds=60))
+            ),
+        )
+    )
+    assert proto == literals_pb2.RetryStrategy(
+        retries=3,
+        backoff=literals_pb2.Backoff(base=Duration(seconds=10), factor=2.0, cap=Duration(seconds=300)),
+        on_system_error=literals_pb2.RetryPolicy(
+            retries=4, backoff=literals_pb2.Backoff(base=Duration(seconds=1), factor=3.0, cap=Duration(seconds=60))
+        ),
+    )
+
+
+def test_get_proto_retry_strategy_on_system_error_survives_the_wire():
+    proto = get_proto_retry_strategy(RetryStrategy(count=1, on_system_error=0))
+    parsed = literals_pb2.RetryStrategy.FromString(proto.SerializeToString())
+    assert parsed.HasField("on_system_error")
+    assert parsed.on_system_error.retries == 0
+
+
+def test_get_proto_retry_strategy_on_system_error_assigned_as_int():
+    # RetryStrategy is mutable, so a field assigned after construction skips normalization.
+    retries = RetryStrategy(count=1)
+    retries.on_system_error = 4
+    assert get_proto_retry_strategy(retries).on_system_error.retries == 4
+
+
+def test_get_proto_task_writes_on_system_error():
+    env = flyte.TaskEnvironment(name="on_system_error_env", image="python:3.10")
+
+    @env.task(retries=flyte.RetryStrategy(count=3, on_system_error=2))
+    async def t(): ...
+
+    md = get_proto_task(t, _context()).metadata
+    assert md.retries.retries == 3
+    assert md.retries.on_system_error.retries == 2
 
 
 # ---------------- Timeout serde ----------------

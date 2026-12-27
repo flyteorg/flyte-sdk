@@ -187,3 +187,63 @@ def test_task_accepts_valid_bare_retries(good):
     async def t(): ...
 
     assert isinstance(t.retries, RetryStrategy)
+
+
+# ---------------- on_system_error ----------------
+
+
+def test_retry_strategy_on_system_error_defaults_to_unset():
+    assert RetryStrategy(count=3).on_system_error is None
+
+
+@pytest.mark.parametrize("n", [0, 1, 10])
+def test_retry_strategy_on_system_error_int_is_normalized(n):
+    policy = RetryStrategy(count=3, on_system_error=n).on_system_error
+    assert isinstance(policy, RetryStrategy)
+    assert policy.count == n
+    assert policy.backoff is None
+
+
+def test_retry_strategy_on_system_error_zero_is_not_unset():
+    assert RetryStrategy(count=3, on_system_error=0).on_system_error == RetryStrategy(count=0)
+
+
+def test_retry_strategy_on_system_error_accepts_strategy_with_backoff():
+    nested = RetryStrategy(count=2, backoff=Backoff(base=timedelta(seconds=30)))
+    r = RetryStrategy(count=3, on_system_error=nested)
+    assert r.on_system_error is nested
+
+
+@pytest.mark.parametrize("bad", [1.5, "3", [3], object()])
+def test_retry_strategy_on_system_error_rejects_other_types(bad):
+    with pytest.raises(
+        ValueError,
+        match=r"RetryStrategy\.on_system_error must be an int \(a retry count\) or a flyte\.RetryStrategy",
+    ):
+        RetryStrategy(count=3, on_system_error=bad)
+
+
+def test_retry_strategy_on_system_error_rejects_negative():
+    with pytest.raises(ValueError, match=r"RetryStrategy\.on_system_error must be greater than or equal to 0, got -1"):
+        RetryStrategy(count=3, on_system_error=-1)
+
+
+def test_retry_strategy_on_system_error_rejects_nested_on_system_error():
+    nested = RetryStrategy(count=1, on_system_error=0)
+    with pytest.raises(ValueError, match=r"RetryStrategy\.on_system_error must not set on_system_error itself"):
+        RetryStrategy(count=3, on_system_error=nested)
+
+
+def test_retry_strategy_on_system_error_is_not_bounded_by_the_sdk():
+    # The platform limit is not known to the SDK; a value above it is capped by the backend.
+    assert RetryStrategy(count=0, on_system_error=100).on_system_error.count == 100
+
+
+def test_task_keeps_on_system_error():
+    env = flyte.TaskEnvironment(name="retries_env_on_system_error")
+
+    @env.task(retries=RetryStrategy(count=3, on_system_error=2))
+    async def t(): ...
+
+    assert t.retries.count == 3
+    assert t.retries.on_system_error == RetryStrategy(count=2)

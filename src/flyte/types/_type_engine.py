@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import collections.abc
 import copy
 import dataclasses
 import datetime
@@ -12,6 +13,7 @@ import os
 import sys
 import textwrap
 import threading
+import types
 import typing
 from abc import ABC, abstractmethod
 from collections import OrderedDict
@@ -33,7 +35,7 @@ from google.protobuf.struct_pb2 import Struct as _Struct
 from mashumaro.codecs.json import JSONDecoder, JSONEncoder
 from mashumaro.codecs.msgpack import MessagePackDecoder, MessagePackEncoder
 from mashumaro.mixins.json import DataClassJSONMixin
-from pydantic import BaseModel
+from pydantic import BaseModel, RootModel
 from pydantic.json_schema import GenerateJsonSchema
 from typing_extensions import Annotated, get_args, get_origin
 
@@ -215,11 +217,10 @@ class TypeTransformer(typing.Generic[T]):
             raise TypeTransformerFailedError(f"Value '{obj}' is not of container type {origin}")
 
     def assert_type(self, t: Type[T], v: T):
-        if sys.version_info >= (3, 10):
-            import types
+        import types
 
-            if isinstance(t, types.GenericAlias):
-                return self.isinstance_generic(v, t)
+        if isinstance(t, types.GenericAlias):
+            return self.isinstance_generic(v, t)
 
         if not hasattr(t, "__origin__") and not isinstance(v, t):
             raise TypeTransformerFailedError(f"Expected value of type {t} but got '{v}' of type {type(v)}")
@@ -543,6 +544,63 @@ def _walk_enum_fields(data: dict, model_type: Type[BaseModel], *, to_names: bool
     return result
 
 
+def _strip_computed_fields(tp: typing.Any, data: typing.Any) -> typing.Any:
+    """Drop `@computed_field` values from serialized data before it is validated as `tp`.
+
+    `model_dump_json()` includes computed fields, so they are kept in stored outputs and shown in the UI. Pydantic
+    treats them as extra inputs when it reads the model back, which fails for models with `extra="forbid"`, and
+    computes them again anyway. Stripping them on read also handles outputs that are already stored.
+
+    Ported from flytekit's helper of the same name so both SDKs read the same payloads the same way. A key that is
+    a real field or field alias is never dropped, and values are never changed.
+    """
+    origin = get_origin(tp)
+    if origin is typing.Annotated:
+        return _strip_computed_fields(get_args(tp)[0], data)
+    if origin is typing.Union or origin is types.UnionType:
+        candidates = [arg for arg in get_args(tp) if arg is not type(None)]
+        # With several candidate types it isn't known which one the data is for, so leave it as it is.
+        return _strip_computed_fields(candidates[0], data) if len(candidates) == 1 else data
+
+    if isinstance(tp, type) and issubclass(tp, BaseModel):
+        if issubclass(tp, RootModel):
+            return _strip_computed_fields(tp.model_fields["root"].annotation, data)
+        if not isinstance(data, dict):
+            return data
+        field_types = {}
+        for name, info in tp.model_fields.items():
+            for key in (name, info.alias, info.validation_alias):
+                if isinstance(key, str):
+                    field_types[key] = info.annotation
+        computed_keys: set[str] = set()
+        for name, computed_info in tp.model_computed_fields.items():
+            computed_keys.update(key for key in (name, computed_info.alias) if isinstance(key, str))
+        return {
+            key: _strip_computed_fields(field_types[key], value) if key in field_types else value
+            for key, value in data.items()
+            if key in field_types or key not in computed_keys
+        }
+
+    args = get_args(tp)
+    if not args:
+        return data
+    # Lists come from JSON or msgpack; tuples from model_dump() in python mode (see PydanticWrappingTransformer).
+    if isinstance(data, (list, tuple)):
+        if origin is tuple:
+            if len(args) == 2 and args[1] is Ellipsis:
+                return [_strip_computed_fields(args[0], item) for item in data]
+            # Leave a wrong-length value untouched: zip would truncate it and hide the length error from validation.
+            if len(args) != len(data):
+                return data
+            return [_strip_computed_fields(arg, item) for arg, item in zip(args, data)]
+        if isinstance(origin, type) and issubclass(origin, collections.abc.Iterable):
+            return [_strip_computed_fields(args[0], item) for item in data]
+    if isinstance(data, dict) and isinstance(origin, type) and issubclass(origin, collections.abc.Mapping):
+        if len(args) == 2:
+            return {key: _strip_computed_fields(args[1], value) for key, value in data.items()}
+    return data
+
+
 class CustomPydanticJsonSchemaGenerator(GenerateJsonSchema):
     """Custom JSON schema generator that uses enum member names instead of values.
 
@@ -594,7 +652,9 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         # working since UnionTransformer delegates here and catches TypeTransformerFailedError.
         if isinstance(python_val, dict):
             try:
-                python_val = python_type.model_validate(python_val, strict=False, context={"deserialize": True})
+                python_val = python_type.model_validate(
+                    _strip_computed_fields(python_type, python_val), strict=False, context={"deserialize": True}
+                )
             except Exception as e:
                 raise TypeTransformerFailedError(f"Failed to coerce dict into {python_type}: {e}") from e
 
@@ -603,6 +663,8 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         # and prevents deadlocks when @model_serializer tries to run async code via loop_manager.
         await _invoke_lazy_uploaders(python_val)
 
+        # Keep computed fields in the output so they stay in stored results and the UI; they are
+        # stripped again on the read side before validation (see _strip_computed_fields).
         json_str = python_val.model_dump_json()
         dict_obj = json.loads(json_str)
         dict_obj = _walk_enum_fields(dict_obj, type(python_val), to_names=True)
@@ -613,6 +675,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         if binary_idl_object.tag == MESSAGEPACK:
             dict_obj = msgpack.loads(binary_idl_object.value, strict_map_key=False)
             dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
+            dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
             python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
             return python_val
         else:
@@ -631,6 +694,7 @@ class PydanticTransformer(TypeTransformer[BaseModel]):
         json_str = _json_format.MessageToJson(lv.scalar.generic)
         dict_obj = json.loads(json_str)
         dict_obj = _walk_enum_fields(dict_obj, expected_python_type, to_names=False)
+        dict_obj = _strip_computed_fields(expected_python_type, dict_obj)
         python_val = expected_python_type.model_validate(dict_obj, strict=False, context={"deserialize": True})
         return python_val
 
@@ -855,6 +919,23 @@ def _dataclass_class(t: Any) -> Any:
     return bare
 
 
+@lru_cache(maxsize=None)
+def _dataclass_json_schema(t: typing.Hashable) -> Optional[Dict[str, Any]]:
+    try:
+        # This produce JSON SCHEMA draft 2020-12
+        from mashumaro.jsonschema import build_json_schema
+
+        from ._pydantic_schema_plugin import PydanticSchemaPlugin
+
+        return build_json_schema(t, plugins=[PydanticSchemaPlugin()]).to_dict()
+    except Exception as e:
+        logger.error(
+            f"Failed to extract schema for object {t}, error: {e}\n"
+            f"Possibly remove `DataClassJsonMixin` and `dataclass_json` decorator from dataclass declaration"
+        )
+        return None
+
+
 class DataclassTransformer(TypeTransformer[object]):
     """
     The Dataclass Transformer provides a type transformer for dataclasses.
@@ -1000,22 +1081,6 @@ class DataclassTransformer(TypeTransformer[object]):
             # Drop all annotations and handle only the dataclass type passed in.
             t = args[0]
 
-        schema = None
-        try:
-            # This produce JSON SCHEMA draft 2020-12
-            from mashumaro.jsonschema import build_json_schema
-
-            from ._pydantic_schema_plugin import PydanticSchemaPlugin
-
-            schema = build_json_schema(
-                self._get_origin_type_in_annotation(t), plugins=[PydanticSchemaPlugin()]
-            ).to_dict()
-        except Exception as e:
-            logger.error(
-                f"Failed to extract schema for object {t}, error: {e}\n"
-                f"Possibly remove `DataClassJsonMixin` and `dataclass_json` decorator from dataclass declaration"
-            )
-
         meta_struct = _Struct()
         meta_struct.update(
             {
@@ -1027,7 +1092,7 @@ class DataclassTransformer(TypeTransformer[object]):
 
         return types_pb2.LiteralType(
             simple=types_pb2.SimpleType.STRUCT,
-            metadata=schema,
+            metadata=_dataclass_json_schema(cast(typing.Hashable, self._get_origin_type_in_annotation(t))),
             annotation=TypeAnnotation(annotations=meta_struct),
             structure=TypeStructure(tag=self.name),
         )
@@ -1251,6 +1316,11 @@ def _assert_transportable_enum(t: Type, sample_value: Any) -> None:
         )
 
 
+def _enum_members(t: Any) -> list:
+    """An enum's canonical members as (name, value) pairs, aliases left out."""
+    return [(m.name, m.value) for m in t]
+
+
 class EnumTransformer(TypeTransformer[enum.Enum]):
     """
     Enables converting a python type enum.Enum to LiteralType.EnumType
@@ -1295,6 +1365,22 @@ class EnumTransformer(TypeTransformer[enum.Enum]):
             raise TypeTransformerFailedError("Expected an enum")
         if type(python_val.value) is not str:
             _assert_transportable_enum(type(python_val), python_val.value)
+        # The member goes on the wire by name, so the name must be one the
+        # literal type declares, and a member of another class must come from a
+        # structurally identical enum (assert_type's rule). Union conversion
+        # calls this for each branch without assert_type, so without the check
+        # a member matched every branch ("Ambiguous choice of variant").
+        target = get_underlying_type(python_type)
+        if (
+            isinstance(target, enum.EnumMeta)
+            and not isinstance(python_val, target)
+            and _enum_members(type(python_val)) != _enum_members(target)
+        ):
+            raise TypeTransformerFailedError(f"Value {python_val} is not in Enum {target}")
+        if expected is not None and expected.HasField("enum_type") and python_val.name not in expected.enum_type.values:
+            raise TypeTransformerFailedError(
+                f"Value {python_val.name} is not valid value, expected - {expected.enum_type.values}"
+            )
 
         return Literal(scalar=Scalar(primitive=Primitive(string_value=python_val.name)))  # type: ignore
 
@@ -1318,7 +1404,14 @@ class EnumTransformer(TypeTransformer[enum.Enum]):
     def assert_type(self, t: Type[enum.Enum], v: T):
         t = get_underlying_type(t)
         if isinstance(v, enum.Enum):
-            if not isinstance(v, t):
+            # A member of a structurally identical enum passes too: a remote
+            # task's enum is guessed afresh each time (guess_python_type), so the
+            # CLI's parameter and the conversion hold two classes with the same
+            # members, and isinstance alone refused a valid value ("Value
+            # DynamicEnum.branch is not in Enum <enum 'DynamicEnum'>"). Same
+            # canonical (name, value) pairs only: aliases and look-alikes are
+            # still refused.
+            if not isinstance(v, t) and _enum_members(type(v)) != _enum_members(t):
                 raise TypeTransformerFailedError(f"Value {v} is not in Enum {t}")
             return
         # For string inputs (e.g. from the CLI), accept enum names since the transformer
@@ -2225,11 +2318,26 @@ class TypeEngine(typing.Generic[T]):
             python_types[entry.key] = cls.guess_python_type(entry.value.type)
         return python_types
 
+    @staticmethod
+    def _ensure_io_transformers(flyte_type: LiteralType) -> None:
+        """
+        Registers the `flyte.io` transformers that `flyte_type` needs.
+
+        They register on import, and a process that only fetches a deployed task may never have imported them.
+        """
+        kind = flyte_type.WhichOneof("type")
+        if kind == "blob":
+            import flyte.io
+        elif kind == "structured_dataset_type":
+            import flyte.io._dataframe  # noqa: F401
+
     @classmethod
     def guess_python_type(cls, flyte_type: LiteralType) -> Type[T]:
         """
         Transforms a flyte-specific `LiteralType` to a regular python value.
         """
+        cls._ensure_io_transformers(flyte_type)
+
         # A structure tag names the transformer that produced this literal type. Try that transformer first so a
         # broader one registered earlier (e.g. File accepts any single blob) can't claim it; if it isn't registered
         # in this process, fall through to the loop below.
@@ -2481,15 +2589,9 @@ def _are_types_castable(upstream: types_pb2.LiteralType, downstream: types_pb2.L
 
 def _is_union_type(t):
     """Returns True if t is a Union type."""
+    import types
 
-    if sys.version_info >= (3, 10):
-        import types
-
-        UnionType = types.UnionType
-    else:
-        UnionType = None
-
-    return t is typing.Union or get_origin(t) is typing.Union or (UnionType and isinstance(t, UnionType))
+    return t is typing.Union or get_origin(t) is typing.Union or isinstance(t, types.UnionType)
 
 
 class UnionTransformer(TypeTransformer[T]):
@@ -3048,6 +3150,9 @@ def _get_element_type(
             return float
     # Recursively discover the types when an array or object element type is discovered
     elif element_type == "array":
+        # A fixed-length tuple (e.g. tuple[int, str]) has per-position types in prefixItems and no items.
+        if prefix_items := element_property.get("prefixItems"):
+            return typing.Tuple[tuple(_get_element_type(item, schema, seen) for item in prefix_items)]  # type: ignore
         return typing.List[_get_element_type(element_property.get("items", {}), schema, seen)]  # type: ignore
     elif element_type == "object":
         if element_property.get("additionalProperties"):

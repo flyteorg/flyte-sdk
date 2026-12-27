@@ -432,6 +432,220 @@ def test_download_snapshot_to_local_without_readme():
 
 
 # =============================================================================
+# _stream_to_remote_dir Tests
+# =============================================================================
+
+
+class _FakeHubFS:
+    """An HfFileSystem double serving in-memory files.
+
+    `on_read`, when set, runs on every read before data is returned, which lets a
+    test hold copies open to see whether they overlap.
+    """
+
+    def __init__(self, files: dict[str, bytes], on_read=None, fail: str | None = None, xet: frozenset = frozenset()):
+        self.files = files
+        self.on_read = on_read
+        self.fail = fail
+        self.xet = xet
+        self.opened: list[str] = []
+
+    def info(self, path, revision=None):
+        raise FileNotFoundError(path)
+
+    def ls(self, path, revision=None, detail=True):
+        entries = [{"name": f"{path}/{n}", "type": "file", "size": len(d)} for n, d in self.files.items()]
+        for entry in entries:
+            name = entry["name"].split("/")[-1]
+            if name in self.xet:
+                entry["xet_hash"] = f"hash-{name}"
+        return [*entries, {"name": f"{path}/subdir", "type": "directory"}, "not-a-dict"]
+
+    def open(self, path, mode="rb", revision=None):
+        import io
+
+        name = path.split("/")[-1]
+        self.opened.append(name)
+        if name == self.fail:
+            raise OSError(f"cannot read {name}")
+        buf = io.BytesIO(self.files[name])
+        hook = self.on_read
+
+        class _Reader:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, n=-1):
+                if hook is not None:
+                    hook()
+                return buf.read(n)
+
+        return _Reader()
+
+
+class _FakeXetGroup:
+    """An hf_xet download stream group serving in-memory files by hash, a few bytes at a time.
+
+    `fail_after`, when set, makes every stream raise after yielding that many bytes.
+    """
+
+    def __init__(self, files: dict[str, bytes], fail_after: int | None = None):
+        self.files = {f"hash-{n}": d for n, d in files.items()}
+        self.fail_after = fail_after
+        self.streamed: list[str] = []
+
+    def download_stream(self, info):
+        file_hash, _size = info
+        self.streamed.append(file_hash.removeprefix("hash-"))
+        data = self.files[file_hash]
+        fail_after = self.fail_after
+
+        class _Stream:
+            def __iter__(self):
+                for i in range(0, len(data), 3):
+                    if fail_after is not None and i >= fail_after:
+                        raise ConnectionError("xet stream dropped")
+                    yield data[i : i + 3]
+
+            def cancel(self):
+                pass
+
+        return _Stream()
+
+
+def _stream(files: dict[str, bytes], dest: str, xet_group=None, **kwargs):
+    import fsspec
+
+    hub = MagicMock()
+    hub.HfFileSystem.return_value = kwargs.pop("hfs", None) or _FakeHubFS(files)
+    fake_hf_xet = MagicMock()
+    fake_hf_xet.XetFileInfo = lambda file_hash, size: (file_hash, size)
+    with (
+        patch.dict(sys.modules, {"huggingface_hub": hub, "hf_xet": fake_hf_xet}),
+        patch("flyte.storage.get_underlying_filesystem", return_value=fsspec.filesystem("file")),
+        patch("flyte.prefetch._hf_model._xet_download_group", return_value=xet_group),
+    ):
+        from flyte.prefetch._hf_model import _stream_to_remote_dir
+
+        return _stream_to_remote_dir("org/model", "abc123", None, dest, **kwargs)
+
+
+def test_stream_to_remote_dir_copies_every_file(tmp_path):
+    """Every regular file lands intact; directories and bare names are skipped."""
+    files = {f"model-{i:05d}.safetensors": os.urandom(1000 + i) for i in range(5)}
+    files["config.json"] = b'{"model_type": "llama"}'
+
+    path, card = _stream(files, str(tmp_path), concurrency=3)
+
+    assert path == str(tmp_path)
+    assert card is None
+    assert sorted(os.listdir(tmp_path)) == sorted(files)
+    for name, data in files.items():
+        assert (tmp_path / name).read_bytes() == data
+
+
+def test_stream_to_remote_dir_copies_files_concurrently(tmp_path):
+    """Two copies are in flight at once.
+
+    Each read waits at a two-party barrier, which only opens when a second copy
+    reaches it too. A one-at-a-time copy would time out there.
+    """
+    import threading
+
+    barrier = threading.Barrier(2, timeout=10)
+    passed = threading.Event()
+
+    def on_read():
+        if not passed.is_set():
+            barrier.wait()
+            passed.set()
+
+    files = {"a.safetensors": b"a" * 10, "b.safetensors": b"b" * 10}
+    _stream(files, str(tmp_path), concurrency=2, hfs=_FakeHubFS(files, on_read=on_read))
+
+    assert passed.is_set()
+    assert (tmp_path / "a.safetensors").read_bytes() == files["a.safetensors"]
+    assert (tmp_path / "b.safetensors").read_bytes() == files["b.safetensors"]
+
+
+def test_stream_to_remote_dir_raises_when_a_file_fails(tmp_path):
+    """A failed copy is raised, so the caller can fall back to a snapshot download."""
+    files = {"good.safetensors": b"x" * 10, "bad.safetensors": b"y" * 10}
+
+    with pytest.raises(OSError, match=r"cannot read bad\.safetensors"):
+        _stream(files, str(tmp_path), concurrency=2, hfs=_FakeHubFS(files, fail="bad.safetensors"))
+
+
+def test_stream_to_remote_dir_stops_other_copies_when_one_fails(tmp_path):
+    """A failure stops the copies still in flight instead of waiting for them.
+
+    The slow file takes about 5 s to copy one byte at a time. The failing file
+    errors at once, so the call should return long before the slow copy ends.
+    """
+    import time
+
+    def slow_read():
+        time.sleep(0.005)
+
+    files = {"slow.safetensors": b"s" * 1000, "bad.safetensors": b"y" * 10}
+    hfs = _FakeHubFS(files, on_read=slow_read, fail="bad.safetensors")
+    start = time.monotonic()
+    with patch("flyte.prefetch._hf_model.STREAM_CHUNK_SIZE", 1):
+        with pytest.raises(OSError, match=r"cannot read bad\.safetensors"):
+            _stream(files, str(tmp_path), concurrency=2, hfs=hfs)
+    assert time.monotonic() - start < 2
+
+
+def test_stream_to_remote_dir_streams_xet_files_through_hf_xet(tmp_path):
+    """Files with a Xet hash stream through hf_xet; the rest are read over HTTP."""
+    files = {"model.safetensors": os.urandom(1000), "config.json": b'{"model_type": "llama"}'}
+    hfs = _FakeHubFS(files, xet=frozenset({"model.safetensors"}))
+    group = _FakeXetGroup(files)
+
+    _stream(files, str(tmp_path), xet_group=group, concurrency=2, hfs=hfs)
+
+    assert group.streamed == ["model.safetensors"]
+    assert hfs.opened == ["config.json"]
+    for name, data in files.items():
+        assert (tmp_path / name).read_bytes() == data
+
+
+def test_stream_to_remote_dir_retries_a_failed_xet_copy_over_http(tmp_path):
+    """A Xet stream that drops part way is copied again over HTTP and lands intact."""
+    files = {"model.safetensors": os.urandom(1000)}
+    hfs = _FakeHubFS(files, xet=frozenset(files))
+    group = _FakeXetGroup(files, fail_after=300)
+
+    _stream(files, str(tmp_path), xet_group=group, hfs=hfs)
+
+    assert group.streamed == ["model.safetensors"]
+    assert hfs.opened == ["model.safetensors"]
+    assert (tmp_path / "model.safetensors").read_bytes() == files["model.safetensors"]
+
+
+def test_stream_to_remote_dir_uses_http_when_xet_is_unavailable(tmp_path):
+    """Without an hf_xet group every file, Xet-stored or not, is read over HTTP."""
+    files = {"model.safetensors": os.urandom(1000)}
+    hfs = _FakeHubFS(files, xet=frozenset(files))
+
+    _stream(files, str(tmp_path), xet_group=None, hfs=hfs)
+
+    assert hfs.opened == ["model.safetensors"]
+    assert (tmp_path / "model.safetensors").read_bytes() == files["model.safetensors"]
+
+
+def test_xet_download_group_is_none_without_hf_xet():
+    """A missing hf_xet package means HTTP copies, not an error."""
+    from flyte.prefetch._hf_model import _xet_download_group
+
+    with patch.dict(sys.modules, {"hf_xet": None}):
+        assert _xet_download_group(MagicMock(), "org/model", "abc123", None) is None
+
+
+# =============================================================================
 # Image Package Constants Tests
 # =============================================================================
 
@@ -440,6 +654,7 @@ def test_hf_download_image_packages():
     """Test HF download image packages are defined."""
     assert "huggingface-hub>=0.27.0" in HF_DOWNLOAD_IMAGE_PACKAGES
     assert "hf-transfer>=0.1.8" in HF_DOWNLOAD_IMAGE_PACKAGES
+    assert "hf-xet>=1.5.0" in HF_DOWNLOAD_IMAGE_PACKAGES
     assert "markdown>=3.10" in HF_DOWNLOAD_IMAGE_PACKAGES
 
 
