@@ -1508,6 +1508,13 @@ def build_tool_functions(env: FlyteMCPAppEnvironment) -> dict[str, Any]:
             if condition is None:
                 raise ToolError(f"Condition '{name}' was not found in run '{run_name}'.")
             expected = resolve_condition_expected_type(condition.pb2)
+            if expected is None:
+                # Backends that leave `metadata.condition.type` unset still carry it in the details.
+                try:
+                    condition = await condition.fetch_details.aio()
+                except (ConnectError, RuntimeError) as e:
+                    raise ToolError(f"Could not load the details of condition '{name}' in run '{run_name}': {e}") from e
+                expected = condition.expected_type
             payload = coerce_condition_payload(value, expected) if expected is not None else value
             await condition.signal.aio(payload)
             return {

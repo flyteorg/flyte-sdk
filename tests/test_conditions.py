@@ -849,6 +849,51 @@ class TestSignalCliPromptForValue:
             _prompt_for_value(list)
 
 
+class TestSignalCliCommand:
+    def test_uses_the_type_from_the_action_details(self):
+        """Backends that leave `metadata.condition.type` unset still carry it in the action details."""
+        import sys
+        from types import SimpleNamespace
+
+        from click.testing import CliRunner
+        from flyteidl2.common import identifier_pb2
+        from flyteidl2.core import types_pb2
+        from flyteidl2.workflow import run_definition_pb2
+
+        from flyte.cli.main import main
+
+        action = run_definition_pb2.Action(
+            id=identifier_pb2.ActionIdentifier(run=identifier_pb2.RunIdentifier(name="r1"), name="cond-1"),
+            metadata=run_definition_pb2.ActionMetadata(
+                condition=run_definition_pb2.ConditionActionMetadata(name="approve"),
+                parent="a0",
+            ),
+        )
+        details = run_definition_pb2.ActionDetails(
+            condition=run_definition_pb2.ConditionAction(
+                name="approve", type=types_pb2.LiteralType(simple=types_pb2.BOOLEAN), prompt="Ship it?"
+            )
+        )
+        client = MagicMock()
+        client.run_service.signal_event = AsyncMock()
+
+        with (
+            patch.object(sys.modules["flyte.cli.main"], "CLIConfig", return_value=MagicMock()),
+            patch(
+                "flyte.cli._signal.remote.Action.get",
+                return_value=SimpleNamespace(pb2=action, _details=SimpleNamespace(pb2=details)),
+            ),
+            patch("flyte.remote._condition.ensure_client"),
+            patch("flyte.remote._condition.get_client", return_value=client),
+        ):
+            result = CliRunner().invoke(main, ["signal", "condition", "r1", "cond-1", "yes"])
+
+        assert result.exit_code == 0, result.output
+        request = client.run_service.signal_event.call_args.args[0]
+        assert request.payload.WhichOneof("value") == "bool_value"
+        assert request.payload.bool_value is True
+
+
 # ---------------------------------------------------------------------------
 # ConditionWebhook dataclass
 # ---------------------------------------------------------------------------

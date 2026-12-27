@@ -860,9 +860,13 @@ class _FakeRunService:
         self._details = details_by_action
         self._failing = set(failing)
         self.details_requested: list[str] = []
+        self.signaled: list = []
 
     async def list_actions(self, request):
         return SimpleNamespace(actions=self._actions, token="")
+
+    async def signal_event(self, request):
+        self.signaled.append(request)
 
     async def get_action_details(self, request):
         from flyteidl2.workflow import run_service_pb2
@@ -1072,6 +1076,28 @@ class TestConditionTools:
         with pytest.raises(ToolError, match="Condition 'nope' was not found in run 'r1'"):
             await _fn(condition_env, "get_condition")(name="nope", run_name="r1")
         assert condition_service.details_requested == []
+
+    @pytest.mark.asyncio
+    async def test_signal_condition_coerces_to_the_type_in_the_details(self, condition_env, condition_service):
+        # The listing's metadata has no type, so it has to come from the details.
+        out = await _fn(condition_env, "signal_condition")(name="approve", run_name="r1", value="true")
+
+        assert out["value"] is True
+        (request,) = condition_service.signaled
+        assert request.payload.WhichOneof("value") == "bool_value"
+        assert request.payload.bool_value is True
+        assert condition_service.details_requested == ["approve-action"]
+
+    @pytest.mark.asyncio
+    async def test_signal_condition_details_failure_is_a_tool_error(self, condition_env, monkeypatch):
+        service = _FakeRunService(
+            actions=[_condition_action("approve")], details_by_action={}, failing={"approve-action"}
+        )
+        monkeypatch.setattr("flyte.remote._condition.get_client", lambda: SimpleNamespace(run_service=service))
+
+        with pytest.raises(ToolError, match="Could not load the details of condition 'approve' in run 'r1'"):
+            await _fn(condition_env, "signal_condition")(name="approve", run_name="r1", value="true")
+        assert service.signaled == []
 
 
 # ------------------------------
