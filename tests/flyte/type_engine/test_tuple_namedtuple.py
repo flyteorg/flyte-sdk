@@ -8,7 +8,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List, NamedTuple, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, Tuple, TypedDict, Union
 
 import pytest
 from mashumaro.mixins.json import DataClassJSONMixin
@@ -551,6 +551,29 @@ class TestNamedTupleWithContainers:
 
         assert result.data == value.data
         assert result.count == value.count
+
+    @pytest.mark.asyncio
+    async def test_variable_length_tuple_fields_keep_every_item(self):
+        """A Tuple[T, ...] field must not be cut down to two items on the way back."""
+
+        class NamedTupleWithVarTuple(NamedTuple):
+            ids: Tuple[int, ...]
+            groups: List[Tuple[str, ...]]
+
+        class TypedDictWithVarTuple(TypedDict):
+            ids: Tuple[int, ...]
+
+        nt_value = NamedTupleWithVarTuple(ids=(1, 2, 3, 4), groups=[("a", "b", "c"), ()])
+        lv = await TypeEngine.to_literal(
+            nt_value, NamedTupleWithVarTuple, TypeEngine.to_literal_type(NamedTupleWithVarTuple)
+        )
+        assert await TypeEngine.to_python_value(lv, NamedTupleWithVarTuple) == nt_value
+
+        td_value: TypedDictWithVarTuple = {"ids": (5, 6, 7)}
+        lv = await TypeEngine.to_literal(
+            td_value, TypedDictWithVarTuple, TypeEngine.to_literal_type(TypedDictWithVarTuple)
+        )
+        assert await TypeEngine.to_python_value(lv, TypedDictWithVarTuple) == td_value
 
 
 # =====================================================
