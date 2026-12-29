@@ -543,9 +543,10 @@ class NamedTupleTransformer(PydanticWrappingTransformer[tuple]):
 
         # Create a NamedTuple dynamically
         nt = NamedTuple(name, field_types)  # type: ignore
-        defaults = [properties[p]["default"] for p in property_order if "default" in properties.get(p, {})]
-        if defaults:
-            nt.__new__.__defaults__ = tuple(defaults)
+        field_defaults = {p: properties[p]["default"] for p in property_order if "default" in properties.get(p, {})}
+        if field_defaults:
+            nt.__new__.__defaults__ = tuple(field_defaults.values())
+            nt._field_defaults = field_defaults  # type: ignore
         return nt
 
     def _create_namedtuple_from_array_schema(self, schema: dict, name: str, defs: dict) -> Type[tuple]:

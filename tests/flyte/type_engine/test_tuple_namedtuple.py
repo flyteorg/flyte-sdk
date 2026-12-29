@@ -1362,3 +1362,26 @@ class TestTransformers:
         reconstructed = transformer._create_namedtuple_from_schema(legacy_schema, "LegacyConfig")
         assert reconstructed._fields == ("z_first", "a_second", "opt_b")
         assert reconstructed(1, "x") == (1, "x", "fallback")
+
+    @pytest.mark.asyncio
+    async def test_namedtuple_reconstructed_from_schema_preserves_field_defaults_for_partial_dict(self):
+        """Test that reconstructed NamedTuple preserves _field_defaults for partial dict to_literal."""
+        from flyteidl2.core.types_pb2 import LiteralType
+
+        class Settings(NamedTuple):
+            host: str
+            port: int = 8080
+            debug: bool = False
+
+        t = NamedTupleTransformer()
+        lt = t.get_literal_type(Settings)
+        rt = LiteralType()
+        rt.ParseFromString(lt.SerializeToString())
+
+        guessed = t.guess_python_type(rt)
+        assert guessed("localhost") == Settings("localhost")
+        assert guessed._field_defaults == {"port": 8080, "debug": False}
+
+        lit = await t.to_literal({"host": "localhost"}, guessed, rt)
+        result = await t.to_python_value(lit, guessed)
+        assert result == Settings("localhost", 8080, False)
