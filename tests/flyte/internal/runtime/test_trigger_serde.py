@@ -1173,21 +1173,23 @@ class TestArtifactTrigger:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "project,domain",
+        "source_project,source_domain",
         [(None, None), ("producer", None), (None, "production"), ("producer", "production")],
     )
-    async def test_artifact_source_scope(self, project, domain):
+    async def test_artifact_source_scope(self, source_project, source_domain):
         trigger = Trigger(
             name="on_scoped_model",
-            automation=OnArtifact("customer_model", version="v7", project=project, domain=domain, region="us"),
+            automation=OnArtifact(
+                "customer_model", version="v7", source_project=source_project, source_domain=source_domain, region="us"
+            ),
             inputs={"model": TriggeredArtifact},
         )
 
         result = await to_task_trigger(trigger, "consumer", self._task_inputs(), [])
 
         artifact = result.automation_spec.artifact
-        assert artifact.project == (project or "")
-        assert artifact.domain == (domain or "")
+        assert artifact.project == (source_project or "")
+        assert artifact.domain == (source_domain or "")
         assert artifact.artifact_name == "customer_model"
         assert artifact.version == "v7"
         assert artifact.input_arg == "model"

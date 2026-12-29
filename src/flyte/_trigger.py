@@ -674,7 +674,7 @@ class OnArtifact:
     # Watch another project/domain in the same organization.
     cross_scope = flyte.Trigger(
         name="validate_shared_model",
-        automation=flyte.OnArtifact("customer_model", project="models", domain="production"),
+        automation=flyte.OnArtifact("customer_model", source_project="models", source_domain="production"),
         inputs={"model": flyte.TriggeredArtifact},
     )
 
@@ -693,18 +693,18 @@ class OnArtifact:
         partitions: Fire only for versions whose string partitions carry every one of
             these key/value pairs, e.g. `{"region": "us"}`. Also accepted as keyword
             arguments: `OnArtifact("raw_events", region="us")`. Partition keys named
-            `project` or `domain` must be passed in this mapping.
-        project: Project containing the watched artifact. Defaults to the trigger's
+            `source_project` or `source_domain` must be passed in this mapping.
+        source_project: Project containing the watched artifact. Defaults to the trigger's
             project when omitted.
-        domain: Domain containing the watched artifact. Defaults to the trigger's
+        source_domain: Domain containing the watched artifact. Defaults to the trigger's
             domain when omitted. Source and trigger must belong to the same organization.
     """
 
     name: str
     version: str | None = None
     partitions: Mapping[str, str] | None = None
-    project: str | None = None
-    domain: str | None = None
+    source_project: str | None = None
+    source_domain: str | None = None
 
     def __init__(
         self,
@@ -712,8 +712,8 @@ class OnArtifact:
         version: str | None = None,
         partitions: Mapping[str, str] | None = None,
         *,
-        project: str | None = None,
-        domain: str | None = None,
+        source_project: str | None = None,
+        source_domain: str | None = None,
         **partition_kwargs: str,
     ):
         if not name:
@@ -728,8 +728,8 @@ class OnArtifact:
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "version", version)
         object.__setattr__(self, "partitions", merged or None)
-        object.__setattr__(self, "project", project)
-        object.__setattr__(self, "domain", domain)
+        object.__setattr__(self, "source_project", source_project)
+        object.__setattr__(self, "source_domain", source_domain)
 
     def __str__(self):
         version = f"@{self.version}" if self.version else ""
