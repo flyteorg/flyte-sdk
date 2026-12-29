@@ -101,6 +101,32 @@ class OOMError(RuntimeUserError):
     """
 
 
+class EphemeralStorageLimitExceededError(RuntimeUserError):
+    """
+    This error is raised when the underlying task execution fails because the task wrote more to local disk than
+    an ephemeral storage limit allows, so its pod was evicted. The error message says which limit was exceeded:
+
+    - The limit of the pod or of a container, which is the `disk` value of the task's `flyte.Resources`. Raise
+      `disk`, for example with `task.override(resources=flyte.Resources(disk=...))`.
+    - The size limit of an `emptyDir` volume, which is set on the volume, for example in the task's pod template,
+      and does not follow `disk`. Raise that volume's size limit.
+
+    Running the task again unchanged fails the same way. Change the limit that was exceeded, or write less to
+    local disk.
+    """
+
+
+class NodePressureEvictionError(RuntimeUserError):
+    """
+    This error is raised when the underlying task execution fails because its pod was evicted from a node that ran
+    low on memory or disk while the task was using more of that resource than it requested.
+
+    A task that stays within its requests is not charged for the pressure on its node: that eviction is retried by
+    the platform as a system failure. To avoid this error, request what the task actually uses, by raising `memory`
+    or `disk` in the task's `flyte.Resources`.
+    """
+
+
 GPU_FAULT_CODES: tuple[str, ...] = (
     "GpuXidError",
     "GpuFallenOffBus",
@@ -128,10 +154,10 @@ class GPUFaultError(BaseRuntimeError):
     The two do not reach user code on the same terms. A user severity Xid (13, 31, 43, 45) is the workload's own
     doing, it will fault again if it is replayed unchanged, so the backend charges it to the task's own retry budget
     and this error surfaces as soon as that budget is spent. A critical hardware fault is not the workload's doing, so
-    the platform retries it without charging the user's budget and reschedules onto other hardware where it can, which
-    means user code sees a critical fault only after platform policy has given up on it. Neither one is a signal to
+    the platform retries it without charging the user's budget, which means user code sees a critical fault only after
+    platform policy has given up on it. Those retries can land on the same node or GPU. Neither one is a signal to
     retry in place: a user fault has already exhausted its own retries by the time it is raised, and a critical fault
-    has already been retried elsewhere.
+    has already been retried by the platform.
 
     This exception and its fields appear when the platform classified the fault and supplied the typed fault data with
     the failure. On a platform or a version that did not, the same failure arrives as a generic runtime error with no

@@ -380,12 +380,12 @@ async def sweep_batch(index: int, total: int, batch: list[list[str]]) -> list[di
         action_type = str(meta.get("actionType") or "").replace("ACTION_TYPE_", "") or common["at"]
         # resolve the action type through every signal we have: detail metadata,
         # the list proto, the task template's own type, and finally "function"
-        # for mapped/traced python functions (task id + funtionName, no template)
+        # for mapped/traced python functions (task id + function name, no template)
         task_type = (
             str((meta.get("task") or {}).get("taskType", ""))
             or common["tt"]
             or res["tmpl_type"]
-            or ("function" if not res["has_tmpl"] and (meta.get("funtionName") or meta.get("task")) else "")
+            or ("function" if not res["has_tmpl"] and (meta.get("functionName") or meta.get("task")) else "")
             or (action_type.lower() if action_type != "TASK" else "")
         )
         if action_type != "TASK" or task_type.startswith("core-"):

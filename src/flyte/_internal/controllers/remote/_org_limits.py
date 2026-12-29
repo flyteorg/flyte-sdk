@@ -82,9 +82,12 @@ def describe_limit(limit: flyte.errors.OrgLimit, *, retry_later: bool) -> str:
     if limit.tier_default is not None and limit.tier_default != limit.ceiling:
         tier = f"The {limit.tier} tier" if limit.tier else "The org's tier"
         msg += f" {tier} default is {limit.tier_default}."
-    action = (
-        "Wait for running work to finish, or contact sales to raise it" if retry_later else "Contact sales to raise it"
-    )
+    if retry_later and limit.limit.endswith("_rps"):
+        action = "Requests are arriving too fast; retry shortly, or contact sales to raise it"
+    elif retry_later:
+        action = "Wait for running work to finish, or contact sales to raise it"
+    else:
+        action = "Contact sales to raise it"
     return f"{msg} {action}: {limit.upgrade_url}" if limit.upgrade_url else f"{msg} {action}."
 
 

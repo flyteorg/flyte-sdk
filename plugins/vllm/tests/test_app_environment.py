@@ -571,3 +571,30 @@ def test_clone_with_drops_draft_model():
     assert baseline.speculative_config is None
     assert [p.name for p in baseline.parameters] == ["model_path"]
     assert "--speculative-config" not in baseline.args
+
+
+def test_string_model_path_is_downloaded_as_a_directory():
+    """fserve only downloads parameters typed as a file or directory, and a string has no type."""
+    from flyte.app._parameter import SerializableParameter
+
+    app = VLLMAppEnvironment(
+        name="test-app",
+        model_path="s3://bucket/model",
+        draft_model_path="s3://bucket/eagle3-head",
+        speculative_config={"method": "eagle3", "num_speculative_tokens": 3},
+        model_id="test-model",
+        stream_model=False,
+    )
+    for param in app.parameters:
+        serialized = SerializableParameter.from_parameter(param)
+        assert serialized.type == "directory"
+        assert serialized.download is True
+
+
+def test_streamed_model_path_stays_a_string():
+    from flyte.app._parameter import SerializableParameter
+
+    app = VLLMAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    serialized = SerializableParameter.from_parameter(app.parameters[0])
+    assert serialized.type == "string"
+    assert serialized.download is False

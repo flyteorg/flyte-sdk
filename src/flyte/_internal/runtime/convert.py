@@ -784,6 +784,12 @@ def convert_error_to_native(
                 return flyte.errors.APPLE_SILICON_ERRORS_BY_CODE[user_code](message=err.message, worker=err.worker)
             elif "OOM" in err.code.upper():
                 return flyte.errors.OOMError(code=user_code, message=err.message, worker=err.worker)
+            elif user_code == "EphemeralStorageLimitExceeded":
+                return flyte.errors.EphemeralStorageLimitExceededError(
+                    code=user_code, message=err.message, worker=err.worker
+                )
+            elif user_code == "NodePressureEviction":
+                return flyte.errors.NodePressureEvictionError(code=user_code, message=err.message, worker=err.worker)
             elif "Interrupted" in err.code:
                 return flyte.errors.TaskInterruptedError(code=user_code, message=err.message, worker=err.worker)
             elif "PrimaryContainerNotFound" in err.code:

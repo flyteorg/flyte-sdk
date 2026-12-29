@@ -442,6 +442,19 @@ class ClusterAwareDataProxy(_ClusterAwareService):
     def _new_client(self, **connect_kwargs: Any) -> DataProxyService:
         return cast(DataProxyService, DataProxyServiceClient(**connect_kwargs))
 
+    async def get_storage_credentials(
+        self, request: dataproxy_service_pb2.GetStorageCredentialsRequest
+    ) -> dataproxy_service_pb2.GetStorageCredentialsResponse:
+        """Short-lived storage credentials for a resource. Asked of the control plane, which resolves
+        where the resource's data lives from what it recorded, rather than routed to a cluster."""
+        return await self._default_client.get_storage_credentials(request)
+
+    async def get_registry_credentials(
+        self, request: dataproxy_service_pb2.GetRegistryCredentialsRequest
+    ) -> dataproxy_service_pb2.GetRegistryCredentialsResponse:
+        """A short-lived registry login. Asked of the control plane, like get_storage_credentials."""
+        return await self._default_client.get_registry_credentials(request)
+
     async def create_upload_location(
         self, request: dataproxy_service_pb2.CreateUploadLocationRequest
     ) -> dataproxy_service_pb2.CreateUploadLocationResponse:

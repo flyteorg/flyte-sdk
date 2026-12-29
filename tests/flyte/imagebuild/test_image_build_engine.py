@@ -417,6 +417,49 @@ async def test_force_bypasses_existence_check_and_rebuilds(mock_image_exists, mo
     assert mock_builder.build_image.call_args.kwargs.get("force") is True
 
 
+def _copying_image(source):
+    return Image.from_debian_base(registry="docker.io/test", name="test-image").with_source_folder(source, "/root/lib")
+
+
+@mock.patch("flyte._internal.imagebuild.image_builder._write_image_cache")
+@mock.patch("flyte._internal.imagebuild.image_builder.ImageBuildEngine._get_builder")
+@mock.patch("flyte._internal.imagebuild.image_builder.ImageBuildEngine.image_exists", new_callable=mock.AsyncMock)
+@pytest.mark.asyncio
+async def test_build_cache_follows_copied_files(mock_image_exists, mock_get_builder, mock_write_cache, tmp_path):
+    """An edit to a copied folder builds again under the new tag, though the Image object is reused."""
+    ImageBuildEngine._build.cache_clear()
+    mock_image_exists.return_value = None
+    mock_builder = mock.AsyncMock()
+    mock_builder.build_image.side_effect = lambda image, **kwargs: ImageBuild(uri=image.uri, remote_run=None)
+    mock_get_builder.return_value = mock_builder
+    (tmp_path / "lib.py").write_text("v = 1\n")
+    image = _copying_image(tmp_path)
+
+    before = await ImageBuildEngine.build(image=image)
+    (tmp_path / "lib.py").write_text("v = 2\n")
+    after = await ImageBuildEngine.build(image=image)
+
+    assert after.uri == _copying_image(tmp_path).uri != before.uri
+    assert mock_builder.build_image.call_count == 2
+
+
+@mock.patch("flyte._internal.imagebuild.image_builder.ImageBuildEngine._check_image", new_callable=mock.AsyncMock)
+@pytest.mark.asyncio
+async def test_image_exists_cache_follows_copied_files(mock_check_image, tmp_path):
+    """An edit to a copied folder looks the image up again."""
+    ImageBuildEngine._image_exists.cache_clear()
+    mock_check_image.return_value = None
+    (tmp_path / "lib.py").write_text("v = 1\n")
+    image = _copying_image(tmp_path)
+
+    await ImageBuildEngine.image_exists(image)
+    await ImageBuildEngine.image_exists(image)
+    (tmp_path / "lib.py").write_text("v = 2\n")
+    await ImageBuildEngine.image_exists(image)
+
+    assert mock_check_image.call_count == 2
+
+
 def _make_mock_build_run():
     """A mock remote.Run as returned by launching the build-image task: a successful,
     awaitable run whose pb2 carries a fully populated run identifier."""
