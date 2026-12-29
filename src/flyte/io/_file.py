@@ -832,6 +832,10 @@ class File(BaseModel, Generic[T], SerializableType):
             # Skip copying
             return _to_local_path(self.path)
 
+        fs = storage.get_underlying_filesystem(path=self.path)
+        is_local = "file" in fs.protocol
+        src_local_path = _to_local_path(self.path) if is_local else None
+
         if local_path is None:
             local_path = storage.get_random_local_path(file_path_or_file_name=self.path)
         else:
@@ -845,28 +849,16 @@ class File(BaseModel, Generic[T], SerializableType):
             # If it's a directory or ends with separator, download into it using the remote file name
             local_path_obj = Path(local_path)
             if local_path.endswith(os.sep) or (local_path_obj.exists() and local_path_obj.is_dir()):
-                remote_filename = Path(self.path).name
+                remote_filename = Path(src_local_path if src_local_path is not None else self.path).name
                 local_path = str(local_path_obj / remote_filename)
 
-        fs = storage.get_underlying_filesystem(path=self.path)
-
         # If it's already a local file, just copy it
-        if "file" in fs.protocol:
-            src_local_path = _to_local_path(self.path)
-            # Apply directory logic for local-to-local copies
-            local_path_for_copy = local_path
-            if isinstance(local_path, str):
-                local_path_obj = Path(local_path)
-                # Check if it's a directory or ends with separator
-                if local_path.endswith(os.sep) or (local_path_obj.exists() and local_path_obj.is_dir()):
-                    remote_filename = Path(src_local_path).name
-                    local_path_for_copy = str(local_path_obj / remote_filename)
-
+        if src_local_path is not None:
             # Ensure parent directory exists
             Path(local_path).parent.mkdir(parents=True, exist_ok=True)
 
-            shutil.copy2(src_local_path, local_path_for_copy)
-            return str(local_path_for_copy)
+            shutil.copy2(src_local_path, local_path)
+            return str(local_path)
 
         # Otherwise download from remote using sync functionality
         fs.get(self.path, local_path)
