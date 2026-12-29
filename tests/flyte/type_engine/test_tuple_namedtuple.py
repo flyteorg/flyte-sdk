@@ -1346,3 +1346,19 @@ class TestTransformers:
         assert reconstructed._fields == ("z_required", "a_default")
         assert reconstructed(42) == (42, "fallback")
         assert reconstructed(42, "custom") == (42, "custom")
+
+    def test_create_namedtuple_from_legacy_schema_without_x_field_order(self):
+        """Test legacy schema without x-field-order preserves required array order before remaining properties."""
+        transformer = NamedTupleTransformer()
+        legacy_schema = {
+            "title": "NamedTupleWrapper_LegacyConfig",
+            "properties": {
+                "opt_b": {"type": "string", "default": "fallback"},
+                "a_second": {"type": "string"},
+                "z_first": {"type": "integer"},
+            },
+            "required": ["z_first", "a_second"],
+        }
+        reconstructed = transformer._create_namedtuple_from_schema(legacy_schema, "LegacyConfig")
+        assert reconstructed._fields == ("z_first", "a_second", "opt_b")
+        assert reconstructed(1, "x") == (1, "x", "fallback")
