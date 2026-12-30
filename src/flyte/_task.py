@@ -456,7 +456,7 @@ class TaskTemplate(Generic[P, R, F]):
         short_name: Optional[str] = None,
         resources: Optional[Resources] = None,
         cache: Optional[CacheRequest] = None,
-        retries: Union[int, RetryStrategy] = 0,
+        retries: Union[int, RetryStrategy, None] = None,
         timeout: Optional[TimeoutType] = None,
         reusable: Union[ReusePolicy, Literal["off"], None] = None,
         env_vars: Optional[Dict[str, str]] = None,
@@ -480,7 +480,8 @@ class TaskTemplate(Generic[P, R, F]):
             short_name: Optional override for the short name of the task.
             resources: Optional override for the resources to use for the task.
             cache: Optional override for the cache policy for the task.
-            retries: Optional override for the number of retries for the task.
+            retries: Optional override for the number of retries for the task. Leave unset to keep the task's
+                retries; `0` disables them.
             timeout: Optional override for the timeout for the task.
             reusable: Optional override for the reusability policy for the task.
             env_vars: Optional override for the environment variables to set for the task.
@@ -503,7 +504,7 @@ class TaskTemplate(Generic[P, R, F]):
             A new TaskTemplate instance with the overridden parameters.
         """
         cache = cache or self.cache
-        retries = retries or self.retries
+        retries = retries if retries is not None else self.retries
         timeout = timeout or self.timeout
         max_inline_io_bytes = max_inline_io_bytes or self.max_inline_io_bytes
 
