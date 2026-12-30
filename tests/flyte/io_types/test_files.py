@@ -950,6 +950,7 @@ async def test_from_local_with_hash_forwards_chunk_size_and_concurrency(tmp_path
     assert captured["chunk_size"] == 64 * 2**20
     assert captured["max_concurrency"] == 4
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_localhost", [False, True])
 async def test_download_file_uri_with_spaces_to_dir(tmp_path, use_localhost):
