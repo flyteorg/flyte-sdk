@@ -17,6 +17,7 @@ from flyteidl2.workflow import run_definition_pb2
 import flyte.errors
 import flyte.storage as storage
 from flyte._context import ctx
+from flyte._interface import default_output_name
 from flyte.models import ActionID, NativeInterface, TaskContext
 from flyte.types import TypeEngine, TypeTransformerFailedError
 
@@ -550,6 +551,11 @@ async def convert_from_inputs_to_native(native_interface: NativeInterface, input
     )
 
 
+def is_single_value_output(interface: NativeInterface) -> bool:
+    """Whether the task returns exactly one value that is not a NamedTuple (whose fields name the outputs)."""
+    return list(interface.outputs) == [default_output_name(0)]
+
+
 async def convert_from_native_to_outputs(
     o: Any,
     interface: NativeInterface,
@@ -562,8 +568,9 @@ async def convert_from_native_to_outputs(
     caller declared its slot (`flyte.artifacts.produces`, arriving here as `declared`). When both
     apply, the caller's declaration wins for identity; see `_merge_declaration`.
     """
-    # Always make it a tuple even if it's just one item to simplify logic below
-    if not isinstance(o, tuple):
+    # Always make it a tuple even if it's just one item to simplify logic below. A task with one plain output
+    # returns that value itself, so a tuple value (e.g. `-> tuple` or `-> Any`) must be kept whole, not unpacked.
+    if not isinstance(o, tuple) or is_single_value_output(interface):
         o = (o,)
 
     if len(interface.outputs) == 0:

@@ -343,7 +343,10 @@ async def _build_and_upload_code_bundle(from_dir: pathlib.Path, prefix: str) -> 
 async def get_resource_proto(resource: Resource) -> connector_pb2.Resource:
     if resource.outputs:
         interface = NativeInterface.from_types(inputs={}, outputs={k: type(v) for k, v in resource.outputs.items()})
-        outputs = (await convert_from_native_to_outputs(tuple(resource.outputs.values()), interface)).proto_outputs
+        values = tuple(resource.outputs.values())
+        # A lone `o0` output is passed as the value itself, matching what a task returns.
+        native = values[0] if convert.is_single_value_output(interface) else values
+        outputs = (await convert_from_native_to_outputs(native, interface)).proto_outputs
     else:
         outputs = None
 
