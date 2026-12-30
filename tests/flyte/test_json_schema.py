@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import enum
 from typing import Annotated, Optional, Union
 
 import pydantic
+import pytest
 from annotated_types import Gt
 from pydantic import Field, StringConstraints
 
@@ -42,6 +44,33 @@ def test_native_interface_json_schema_omits_defaulted_pydantic_input_fields():
     schema = task.native_interface.json_schema
     assert schema["properties"]["inputs"]["required"] == []
     assert schema["properties"]["inputs"]["properties"]["font"]["default"] == "standard"
+
+
+class _ModelWithDefaultFactory(pydantic.BaseModel):
+    tags: list[str] = Field(default_factory=list)
+    limit: int = 10
+
+
+@dataclasses.dataclass
+class _DataclassWithDefaultFactory:
+    tags: list[str] = dataclasses.field(default_factory=list)
+    limit: int = 10
+
+
+@dataclasses.dataclass
+class _DataclassWithRequiredField:
+    name: str
+    tags: list[str] = dataclasses.field(default_factory=list)
+
+
+@pytest.mark.parametrize("t", [_ModelWithDefaultFactory, _DataclassWithDefaultFactory])
+def test_default_factory_fields_are_not_required(t):
+    # A default_factory leaves no "default" in the schema, but the field is still optional.
+    assert _schema(t)["required"] == []
+
+
+def test_struct_required_fields_come_from_the_model():
+    assert _schema(_DataclassWithRequiredField)["required"] == ["name"]
 
 
 # --- pydantic field metadata on Annotated inputs ---------------------------------------------------------------
