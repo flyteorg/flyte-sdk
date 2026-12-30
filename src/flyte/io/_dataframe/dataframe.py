@@ -1194,7 +1194,8 @@ class DataFrameTransformerEngine(TypeTransformer[DataFrame]):
                 fdf.hash = hash_value
             return await self.to_literal(fdf, python_type, expected)
 
-        fmt = self.DEFAULT_FORMATS.get(python_type, "")
+        # A format declared on the interface, e.g. Annotated[pd.DataFrame, "csv"], wins over the default for the type.
+        fmt = sdt.format or self.DEFAULT_FORMATS.get(python_type, GENERIC_FORMAT)
         fdf = DataFrame.from_df(val=python_val)
         fdf.hash = hash_value
         fdf._hash_method = annotation_hash_method
