@@ -73,6 +73,14 @@ def test_environment_add_dependency():
     assert env2 in env1.depends_on
 
 
+def test_environment_add_dependency_ignores_duplicates():
+    env1 = Environment(name="dup_parent")
+    env2 = Environment(name="dup_child")
+    env1.add_dependency(env2)
+    env1.add_dependency(env2, env2)
+    assert env1.depends_on == [env2]
+
+
 def test_environment_add_self_dependency():
     env = Environment(name="self_dep")
     with pytest.raises(ValueError, match="Cannot add self as a dependency"):
