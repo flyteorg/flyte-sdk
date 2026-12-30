@@ -278,6 +278,15 @@ class TestFlyteWebhookAppEnvironmentFastAPIApp:
         link_paths = [link.path for link in webhook_env.links]
         assert "/docs" in link_paths
 
+    def test_clone_with_keeps_one_docs_link(self):
+        """
+        GOAL: Verify that clone_with does not add the docs link a second time.
+        """
+        webhook_env = FlyteWebhookAppEnvironment(name="test-webhook")
+
+        clone = webhook_env.clone_with(name="test-webhook-2").clone_with(name="test-webhook-3")
+        assert [link.title for link in clone.links] == ["FastAPI OpenAPI Docs"]
+
 
 class TestFlyteWebhookAppEnvironmentInheritance:
     """Tests for inheritance from FastAPIAppEnvironment."""

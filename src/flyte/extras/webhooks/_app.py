@@ -111,7 +111,10 @@ class WebhookAppEnvironment(FastAPIAppEnvironment):
         super().__post_init__()
         import flyte.app
 
-        self.links = [flyte.app.Link(path="/", title="Setup Dashboard", is_relative=True), *self.links]
+        dashboard_link = flyte.app.Link(path="/", title="Setup Dashboard", is_relative=True)
+        # `clone_with` reruns this on links that already hold it.
+        if dashboard_link not in self.links:
+            self.links = [dashboard_link, *self.links]
 
     def _with_provider_secrets(self) -> list[str | Secret]:
         """Mount each provider's secret, unless the caller already declared it.

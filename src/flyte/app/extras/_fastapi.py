@@ -58,7 +58,10 @@ class FastAPIAppEnvironment(flyte.app.AppEnvironment):
         if not isinstance(self.app, fastapi.FastAPI):
             raise TypeError(f"app must be of type fastapi.FastAPI, got {type(self.app)}")
 
-        self.links = [flyte.app.Link(path="/docs", title="FastAPI OpenAPI Docs", is_relative=True), *self.links]
+        docs_link = flyte.app.Link(path="/docs", title="FastAPI OpenAPI Docs", is_relative=True)
+        # `clone_with` reruns this on links that already hold it.
+        if docs_link not in self.links:
+            self.links = [docs_link, *self.links]
         self._server = self._fastapi_app_server
 
     async def _fastapi_app_server(self):
