@@ -44,7 +44,7 @@ def condition(
         raise click.ClickException(f"Action '{action_name}' in run '{run_name}' is not a signalable condition.")
     cond = details.pb2.condition
 
-    cond_obj = remote.Condition(pb2=action.pb2)
+    cond_obj = remote.Condition(pb2=action.pb2, details_pb2=details.pb2)
     expected = cond_obj.expected_type
     if expected is None:
         raise click.ClickException(f"Backend did not expose expected payload type for condition '{action_name}'.")
