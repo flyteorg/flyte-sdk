@@ -95,6 +95,8 @@ class TaskEnvironment(Environment):
     | `timeout` | — | Yes | Yes |
     | `max_inline_io_bytes` | — | Yes | Yes |
     | `links` | — | Yes | Yes |
+    | `labels` | — | Yes | Yes |
+    | `annotations` | — | Yes | Yes |
     | `report` | — | Yes | — |
     | `triggers` | — | Yes | — |
     | `docs` | — | Yes | — |
@@ -273,6 +275,8 @@ class TaskEnvironment(Environment):
         task_resolver: Any | None = None,
         entrypoint: bool = False,
         produces_artifacts: bool = False,
+        labels: Optional[Dict[str, str]] = None,
+        annotations: Optional[Dict[str, str]] = None,
     ) -> Callable[[Callable[P, R]], AsyncFunctionTaskTemplate[P, R, Callable[P, R]]]: ...
 
     @overload
@@ -303,6 +307,8 @@ class TaskEnvironment(Environment):
         task_resolver: Any | None = None,
         entrypoint: bool = False,
         produces_artifacts: bool = False,
+        labels: Optional[Dict[str, str]] = None,
+        annotations: Optional[Dict[str, str]] = None,
     ) -> Callable[[F], AsyncFunctionTaskTemplate[P, R, F]] | AsyncFunctionTaskTemplate[P, R, F]:
         """
         Decorate a function to be a task.
@@ -353,6 +359,10 @@ class TaskEnvironment(Environment):
                 task's output literals (via `flyte.artifacts.new(...)`) and record them as generated artifacts on the
                 action, defaults to False.
             task_resolver: Optional TaskResolver protocol to load tasks using custom policy.
+            labels: Optional Kubernetes labels for the object the backend creates for the task: its pod, or for
+                plugin tasks the custom resource itself (e.g. the RayJob), not the pods it starts. Use
+                `pod_template` to label the pods.
+            annotations: Optional Kubernetes annotations, applied like `labels`.
 
         Returns:
             A TaskTemplate that can be used to deploy the task.
@@ -427,6 +437,8 @@ class TaskEnvironment(Environment):
                 triggers=(triggers,) if isinstance(triggers, Trigger) else tuple(triggers),
                 links=cast(Tuple[Link, ...], tuple(links)) if isinstance(links, (list, tuple)) else (links,),
                 task_resolver=task_resolver,
+                labels=labels,
+                annotations=annotations,
             )
             self._add_task(tmpl)
             return tmpl

@@ -543,3 +543,37 @@ def test_override_ref_task_retries_with_on_system_error():
     retries = untouched.pb2.spec.task_template.metadata.retries
     assert retries.retries == 4
     assert retries.on_system_error.retries == 5
+
+
+@env.task(labels={"team": "ml"}, annotations={"kueue.x-k8s.io/elastic-job": "true"})
+async def task_with_object_metadata(x: int) -> int:
+    return x
+
+
+def test_task_labels_and_annotations_set_task_metadata():
+    """`labels`/`annotations` go to TaskMetadata.metadata (the task's pod or custom resource), not the pod template."""
+    context = SerializationContext(
+        project="test-project",
+        domain="test-domain",
+        version="test-version",
+        org="test-org",
+        input_path="/tmp/inputs",
+        output_path="/tmp/outputs",
+        image_cache=None,
+        code_bundle=None,
+        root_dir=pathlib.Path.cwd(),
+    )
+
+    template = get_proto_task(task_with_object_metadata, context)
+    assert dict(template.metadata.metadata.labels) == {"team": "ml"}
+    assert dict(template.metadata.metadata.annotations) == {"kueue.x-k8s.io/elastic-job": "true"}
+    assert not template.HasField("k8s_pod")
+
+    # Overrides replace the decorator's values, and unrelated overrides keep them.
+    kept = get_proto_task(task_with_object_metadata.override(short_name="renamed"), context)
+    assert dict(kept.metadata.metadata.labels) == {"team": "ml"}
+    replaced = get_proto_task(task_with_object_metadata.override(annotations={"a": "b"}), context)
+    assert dict(replaced.metadata.metadata.labels) == {"team": "ml"}
+    assert dict(replaced.metadata.metadata.annotations) == {"a": "b"}
+
+    assert not get_proto_task(oomer, context).metadata.HasField("metadata")

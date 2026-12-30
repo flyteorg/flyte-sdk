@@ -128,6 +128,10 @@ class TaskTemplate(Generic[P, R, F]):
         report: Optional Whether to report the task execution to the Flyte console, defaults to False.
         queue: Optional The queue to use for the task. If not provided, the default queue will be used.
         debuggable: Optional Whether the task supports debugging capabilities, defaults to False.
+        labels: Optional Kubernetes labels for the object the backend creates for the task: its pod, or for
+            plugin tasks the custom resource itself (e.g. the RayJob), not the pods it starts. Use
+            `pod_template` to label the pods.
+        annotations: Optional Kubernetes annotations, applied like `labels`.
     """
 
     name: str
@@ -152,6 +156,8 @@ class TaskTemplate(Generic[P, R, F]):
     debuggable: bool = False
     entrypoint: bool = False
     produces_artifacts: bool = False
+    labels: Optional[Dict[str, str]] = None
+    annotations: Optional[Dict[str, str]] = None
 
     parent_env: Optional[weakref.ReferenceType[TaskEnvironment]] = None
     parent_env_name: Optional[str] = None
@@ -470,6 +476,8 @@ class TaskTemplate(Generic[P, R, F]):
         produces_artifacts: Optional[bool] = None,
         links: Tuple[Link, ...] = (),
         plugin_config: Optional[Any] = None,
+        labels: Optional[Dict[str, str]] = None,
+        annotations: Optional[Dict[str, str]] = None,
         **kwargs: Any,
     ) -> TaskTemplate:
         """
@@ -496,6 +504,8 @@ class TaskTemplate(Generic[P, R, F]):
             links: Optional override for the Links associated with the task.
             plugin_config: Optional override for the plugin specific configuration. Only supported by task
                 templates that declare a `plugin_config` field.
+            labels: Optional override for the Kubernetes labels of the task's pod or custom resource.
+            annotations: Optional override for the Kubernetes annotations of the task's pod or custom resource.
             kwargs: Additional keyword arguments for further overrides. Some fields like name, image, docs,
                 and interface cannot be overridden.
 
@@ -585,6 +595,8 @@ class TaskTemplate(Generic[P, R, F]):
             produces_artifacts=produces_artifacts,
             queue=queue or self.queue,
             links=links or self.links,
+            labels=labels if labels is not None else self.labels,
+            annotations=annotations if annotations is not None else self.annotations,
             **kwargs,
         )
 
