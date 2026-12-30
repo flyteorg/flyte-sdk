@@ -55,6 +55,22 @@ def test_clone_with_overrides(base_env: flyte.TaskEnvironment):
     assert clone.depends_on == [other]
 
 
+def test_clone_with_overrides_plugin_config_queue_and_pod_template():
+    env = flyte.TaskEnvironment(name="env", plugin_config={"a": 1}, queue="gpu-q", pod_template="tpl")
+
+    inherited = env.clone_with(name="inherited")
+    assert (inherited.plugin_config, inherited.queue, inherited.pod_template) == ({"a": 1}, "gpu-q", "tpl")
+
+    clone = env.clone_with(name="clone", plugin_config={"b": 2}, queue="cpu-q", pod_template="other")
+    assert (clone.plugin_config, clone.queue, clone.pod_template) == ({"b": 2}, "cpu-q", "other")
+    assert (env.plugin_config, env.queue, env.pod_template) == ({"a": 1}, "gpu-q", "tpl")
+
+
+def test_clone_with_rejects_unknown_kwargs(base_env):
+    with pytest.raises(TypeError, match="Unexpected keyword arguments"):
+        base_env.clone_with(name="x", not_a_field=1)
+
+
 @pytest.mark.asyncio
 async def test_async_task_decorator_and_wrapper(base_env):
     @base_env.task
