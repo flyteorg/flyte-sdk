@@ -4,7 +4,7 @@ import json
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import List, NamedTuple, Optional
 from unittest.mock import MagicMock
 
 import click
@@ -373,6 +373,35 @@ def test_json_param_type_accepts_structured_dict_for_dataframe(local_mode_ctx, t
     assert isinstance(result.dataframe, DataFrame)
     assert result.dataframe.uri == temp_parquet_file
     assert result.dataframe.format == "parquet"
+
+
+class _Point(NamedTuple):
+    x: int
+    label: str = "origin"
+
+
+class _Segment(NamedTuple):
+    start: _Point
+    end: _Point
+
+
+def test_namedtuple_option_default_and_json_list_input():
+    """A NamedTuple default is JSON-encoded as a list, so the CLI must accept list input for NamedTuples."""
+    from flyte.types._type_engine import TypeEngine
+
+    literal_var = Variable(type=TypeEngine.to_literal_type(_Point))
+    option = to_click_option(input_name="p", literal_var=literal_var, python_type=_Point, default_val=_Point(1, "a"))
+    assert option.type.convert(option.default, option, None) == _Point(1, "a")
+
+    param_type = JsonParamType(_Point)
+    assert param_type.convert('[2, "b"]', None, None) == _Point(2, "b")
+    assert param_type.convert("[3]", None, None) == _Point(3, "origin")
+    assert param_type.convert('{"x": 4}', None, None) == _Point(4, "origin")
+    assert JsonParamType(_Segment).convert('[[1, "a"], {"x": 2}]', None, None) == _Segment(
+        _Point(1, "a"), _Point(2, "origin")
+    )
+    with pytest.raises(click.BadParameter, match="at most 2 elements"):
+        param_type.convert('[1, "a", 3]', None, None)
 
 
 def test_bool_flag_value_hint():

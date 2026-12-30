@@ -608,13 +608,24 @@ class JsonParamType(click.ParamType):
 
         from flyte.types._type_engine import _strip_computed_fields
 
+        field_names = typing.cast(Any, namedtuple_type)._fields
+        # JSON has no tuples, so a NamedTuple (including the JSON-encoded default of a CLI option) arrives as a list.
+        if isinstance(parsed_value, (list, tuple)):
+            if len(parsed_value) > len(field_names):
+                raise click.BadParameter(
+                    f"Expected at most {len(field_names)} elements for {namedtuple_type.__name__}, "
+                    f"got {len(parsed_value)}"
+                )
+            parsed_value = dict(zip(field_names, parsed_value))
+
         # Get field names and types from the NamedTuple
         annotations = getattr(namedtuple_type, "__annotations__", {})
+        field_defaults = getattr(namedtuple_type, "_field_defaults", {})
         field_definitions: typing.Dict[str, typing.Any] = {}
 
         for field_name, field_type in annotations.items():
-            default = getattr(namedtuple_type, field_name, ...)
-            field_definitions[field_name] = (field_type, default)
+            # The class attribute of a NamedTuple field is its accessor, not its default.
+            field_definitions[field_name] = (field_type, field_defaults.get(field_name, ...))
 
         # Create a Pydantic model to validate and convert the data
         model_class = create_model(f"NamedTupleWrapper_{namedtuple_type.__name__}", **field_definitions)
@@ -623,7 +634,6 @@ class JsonParamType(click.ParamType):
         )
 
         # Convert back to NamedTuple
-        field_names = typing.cast(Any, namedtuple_type)._fields
         return namedtuple_type(*(getattr(model_instance, name) for name in field_names))
 
     def _convert_to_typeddict(self, parsed_value: typing.Any, typeddict_type: typing.Type) -> dict:
