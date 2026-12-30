@@ -46,11 +46,13 @@ from flyte._internal.imagebuild.image_builder import (
     PersistentCacheImageChecker,
 )
 from flyte._internal.imagebuild.utils import (
+    PIXI_LAUNCHER_DIR,
     PIXI_PROJECT_DIR,
     PIXI_VERSION,
     copy_files_to_context,
     get_and_list_dockerignore,
     get_uv_editable_install_mounts,
+    pixi_activation_command,
     pixi_script_to_project,
 )
 from flyte._logging import logger
@@ -123,13 +125,14 @@ RUN --mount=type=cache,sharing=locked,mode=0777,target=/root/.cache/rattler,id=p
    $SECRET_MOUNT \
    pixi install --manifest-path $PIXI_PROJECT_DIR/$MANIFEST_NAME \
     --environment $PIXI_ENVIRONMENT $PIXI_INSTALL_ARGS
+RUN $PIXI_ACTIVATION_COMMAND
 
 # Make the pixi environment the active runtime: the task entrypoint and any subsequent
 # uv/pip layers resolve into it instead of the original virtualenv.
 ENV VIRTUAL_ENV=$PIXI_ENV_DIR \
    UV_PYTHON=$PIXI_ENV_DIR/bin/python \
    PIXI_PROJECT_MANIFEST=$PIXI_PROJECT_DIR/$MANIFEST_NAME \
-   PATH=$PIXI_ENV_DIR/bin:$$PATH
+   PATH=$PIXI_LAUNCHER_DIR:$PIXI_ENV_DIR/bin:$$PATH
 """)
 
 UV_PACKAGE_INSTALL_COMMAND_TEMPLATE = Template("""\
@@ -438,6 +441,10 @@ class PixiProjectHandler:
             PIXI_ENVIRONMENT=layer.environment,
             PIXI_ENV_DIR=f"{PIXI_PROJECT_DIR}/.pixi/envs/{layer.environment}",
             PIXI_INSTALL_ARGS=" ".join(install_args),
+            PIXI_ACTIVATION_COMMAND=pixi_activation_command(
+                "pixi", f"{PIXI_PROJECT_DIR}/{layer.manifest.name}", layer.environment
+            ),
+            PIXI_LAUNCHER_DIR=PIXI_LAUNCHER_DIR,
             SECRET_MOUNT=secret_mounts,
         )
 

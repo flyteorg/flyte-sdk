@@ -1,5 +1,7 @@
 import asyncio
+import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path, PurePath
 from unittest.mock import patch
@@ -33,6 +35,7 @@ from flyte._internal.imagebuild.docker_builder import (
     _get_secret_commands,
 )
 from flyte._internal.imagebuild.remote_builder import _get_build_secrets_from_image
+from flyte._internal.imagebuild.utils import pixi_activation_command
 
 
 @pytest.mark.integration
@@ -685,7 +688,9 @@ async def test_pixi_handler_dependencies_only():
         assert "VIRTUAL_ENV=/opt/pixi-project/.pixi/envs/default" in result
         assert "UV_PYTHON=/opt/pixi-project/.pixi/envs/default/bin/python" in result
         assert "PIXI_PROJECT_MANIFEST=/opt/pixi-project/pixi.toml" in result
-        assert "PATH=/opt/pixi-project/.pixi/envs/default/bin:$PATH" in result
+        assert "PATH=/opt/flyte-pixi/bin:/opt/pixi-project/.pixi/envs/default/bin:$PATH" in result
+        activation = pixi_activation_command("pixi", "/opt/pixi-project/pixi.toml", "default")
+        assert f"\nRUN {activation}\n" in result
 
 
 @pytest.mark.asyncio
@@ -734,7 +739,8 @@ async def test_pixi_handler_named_environment_and_extra_args():
 
         assert "--environment prod --verbose" in result
         assert "VIRTUAL_ENV=/opt/pixi-project/.pixi/envs/prod" in result
-        assert "PATH=/opt/pixi-project/.pixi/envs/prod/bin:$PATH" in result
+        assert "PATH=/opt/flyte-pixi/bin:/opt/pixi-project/.pixi/envs/prod/bin:$PATH" in result
+        assert pixi_activation_command("pixi", "/opt/pixi-project/pixi.toml", "prod") in result
 
 
 @pytest.mark.asyncio
@@ -846,7 +852,43 @@ def test_pixi_project_lowers_to_primitive_layers():
         assert {c.dst for c in copies} == {"/opt/pixi-project/pixi.toml", "/opt/pixi-project/pixi.lock"}
         assert envs["VIRTUAL_ENV"] == "/opt/pixi-project/.pixi/envs/default"
         assert envs["UV_PYTHON"] == "/opt/pixi-project/.pixi/envs/default/bin/python"
-        assert envs["PATH"].startswith("/opt/pixi-project/.pixi/envs/default/bin:")
+        assert envs["PATH"].startswith("/opt/flyte-pixi/bin:/opt/pixi-project/.pixi/envs/default/bin:")
+        activation = pixi_activation_command("/opt/pixi/bin/pixi", "/opt/pixi-project/pixi.toml", "default")
+        assert commands.index(activation) == commands.index(install_cmd) + 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="runs the image's shell commands")
+@pytest.mark.parametrize("command", ["a0", "fserve"])
+def test_pixi_activation_runs_before_the_container_command(tmp_path, command):
+    """Runs the generated build command and launcher, with a stub standing in for `pixi shell-hook`."""
+    env_bin = tmp_path / "pixi-project/.pixi/envs/default/bin"
+    env_bin.mkdir(parents=True)
+    script = tmp_path / "activate.d.sh"
+    script.write_text('export PROJ_DATA="/share/proj" SCRIPT_ARGS="$#"\n')
+    pixi = tmp_path / "pixi"
+    pixi.write_text(f"#!/bin/sh\necho 'export PATH=\"/build/only\"'\necho '. \"{script}\"'\n")
+    real = env_bin / command
+    real.write_text('#!/bin/sh\nprintf "%s\\n" "$PROJ_DATA" "$SCRIPT_ARGS" "$PATH" "$@"\nexit 7\n')
+    pixi.chmod(0o755)
+    real.chmod(0o755)
+
+    def in_tmp(text: str) -> str:
+        return text.replace("/opt/", f"{tmp_path}/")
+
+    build = in_tmp(pixi_activation_command("pixi", "/opt/pixi-project/pixi.toml", "default"))
+    subprocess.run(["sh", "-c", build], check=True, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+
+    path = f"{env_bin}:/set/at/runtime:{os.environ['PATH']}"
+    result = subprocess.run(
+        [str(tmp_path / "flyte-pixi/bin" / command), "--name", "two words"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": f"{tmp_path}/flyte-pixi/bin:{path}"},
+    )
+
+    assert result.returncode == 7, result.stderr
+    assert result.stdout.splitlines() == ["/share/proj", "0", f"{env_bin}:{path}", "--name", "two words"]
 
 
 def test_pixi_project_lowers_frozen_extra_args_suppress_locked():

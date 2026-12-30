@@ -37,6 +37,59 @@ PIXI_INSTALL_DIR = "/opt/pixi"
 # same environment instead of resolving from scratch.
 PIXI_PROJECT_DIR = "/opt/pixi-project"
 
+# Holds the environment's activation script, and in `bin` the launchers that source it.
+# Outside PIXI_PROJECT_DIR so that copying a project into the image can't clash with it.
+PIXI_ACTIVATION_DIR = "/opt/flyte-pixi"
+PIXI_LAUNCHER_DIR = f"{PIXI_ACTIVATION_DIR}/bin"
+
+# The commands flyte starts task, app and connector containers with.
+_PIXI_LAUNCHED_COMMANDS = ("a0", "clustered", "fserve", "c0")
+
+# Activates the environment, then runs the command of the same name. It drops its own
+# directory from PATH first, so the lookup finds the real command and child processes
+# aren't activated again. The function keeps the arguments out of the activation scripts' sight.
+_PIXI_LAUNCHER_LINES = (
+    "#!/bin/bash",
+    '_flyte_path=":$PATH:"',
+    f'_flyte_path="${{_flyte_path//:"{PIXI_LAUNCHER_DIR}":/:}}"',
+    '_flyte_path="${_flyte_path#:}"',
+    'export PATH="${_flyte_path%:}"',
+    f'activate() {{ . "{PIXI_ACTIVATION_DIR}/activate.sh"; }}',
+    "activate",
+    'exec "${0##*/}" "$@"',
+)
+
+
+def pixi_activation_command(pixi: str, manifest: str, environment: str) -> str:
+    """Shell command that makes flyte's runtime commands start in the activated pixi environment.
+
+    Conda packages set variables such as `PROJ_DATA` from scripts in `etc/conda/activate.d`,
+    which only run on activation. An image ENTRYPOINT can't do that for every container: the
+    remote builder has no layer for it, and app containers set `command`, which overrides it.
+
+    Args:
+        pixi: The pixi executable.
+        manifest: Path of the manifest inside the image.
+        environment: Name of the installed pixi environment.
+    """
+    env_bin = f"{PIXI_PROJECT_DIR}/.pixi/envs/{environment}/bin"
+    activate = f"{PIXI_ACTIVATION_DIR}/activate.sh"
+    launcher = f"{PIXI_LAUNCHER_DIR}/{_PIXI_LAUNCHED_COMMANDS[0]}"
+    lines = " ".join(f"'{line}'" for line in _PIXI_LAUNCHER_LINES)
+    return " && ".join(
+        [
+            f"mkdir -p {PIXI_LAUNCHER_DIR}",
+            # --as-is: `extra_args` may have skipped packages, which must not be installed here.
+            f"{pixi} shell-hook --as-is --no-completions --shell bash"
+            f" --manifest-path {manifest} --environment {environment} > {activate}",
+            # The hook hard-codes the build's PATH; extend the container's PATH instead.
+            f"sed -i 's|^export PATH=.*|export PATH=\"{env_bin}:$PATH\"|' {activate}",
+            f"printf '%s\\n' {lines} > {launcher}",
+            f"chmod 755 {launcher}",
+            *(f"ln -sf {_PIXI_LAUNCHED_COMMANDS[0]} {PIXI_LAUNCHER_DIR}/{c}" for c in _PIXI_LAUNCHED_COMMANDS[1:]),
+        ]
+    )
+
 
 def pixi_script_to_project(layer: PixiScript) -> PixiProject:
     """Lower a PixiScript layer into the equivalent PixiProject layer.
@@ -120,7 +173,13 @@ def pixi_project_to_primitive_layers(layer: PixiProject) -> List[Layer]:
         layers.append(CopyConfig(path_type=1, src=layer.manifest.parent, dst=PIXI_PROJECT_DIR))
     layers.extend(
         [
-            Commands(commands=(" ".join(pixi_install_parts),), secret_mounts=layer.secret_mounts),
+            Commands(
+                commands=(
+                    " ".join(pixi_install_parts),
+                    pixi_activation_command(f"{PIXI_INSTALL_DIR}/bin/pixi", manifest_dst, layer.environment),
+                ),
+                secret_mounts=layer.secret_mounts,
+            ),
             # Make the pixi environment the active runtime for the task entrypoint and
             # any subsequent uv/pip layers.
             Env.from_dict(
@@ -128,7 +187,7 @@ def pixi_project_to_primitive_layers(layer: PixiProject) -> List[Layer]:
                     "VIRTUAL_ENV": env_dir,
                     "UV_PYTHON": f"{env_dir}/bin/python",
                     "PIXI_PROJECT_MANIFEST": manifest_dst,
-                    "PATH": f"{env_dir}/bin:{PIXI_INSTALL_DIR}/bin:$PATH",
+                    "PATH": f"{PIXI_LAUNCHER_DIR}:{env_dir}/bin:{PIXI_INSTALL_DIR}/bin:$PATH",
                 }
             ),
         ]
