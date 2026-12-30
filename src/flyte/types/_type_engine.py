@@ -3270,6 +3270,13 @@ class _FloatTransformer(SimpleTransformer[float]):
     `1.0`.
     """
 
+    def assert_type(self, t: Type[float], v: float):
+        # `TypeEngine.to_literal` asserts the type before calling `to_literal`, so the int
+        # must be accepted here too or the coercion below is never reached.
+        if isinstance(v, int) and not isinstance(v, bool):
+            return
+        super().assert_type(t, v)
+
     async def to_literal(
         self,
         python_val: float,
