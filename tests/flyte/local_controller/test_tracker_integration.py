@@ -207,6 +207,32 @@ def test_disable_run_cache_bypasses_local_cache():
     assert third_node.cache_hit is False  # TUI never shows cache hit when disabled
 
 
+def test_override_cache_behavior_reads_local_cache():
+    """Cache(behavior="override") must reuse cached results until the version changes."""
+    flyte.init_from_config(None)
+    calls = []
+    cache_env = flyte.TaskEnvironment(name="override_cache_test", cache=flyte.Cache("override", version_override="v1"))
+
+    @cache_env.task
+    def pinned_add(a: int, b: int) -> int:
+        calls.append((a, b))
+        return a + b
+
+    tracker = ActionTracker()
+    flyte.with_runcontext(mode="local", _tracker=tracker).run(pinned_add, a=5, b=7)
+    assert next(iter(tracker.snapshot()[2].values())).cache_hit is False
+
+    tracker2 = ActionTracker()
+    run = flyte.with_runcontext(mode="local", _tracker=tracker2).run(pinned_add, a=5, b=7)
+    assert next(iter(tracker2.snapshot()[2].values())).cache_hit is True
+    assert run.outputs()[0] == 12
+    assert calls == [(5, 7)]
+
+    bumped = pinned_add.override(cache=flyte.Cache("override", version_override="v2"))
+    flyte.with_runcontext(mode="local").run(bumped, a=5, b=7)
+    assert calls == [(5, 7), (5, 7)]
+
+
 # ---------------------------------------------------------------------------
 # Unique action IDs
 # ---------------------------------------------------------------------------

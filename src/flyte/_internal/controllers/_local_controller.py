@@ -168,9 +168,9 @@ class LocalController(ControllerProtocol):
 
         out = None
         cache_hit = False
-        # We only get output from cache if the cache behavior is set to auto
-        # and run cache is not disabled
-        if task_cache.behavior == "auto" and not tctx.disable_run_cache:
+        # Read from the cache for every enabled behavior ("auto" and "override"), matching
+        # the remote path (discoverable=cache_enabled), unless the run cache is disabled.
+        if cache_enabled and not tctx.disable_run_cache:
             out = await LocalTaskCache.get(cache_key)
             if out is not None:
                 cache_hit = True
