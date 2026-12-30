@@ -128,6 +128,14 @@ class TestS3Config:
         assert result["config"]["secret_access_key"] == "my-secret"
         assert result["config"]["endpoint"] == "https://s3.us-west-2.amazonaws.com"
 
+    def test_get_fsspec_kwargs_session_token(self, monkeypatch):
+        monkeypatch.setenv("FLYTE_AWS_ACCESS_KEY_ID", "my-key")
+        monkeypatch.setenv("FLYTE_AWS_SECRET_ACCESS_KEY", "my-secret")
+        monkeypatch.setenv("FLYTE_AWS_SESSION_TOKEN", "my-token")
+        assert S3.auto().get_fsspec_kwargs()["config"]["session_token"] == "my-token"
+        # A token without its key says nothing.
+        assert "config" not in S3(session_token="my-token").get_fsspec_kwargs()
+
     def test_get_fsspec_kwargs_addressing_style_virtual(self):
         s3 = S3(addressing_style="virtual")
         result = s3.get_fsspec_kwargs()
