@@ -2338,6 +2338,15 @@ class TypeEngine(typing.Generic[T]):
         """
         cls._ensure_io_transformers(flyte_type)
 
+        # Tuples, NamedTuples and TypedDicts are serialized as wrapper Pydantic models, so their literal types carry
+        # the Pydantic structure tag. Their transformers only match their own wrapper schema titles; try them first so
+        # the Pydantic transformer doesn't rebuild the wrapper model instead of the tuple/NamedTuple/TypedDict.
+        for wrapper_transformer in (cls._TUPLE_TRANSFORMER, cls._NAMEDTUPLE_TRANSFORMER, cls._TYPEDDICT_TRANSFORMER):
+            try:
+                return wrapper_transformer.guess_python_type(flyte_type)
+            except ValueError:
+                pass
+
         # A structure tag names the transformer that produced this literal type. Try that transformer first so a
         # broader one registered earlier (e.g. File accepts any single blob) can't claim it; if it isn't registered
         # in this process, fall through to the loop below.
@@ -2356,30 +2365,6 @@ class TypeEngine(typing.Generic[T]):
             except ValueError:
                 # Skipping transformer
                 continue
-
-        # Try TupleTransformer before DataclassTransformer since tuples are serialized
-        # as Pydantic models with "TupleWrapper_" prefix in the schema title
-        if cls._TUPLE_TRANSFORMER is not None:
-            try:
-                return cls._TUPLE_TRANSFORMER.guess_python_type(flyte_type)
-            except ValueError:
-                logger.debug(f"Skipping transformer {cls._TUPLE_TRANSFORMER.name} for {flyte_type}")
-
-        # Try NamedTupleTransformer before DataclassTransformer since NamedTuples are serialized
-        # as Pydantic models with "NamedTupleWrapper_" prefix in the schema title
-        if cls._NAMEDTUPLE_TRANSFORMER is not None:
-            try:
-                return cls._NAMEDTUPLE_TRANSFORMER.guess_python_type(flyte_type)
-            except ValueError:
-                logger.debug(f"Skipping transformer {cls._NAMEDTUPLE_TRANSFORMER.name} for {flyte_type}")
-
-        # Try TypedDictTransformer before DataclassTransformer since TypedDicts are serialized
-        # as Pydantic models with "TypedDictWrapper_" prefix in the schema title
-        if cls._TYPEDDICT_TRANSFORMER is not None:
-            try:
-                return cls._TYPEDDICT_TRANSFORMER.guess_python_type(flyte_type)
-            except ValueError:
-                logger.debug(f"Skipping transformer {cls._TYPEDDICT_TRANSFORMER.name} for {flyte_type}")
 
         # Because the dataclass transformer is handled explicitly in the get_transformer code, we have to handle it
         # separately here too.

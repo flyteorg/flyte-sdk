@@ -8,7 +8,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List, NamedTuple, Optional, Union
+from typing import Dict, List, NamedTuple, Optional, TypedDict, Union
 
 import pytest
 from mashumaro.mixins.json import DataClassJSONMixin
@@ -1237,3 +1237,23 @@ class TestTransformers:
         """Test that NamedTuple literal type is correctly generated."""
         lt = TypeEngine.to_literal_type(SimpleNamedTuple)
         assert lt.simple == 9  # STRUCT
+
+    @pytest.mark.asyncio
+    async def test_guess_python_type_rebuilds_tuple_namedtuple_and_typeddict(self):
+        """Guessed types (remote interfaces) are tuples/NamedTuples/TypedDicts, not their Pydantic wrapper models."""
+
+        class Config(TypedDict):
+            name: str
+            count: int
+
+        cases = [
+            (tuple[int, str], (1, "a")),
+            (SimpleNamedTuple, SimpleNamedTuple(1, "a")),
+            (Config, {"name": "n", "count": 2}),
+        ]
+        for python_type, value in cases:
+            lt = TypeEngine.to_literal_type(python_type)
+            guessed = TypeEngine.guess_python_type(lt)
+            lv = await TypeEngine.to_literal(value, guessed, lt)
+            assert await TypeEngine.to_python_value(lv, guessed) == value
+            assert await TypeEngine.to_python_value(lv, python_type) == value

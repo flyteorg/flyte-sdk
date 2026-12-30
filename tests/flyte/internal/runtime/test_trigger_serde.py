@@ -218,6 +218,7 @@ class TestProcessDefaultInputs:
             pytest.param(File, File(path="s3://bucket/key/data.csv"), id="flyte-file-remote-uri"),
             pytest.param(list[dict[str, int]], [{"a": 1}, {"b": 2}], id="nested-list-dict"),
             pytest.param(Window, Window(days=7, region="us"), id="namedtuple"),
+            pytest.param(tuple[int, str], (7, "us"), id="typed-tuple"),
         ],
     )
     async def test_default_input_round_trips_to_task(self, python_type, value):

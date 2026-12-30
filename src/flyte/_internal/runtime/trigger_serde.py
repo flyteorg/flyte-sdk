@@ -112,11 +112,10 @@ async def process_default_inputs(
             #     read back unambiguously (e.g. for `list[str] | None`).
             # In both cases the declared type, recovered from the literal type, is authoritative.
             value = v
-            # A tuple is the same case as a list: its runtime type would pickle it into an
-            # untagged binary that the task cannot decode as the declared list.
+            # A plain tuple is the same case: its runtime type would pickle it into an untagged binary that the
+            # task cannot decode as the declared list or typed tuple.
             python_type = type(v)
-            tuple_for_list = isinstance(v, tuple) and literal_type.HasField("collection_type")
-            if isinstance(v, (list, dict)) or tuple_for_list or literal_type.HasField("union_type"):
+            if isinstance(v, (list, dict)) or type(v) is tuple or literal_type.HasField("union_type"):
                 try:
                     python_type = flyte.types.TypeEngine.guess_python_type(literal_type)
                 except ValueError:
