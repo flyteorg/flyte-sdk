@@ -82,6 +82,19 @@ class TestLiteralStringReprWithLiteral:
         lit.scalar.binary.tag = "msgpack"
         assert literal_string_repr(lit) == json.dumps(test_data)
 
+    def test_scalar_binary_msgpack_int_keys(self):
+        # `dict[int, str]` inputs and dataclass fields are packed with int map keys.
+        lit = literals_pb2.Literal()
+        lit.scalar.binary.value = msgpack.packb({1: "a", 2: {3: "b"}})
+        lit.scalar.binary.tag = "msgpack"
+        assert literal_string_repr(lit) == json.dumps({"1": "a", "2": {"3": "b"}})
+
+    def test_scalar_binary_msgpack_bytes_value(self):
+        lit = literals_pb2.Literal()
+        lit.scalar.binary.value = msgpack.packb({"data": b"\x00\x01"})
+        lit.scalar.binary.tag = "msgpack"
+        assert literal_string_repr(lit) == json.dumps({"data": base64.b64encode(b"\x00\x01").decode("ascii")})
+
     def test_scalar_binary_other(self):
         lit = literals_pb2.Literal()
         test_data = b"hello world"
