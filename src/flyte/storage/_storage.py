@@ -830,6 +830,19 @@ def _drop_account_specific_keys(config: typing.Mapping[str, typing.Any]) -> typi
     return {k: v for k, v in config.items() if k.lower() not in drop}
 
 
+def _azure_config_for_bucket(bucket: str, config: typing.Mapping[str, typing.Any]) -> typing.Dict[str, typing.Any]:
+    """`config`, without the account name, key and SAS token if they are of another account than `bucket` names."""
+    uri_account = _azure_account_from_bucket(bucket)
+    configured_account = next((v for k, v in config.items() if k.lower() in _AZURE_ACCOUNT_NAME_KEYS), None)
+    if uri_account and configured_account and configured_account.lower() != uri_account.lower():
+        logger.debug(
+            f"Using storage account '{uri_account}' from the URI instead of configured account "
+            f"'{configured_account}', and not sending the configured account's key or SAS token"
+        )
+        return _drop_account_specific_keys(config)
+    return dict(config)
+
+
 class _AzureFsspecStore(FsspecStore):
     """
     obstore's fsspec store for abfs/abfss, except that the storage account in the URI wins.
@@ -842,20 +855,8 @@ class _AzureFsspecStore(FsspecStore):
     """
 
     def _construct_store(self, bucket: str) -> ObjectStore:
-        uri_account = _azure_account_from_bucket(bucket)
-        config: typing.Dict[str, typing.Any] = dict(self._config or {})
-        config_kwargs: typing.Dict[str, typing.Any] = dict(self._config_kwargs)
-        configured_account = next(
-            (v for c in (config, config_kwargs) for k, v in c.items() if k.lower() in _AZURE_ACCOUNT_NAME_KEYS),
-            None,
-        )
-        if uri_account and configured_account and configured_account.lower() != uri_account.lower():
-            logger.debug(
-                f"Using storage account '{uri_account}' from the URI instead of configured account "
-                f"'{configured_account}', and not sending the configured account's key or SAS token"
-            )
-            config = _drop_account_specific_keys(config)
-            config_kwargs = _drop_account_specific_keys(config_kwargs)
+        # obstore takes settings both ways; which one a setting came by makes no difference to it.
+        config = _azure_config_for_bucket(bucket, {**self._config_kwargs, **(self._config or {})})
 
         protocol = self.protocol if isinstance(self.protocol, str) else self.protocol[0]
         # from_url's overloads are keyed on a literal scheme, which the type checkers can't narrow to here.
@@ -865,7 +866,6 @@ class _AzureFsspecStore(FsspecStore):
             client_options=self._client_options,
             retry_config=self._retry_config,
             credential_provider=self._credential_provider,
-            **config_kwargs,
         )
 
 
