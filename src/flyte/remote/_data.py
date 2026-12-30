@@ -536,7 +536,11 @@ async def upload_dir(dir_path: Path, verify: bool = True, prefix: str | None = N
     uploaded_files = []
     for file in files:
         if file.is_file():
-            uploaded_files.append(_upload_single_file(cfg, file, verify=verify, basedir=prefix))
+            uploaded_files.append(
+                _upload_single_file(
+                    cfg, file, verify=verify, basedir=prefix, fname=file.relative_to(dir_path).as_posix()
+                )
+            )
 
     urls = await asyncio.gather(*uploaded_files)
     native_url = urls[0][1]  # Assuming all files are uploaded to the same prefix
