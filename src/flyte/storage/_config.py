@@ -93,7 +93,7 @@ class S3(Storage):
     Authentication resolution used by Flyte + obstore:
 
     1. If explicit static credentials are provided via Flyte S3 inputs/environment
-    (`access_key_id`/`secret_access_key`), those are used.
+    (`access_key_id`/`secret_access_key`, and `session_token` if they are temporary), those are used.
 
     2. If static credentials are not provided, and both `AWS_PROFILE` and
     `AWS_CONFIG_FILE` are available, Flyte configures a boto3-backed obstore
@@ -114,12 +114,14 @@ class S3(Storage):
     secret_access_key: typing.Optional[str] = None
     region: typing.Optional[str] = None
     addressing_style: typing.Optional[str] = None
+    session_token: typing.Optional[str] = None
 
     _KEY_ENV_VAR_MAPPING: ClassVar[typing.Dict[str, str]] = {
         "endpoint": "FLYTE_AWS_ENDPOINT",
         "access_key_id": "FLYTE_AWS_ACCESS_KEY_ID",
         "secret_access_key": "FLYTE_AWS_SECRET_ACCESS_KEY",
         "addressing_style": "FLYTE_AWS_S3_ADDRESSING_STYLE",
+        "session_token": "FLYTE_AWS_SESSION_TOKEN",
     } | Storage._KEY_ENV_VAR_MAPPING
 
     # Refer to https://github.com/developmentseed/obstore/blob/33654fc37f19a657689eb93327b621e9f9e01494/obstore/python/obstore/store/_aws.pyi#L11
@@ -138,6 +140,7 @@ class S3(Storage):
         access_key_id = os.getenv(cls._KEY_ENV_VAR_MAPPING["access_key_id"], None)
         secret_access_key = os.getenv(cls._KEY_ENV_VAR_MAPPING["secret_access_key"], None)
         addressing_style = os.getenv(cls._KEY_ENV_VAR_MAPPING["addressing_style"], None)
+        session_token = os.getenv(cls._KEY_ENV_VAR_MAPPING["session_token"], None)
 
         kwargs = super()._auto_as_kwargs()
         kwargs = set_if_exists(kwargs, "endpoint", endpoint)
@@ -145,6 +148,7 @@ class S3(Storage):
         kwargs = set_if_exists(kwargs, "secret_access_key", secret_access_key)
         kwargs = set_if_exists(kwargs, "region", region)
         kwargs = set_if_exists(kwargs, "addressing_style", addressing_style)
+        kwargs = set_if_exists(kwargs, "session_token", session_token)
 
         return S3(**kwargs)
 
@@ -198,6 +202,8 @@ class S3(Storage):
         has_static_credentials = (
             self._CONFIG_KEY_FSSPEC_S3_KEY_ID in config and self._CONFIG_KEY_FSSPEC_S3_SECRET in config
         )
+        if has_static_credentials and self.session_token:
+            config["session_token"] = self.session_token
 
         if not anonymous and not has_static_credentials and _is_federated_store():
             from flyte.storage._federated import FederatedS3CredentialProvider, shared_credentials
