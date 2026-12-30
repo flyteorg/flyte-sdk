@@ -1177,6 +1177,16 @@ def test_from_debian_base_with_registry_is_cloned():
     assert image._is_cloned is True
 
 
+def test_from_debian_base_keeps_registry_secret_without_registry_or_name():
+    """registry_secret alone must not be dropped, and must not turn the prebuilt default image into a build."""
+    with patch("flyte._version.__version__", "1.2.3"):
+        image = Image.from_debian_base(python_version=(3, 12), registry_secret="my-registry-secret")
+    assert image._image_registry_secret is not None
+    assert image._image_registry_secret.key == "my-registry-secret"
+    assert image._is_cloned is False
+    assert image.with_pip_packages("requests")._image_registry_secret.key == "my-registry-secret"
+
+
 def test_from_base_is_not_cloned():
     """Image.from_base points at an existing image URI and should not be rebuilt unless modified."""
     image = Image.from_base("my-registry.example.com/my-image:latest")
