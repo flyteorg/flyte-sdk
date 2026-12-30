@@ -1,5 +1,5 @@
 from enum import Enum, IntEnum, IntFlag
-from typing import List, Literal
+from typing import List, Literal, get_args
 
 import pytest
 
@@ -63,6 +63,29 @@ async def test_literal_string_serialization():
         # For LiteralEnum types, to_python_value returns the string value directly
         pv = await TypeEngine.to_python_value(lv, Intensity)
         assert pv == name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "literal",
+    [
+        Literal["m", "M"],  # same name once upper-cased
+        Literal["ss", "\u00df"],  # "ß".upper() == "SS"
+        Literal["", "-dev"],  # empty member name
+        Literal["_x_", "y"],  # reserved _sunder_ name
+        Literal["__x__", "y"],  # dunder name, ignored by Enum
+    ],
+)
+async def test_literal_keeps_every_value(literal):
+    """Every value of a Literal stays on the interface, whatever its upper-cased form."""
+    values = list(get_args(literal))
+    enum_type = literal_to_enum(literal)
+
+    lit = TypeEngine.to_literal_type(enum_type)
+    assert list(lit.enum_type.values) == values
+    for value in values:
+        lv = await TypeEngine.to_literal(value, enum_type, lit)
+        assert await TypeEngine.to_python_value(lv, enum_type) == value
 
 
 @pytest.mark.asyncio

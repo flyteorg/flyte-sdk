@@ -110,8 +110,17 @@ def literal_to_enum(literal_type: Type) -> Type[Enum | typing.Any]:
     if not all(isinstance(v, str) for v in values):
         logger.warning(f"Literal type {literal_type} contains non-string values, using Any instead of Enum")
         return typing.Any
-    # Deduplicate & keep order
-    enum_dict = {str(v).upper(): v for v in values}
+    # Member names are the upper-cased values, but every value must stay a member: the value is what goes on
+    # the wire. Names that collide ("a" and "A"), are empty, or start with "_" (which Enum reserves or drops)
+    # get a positional name instead.
+    enum_dict: Dict[str, str] = {}
+    for i, v in enumerate(dict.fromkeys(values)):
+        name = v.upper()
+        if not name or name.startswith("_") or name in enum_dict:
+            name = f"VALUE_{i}"
+            while name in enum_dict:
+                name += "_"
+        enum_dict[name] = v
 
     # Dynamically create an Enum
     literal_enum = Enum(LITERAL_ENUM, enum_dict)  # type: ignore
