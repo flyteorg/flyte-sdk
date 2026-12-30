@@ -134,6 +134,7 @@ flyte.report._report
 flyte.report._widgets
 flyte.storage
 flyte.storage._config
+flyte.storage._options
 flyte.storage._remote_fs
 flyte.storage._storage
 flyte.syncify
