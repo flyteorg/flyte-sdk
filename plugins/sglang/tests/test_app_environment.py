@@ -649,3 +649,33 @@ def test_clone_with_drops_draft_model():
     assert baseline.draft_model_path == ""
     assert [p.name for p in baseline.parameters] == ["model_path"]
     assert "--speculative-algorithm" not in baseline.args
+
+
+def test_clone_with_base_app_environment_fields():
+    app = SGLangAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    scaling = flyte.app.Scaling(replicas=(1, 3))
+    cloned = app.clone_with(
+        name="clone-app",
+        service_account="my-sa",
+        scaling=scaling,
+        requires_auth=False,
+        include=["config.yaml"],
+    )
+    assert cloned.service_account == "my-sa"
+    assert cloned.scaling == scaling
+    assert cloned.requires_auth is False
+    assert cloned.include == ("config.yaml",)
+    # The default link is not added a second time by the clone.
+    assert [link.title for link in cloned.links] == ["SGLang OpenAPI Docs"]
+    assert [link.title for link in app.clone_with(name="clone-2").clone_with(name="clone-3").links] == [
+        "SGLang OpenAPI Docs"
+    ]
+
+
+def test_clone_with_does_not_mutate_original_env_vars():
+    app = SGLangAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    before = dict(app.env_vars)
+    cloned = app.clone_with(name="hf-app", model_path=None, model_hf_path="Qwen/Qwen3-0.6B")
+    assert app.env_vars == before
+    assert cloned.env_vars is not app.env_vars
+    assert cloned.env_vars["FLYTE_MODEL_LOADER_LOCAL_MODEL_PATH"] != before["FLYTE_MODEL_LOADER_LOCAL_MODEL_PATH"]

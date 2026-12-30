@@ -446,3 +446,24 @@ def test_clone_with_switches_to_hf_path():
     assert cloned.model_hf_path == "ggml-org/gemma-3-4b-it-GGUF:Q4_K_M"
     assert not cloned.parameters
     assert "--hf-repo" in cloned.args
+
+
+def test_clone_with_base_app_environment_fields():
+    app = LlamaCppAppEnvironment(name="test-app", model_path="s3://bucket/model", model_id="test-model")
+    scaling = flyte.app.Scaling(replicas=(1, 3))
+    cloned = app.clone_with(
+        name="clone-app",
+        service_account="my-sa",
+        scaling=scaling,
+        requires_auth=False,
+        include=["config.yaml"],
+    )
+    assert cloned.service_account == "my-sa"
+    assert cloned.scaling == scaling
+    assert cloned.requires_auth is False
+    assert cloned.include == ("config.yaml",)
+    # The default link is not added a second time by the clone.
+    assert [link.title for link in cloned.links] == ["llama.cpp Web UI"]
+    assert [link.title for link in app.clone_with(name="clone-2").clone_with(name="clone-3").links] == [
+        "llama.cpp Web UI"
+    ]

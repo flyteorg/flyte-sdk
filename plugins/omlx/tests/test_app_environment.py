@@ -292,6 +292,25 @@ def test_clone_with_carries_custom_resources():
     assert cloned.resources.gpu == "AppleSilicon"
 
 
+def test_clone_with_base_app_environment_fields():
+    app = OMLXAppEnvironment(name="test-app", model_dir="/a")
+    scaling = flyte.app.Scaling(replicas=(1, 3))
+    cloned = app.clone_with(
+        name="clone-app",
+        service_account="my-sa",
+        scaling=scaling,
+        requires_auth=False,
+        include=["config.yaml"],
+    )
+    assert cloned.service_account == "my-sa"
+    assert cloned.scaling == scaling
+    assert cloned.requires_auth is False
+    assert cloned.include == ("config.yaml",)
+    # The default link is not added a second time by the clone.
+    assert [link.title for link in cloned.links] == ["oMLX Models"]
+    assert [link.title for link in app.clone_with(name="clone-2").clone_with(name="clone-3").links] == ["oMLX Models"]
+
+
 # ---------------------------------------------------------------------------
 # parameters (we don't model parameters; ensure they aren't accidentally populated)
 # ---------------------------------------------------------------------------

@@ -12,6 +12,20 @@ from flyte.models import SerializationContext
 
 from flyteplugins.omlx._constants import DEFAULT_OMLX_PORT
 
+# Fields of the base `AppEnvironment` that `clone_with` passes through unchanged. `type`, `args`,
+# `command` and `parameters` are left out: this environment derives them from its own settings.
+_CLONE_BASE_FIELDS = (
+    "requires_auth",
+    "scaling",
+    "domain",
+    "links",
+    "include",
+    "cluster_pool",
+    "cluster",
+    "pod_template",
+    "timeouts",
+)
+
 
 def _shell_safe(args: list[str]) -> list[str]:
     """Quote args that have to survive a trip through a shell.
@@ -103,8 +117,8 @@ class OMLXAppEnvironment(flyte.app.AppEnvironment):
     _resolved_args: list[str] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self):
-        if self.env_vars is None:
-            self.env_vars = {}
+        # A copy: this method writes to it, and `clone_with` hands the clone the original's dict.
+        self.env_vars = dict(self.env_vars or {})
 
         if self._server is not None:
             raise ValueError("server function cannot be set for OMLXAppEnvironment")
@@ -165,7 +179,10 @@ class OMLXAppEnvironment(flyte.app.AppEnvironment):
 
         # Helpful default link to the OpenAI-compatible models endpoint so users can
         # sanity-check the server from the Flyte UI.
-        self.links = [flyte.app.Link(path="/v1/models", title="oMLX Models", is_relative=True), *self.links]
+        default_link = flyte.app.Link(path="/v1/models", title="oMLX Models", is_relative=True)
+        # `clone_with` reruns this on links that already hold it.
+        if default_link not in self.links:
+            self.links = [default_link, *self.links]
 
         super().__post_init__()
 
@@ -185,8 +202,10 @@ class OMLXAppEnvironment(flyte.app.AppEnvironment):
         depends_on: Optional[list[Environment]] = None,
         description: Optional[str] = None,
         interruptible: Optional[bool] = None,
+        service_account: Optional[str] = None,
         **kwargs: Any,
     ) -> OMLXAppEnvironment:
+        base_overrides = {key: kwargs.pop(key) for key in _CLONE_BASE_FIELDS if key in kwargs}
         port = kwargs.pop("port", None)
         extra_args = kwargs.pop("extra_args", None)
         model_dir = kwargs.pop("model_dir", None)
@@ -215,6 +234,11 @@ class OMLXAppEnvironment(flyte.app.AppEnvironment):
             kwargs["description"] = description
         if interruptible is not None:
             kwargs["interruptible"] = interruptible
+        if service_account is not None:
+            kwargs["service_account"] = service_account
+        for key, value in base_overrides.items():
+            if value is not None:
+                kwargs[key] = tuple(value) if key == "include" else value
         if port is not None:
             kwargs["port"] = port
         if extra_args is not None:
