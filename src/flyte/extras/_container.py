@@ -343,8 +343,9 @@ class ContainerTask(TaskTemplate):
                 if isinstance(output_type, type) and issubclass(output_type, (File, Dir)):
                     output_val = None
                 elif os.path.isfile(output_path):
+                    # Trim like CoPilot does remotely, so `echo false > out` reads back as False.
                     with output_path.open("r") as f:
-                        output_val = f.read()
+                        output_val = f.read().strip(" \n\t")
                 else:
                     output_val = None
 
