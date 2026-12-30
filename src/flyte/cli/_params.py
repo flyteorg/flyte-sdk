@@ -495,7 +495,9 @@ class JsonParamType(click.ParamType):
 
         parsed_value = self._parse(value, param)
 
-        if isinstance(parsed_value, dict):
+        # A dict input is a value of its own, not a set of fields: the user's dict replaces the default.
+        is_mapping = (typing.get_origin(self._python_type) or self._python_type) is dict
+        if isinstance(parsed_value, dict) and not is_mapping:
             base = self._default_dict()
             if base is not None:
                 parsed_value = {**base, **parsed_value}
