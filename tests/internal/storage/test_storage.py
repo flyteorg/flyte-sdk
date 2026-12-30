@@ -555,6 +555,41 @@ async def test_put_stream_uses_configured_chunk_size_without_size_hint(monkeypat
     assert captured["chunk_size"] == 64 * 2**20
 
 
+@pytest.mark.asyncio
+async def test_get_stream_obstore_yields_chunk_size_chunks(monkeypatch):
+    import obstore
+    from obstore.store import MemoryStore
+
+    from flyte.storage import _storage
+
+    data = os.urandom(2500)
+    store = MemoryStore()
+    obstore.put(store, "obj", data)
+
+    class _MemoryObstoreFS(_FakeObstoreFS):
+        def _construct_store(self, bucket):
+            return store
+
+    monkeypatch.setattr(_storage, "get_underlying_filesystem", lambda path: _MemoryObstoreFS([]))
+
+    chunks = [chunk async for chunk in storage.get_stream("gs://bucket/obj", chunk_size=1000)]
+
+    assert [len(c) for c in chunks] == [1000, 1000, 500]
+    assert b"".join(chunks) == data
+
+
+@pytest.mark.asyncio
+async def test_get_stream_local_yields_chunk_size_chunks(tmp_path):
+    data = os.urandom(2500)
+    src = tmp_path / "obj"
+    src.write_bytes(data)
+
+    chunks = [chunk async for chunk in storage.get_stream(str(src), chunk_size=1000)]
+
+    assert [len(c) for c in chunks] == [1000, 1000, 500]
+    assert b"".join(chunks) == data
+
+
 @pytest.mark.parametrize(
     "path,expected",
     [
