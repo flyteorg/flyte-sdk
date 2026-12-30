@@ -60,6 +60,25 @@ def test_enum_param_type_passthrough_instance():
     assert param_type.convert(Color.BLUE, param=None, ctx=None) is Color.BLUE
 
 
+def test_json_param_type_pydantic_enum_field_accepts_names():
+    """Pydantic enum fields are stored by member name, so JSON copied from an output must load."""
+    from pydantic import BaseModel
+
+    class Inner(BaseModel):
+        size: Size
+
+    class Paint(BaseModel):
+        color: Color
+        sizes: List[Size]
+        inner: Inner
+
+    expected = Paint(color=Color.GREEN, sizes=[Size.SMALL, Size.LARGE], inner=Inner(size=Size.MEDIUM))
+    by_name = {"color": "GREEN", "sizes": ["SMALL", "LARGE"], "inner": {"size": "MEDIUM"}}
+    by_value = {"color": "green-value", "sizes": ["sm-value", "lg-value"], "inner": {"size": "md-value"}}
+    assert JsonParamType(Paint).convert(json.dumps(by_name), param=None, ctx=None) == expected
+    assert JsonParamType(Paint).convert(json.dumps(by_value), param=None, ctx=None) == expected
+
+
 _UTC = datetime.timezone.utc
 _PLUS5 = datetime.timezone(datetime.timedelta(hours=5))
 
