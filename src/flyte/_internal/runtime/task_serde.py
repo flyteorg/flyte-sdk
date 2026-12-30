@@ -296,6 +296,11 @@ def get_proto_task(
             log_links=log_links,
             image_build_run=image_build_run,
             code_bundle_uri=serialize_context.code_bundle.tgz if serialize_context.code_bundle else None,
+            metadata=(
+                tasks_pb2.K8sObjectMetadata(labels=task.labels, annotations=task.annotations)
+                if task.labels or task.annotations
+                else None
+            ),
         ),
         interface=transform_native_to_typed_interface(task.native_interface),
         custom=custom if len(custom) > 0 else None,
