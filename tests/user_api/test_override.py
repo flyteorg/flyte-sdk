@@ -512,6 +512,17 @@ def test_override_retries_zero_count_with_on_system_error_is_applied():
     assert overridden.retries == RetryStrategy(count=0, on_system_error=0)
 
 
+def test_override_retries_zero_disables_retries():
+    """`retries=0` is an explicit override that turns retries off, not "keep the task's retries"."""
+    task = oomer.override(retries=RetryStrategy(count=3, on_system_error=1))
+
+    overridden = task.override(retries=0)
+
+    assert overridden.retries == RetryStrategy(count=0)
+    assert get_proto_task(overridden, _serialization_context()).metadata.retries.retries == 0
+    assert task.override(short_name="renamed").retries == RetryStrategy(count=3, on_system_error=1)
+
+
 def test_override_other_fields_keeps_on_system_error():
     task = oomer.override(retries=RetryStrategy(count=2, on_system_error=1))
 
