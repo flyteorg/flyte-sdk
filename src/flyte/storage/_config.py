@@ -294,7 +294,7 @@ class ABFS(Storage):
         "tenant_id": "AZURE_TENANT_ID",
         "client_id": "AZURE_CLIENT_ID",
         "client_secret": "AZURE_CLIENT_SECRET",
-    }
+    } | Storage._KEY_ENV_VAR_MAPPING
 
     # Read before the generic names above, matching flytekit's FLYTE_AZURE_* names. Resolved as a
     # group so a Flyte account name is never paired with a key from the task's own account.
@@ -317,7 +317,7 @@ class ABFS(Storage):
         client_id = os.getenv(mapping["client_id"], None)
         client_secret = os.getenv(mapping["client_secret"], None)
 
-        kwargs: typing.Dict[str, typing.Any] = {}
+        kwargs = super()._auto_as_kwargs()
         kwargs = set_if_exists(kwargs, "account_name", account_name)
         kwargs = set_if_exists(kwargs, "account_key", account_key)
         kwargs = set_if_exists(kwargs, "tenant_id", tenant_id)
