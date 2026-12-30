@@ -792,7 +792,6 @@ class TestDictInput:
         # Dict gets a positional slot, then a decode preamble allocates an array.
         assert positional == ["{{.inputs.opts}}"]
         assert "_ARR_opts=" in body
-        assert "IFS=" in body
         assert '"${_ARR_opts[@]}"' in body
 
     def test_flags_pairs_mode_default(self):
@@ -1251,6 +1250,30 @@ class TestEndToEndArgvComposition:
         assert "@RG\tID:x" in out
         assert "--memory" in out
         assert "4G" in out
+
+    def _dict_argv(self, script, opts):
+        task = shell.create(
+            name="t",
+            image="alpine:3.18",
+            inputs={"opts": dict[str, str]},
+            outputs={"out": Stdout(type=str)},
+            script=script,
+        )
+        encoded = asyncio.run(task._prepare_kwargs({"opts": opts}))["opts"]
+        rc, out = self._execute_with_values(task, opts=encoded)
+        assert rc == 0
+        return out
+
+    def test_dict_value_with_newline_keeps_later_entries(self):
+        out = self._dict_argv(
+            "printf '<%s>' {flags.opts}",
+            {"--header": "line1\nline2", "--memory": "4G"},
+        )
+        assert out == "<--header><line1\nline2><--memory><4G>"
+
+    def test_dict_empty_values_keep_pairs_aligned(self):
+        out = self._dict_argv("printf '<%s>' {inputs.opts}", {"--name": "", "--tag": ""})
+        assert out == "<--name><><--tag><>"
 
 
 class TestOutputResolutionErrorDiagnostics:
