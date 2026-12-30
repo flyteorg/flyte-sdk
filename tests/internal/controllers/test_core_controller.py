@@ -1550,18 +1550,18 @@ async def test_a_trace_waits_for_its_launch_and_counts_the_wait(monkeypatch):
     pending = {"metric_type": "counter", "metric_name": "trace_record_unconfirmed", "reason": "launch_pending"}
     assert attempts == 4
     assert pending in extras
-    # Once launched, only the watch echo is late: the last warning is the old one, uncounted.
-    assert extras[-1] is None
-    assert all(extra == pending for extra in extras[:-1])
+    # Once launched, the trace is done without its watch echo.
+    assert all(extra == pending for extra in extras)
 
 
 @pytest.mark.asyncio
-async def test_a_launched_trace_still_times_out_as_before(monkeypatch):
-    """A launched trace is on the server; a late watch echo ends the wait at the timeout, uncounted."""
-    monkeypatch.setenv("_F_TRACE_COMPLETION_TIMEOUT", "0.3")
-    extras, attempts = await _trace_timeout_warnings(refusals=0)
+async def test_a_launched_trace_does_not_wait_for_its_echo(monkeypatch):
+    """Before: a launched trace waited out the completion timeout when its watch echo never came, as when
+    another actions replica took the launch. Now the launch completes it."""
+    monkeypatch.setenv("_F_TRACE_COMPLETION_TIMEOUT", "30")
+    extras, attempts = await asyncio.wait_for(_trace_timeout_warnings(refusals=0), timeout=5)
     assert attempts == 1
-    assert extras == [None]
+    assert extras == []
 
 
 class AlwaysExhaustedService(NeverEchoesService):

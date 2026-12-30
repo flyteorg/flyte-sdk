@@ -709,6 +709,7 @@ async def test_bg_run_retries_resource_exhausted_without_consuming_retry_budget(
     controller._enqueue_timeout = 0.01
     controller._consecutive_launch_timeouts = 0
     controller._actions_service = AsyncMock()
+    controller._informers = AsyncMock()
 
     action = Action(
         parent_action_name="parent",
