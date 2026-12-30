@@ -6,7 +6,7 @@ import uuid
 from base64 import b64encode
 from datetime import timedelta
 from functools import lru_cache
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Tuple
 
 import aiofiles
@@ -512,14 +512,29 @@ async def upload_file(
     return await _upload_single_file(cfg, fp, verify=verify, fname=fname, content_type=content_type)
 
 
+def _remote_relative_name(file: PurePath, root: PurePath) -> str:
+    """Name of `file` under the upload prefix: its path relative to `root`, with `/` separators.
+
+    Object store keys always use `/`, so a Windows path like `sub\\a.txt` must be sent as
+    `sub/a.txt`. Keeping the relative path (rather than just the file name) is what preserves the
+    directory's structure remotely; the data proxy's `filename` accepts such a suffix
+    (e.g. `pre/fix/file.zip`).
+    """
+    return file.relative_to(root).as_posix()
+
+
 @syncify
 async def upload_dir(dir_path: Path, verify: bool = True, prefix: str | None = None) -> str:
     """
     Uploads a directory to a remote location and returns the remote URI.
 
+    Every file is stored under `prefix` at its path relative to `dir_path`, so subdirectories
+    (including hidden ones such as `.streamlit/`) are preserved.
+
     Args:
         dir_path: The directory path to upload.
         verify: Whether to verify the certificate for HTTPS requests.
+        prefix: Optional remote prefix to upload under. A random one is generated if not given.
 
     Returns:
         The remote URI of the uploaded directory.
@@ -536,7 +551,15 @@ async def upload_dir(dir_path: Path, verify: bool = True, prefix: str | None = N
     uploaded_files = []
     for file in files:
         if file.is_file():
-            uploaded_files.append(_upload_single_file(cfg, file, verify=verify, basedir=prefix))
+            uploaded_files.append(
+                _upload_single_file(
+                    cfg,
+                    file,
+                    verify=verify,
+                    basedir=prefix,
+                    fname=_remote_relative_name(file, dir_path),
+                )
+            )
 
     urls = await asyncio.gather(*uploaded_files)
     native_url = urls[0][1]  # Assuming all files are uploaded to the same prefix
