@@ -274,7 +274,7 @@ class DateTimeType(click.DateTime):
 
     def _datetime_from_format(
         self,
-        value: typing.Union[str, datetime.datetime],
+        value: typing.Union[str, datetime.date],
         param: typing.Optional[click.Parameter],
         ctx: typing.Optional[click.Context],
     ) -> datetime.datetime:
@@ -284,6 +284,9 @@ class DateTimeType(click.DateTime):
             if value == self._TODAY_FMT:
                 n = datetime.datetime.now()
                 return datetime.datetime(n.year, n.month, n.day)
+        # A `datetime.date` default reaches here unconverted; click.DateTime only passes `datetime` through.
+        if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+            return datetime.datetime(value.year, value.month, value.day)
         try:
             return super().convert(value, param, ctx)
         except click.BadParameter:
