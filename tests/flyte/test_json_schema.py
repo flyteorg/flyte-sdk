@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
-from typing import Annotated, Optional, Union
+from typing import Annotated, Literal, Optional, Union
 
 import pydantic
 from annotated_types import Gt
@@ -169,3 +169,25 @@ def test_task_json_schema_keeps_annotated_field_metadata():
     }
     assert schema["properties"]["my_float"] == {"type": "number", "format": "float", "minimum": 0, "maximum": 1}
     assert schema["required"] == ["my_s3_uri"]
+
+
+class _ModelWithIntegers(pydantic.BaseModel):
+    level: Literal[1, 2, 3] = 2
+    name: str = Field("x", max_length=8)
+    xs: list[int] = Field(default=[1, 2], max_length=3)
+    ratio: float = 0.5
+
+
+def test_struct_schema_keeps_integers_as_ints():
+    # The struct schema travels in a protobuf Struct, which stores every number as a double.
+    props = _schema(_ModelWithIntegers)["properties"]
+    ints = [
+        *props["level"]["enum"],
+        props["level"]["default"],
+        props["name"]["maxLength"],
+        props["xs"]["maxItems"],
+        *props["xs"]["default"],
+    ]
+    assert ints == [1, 2, 3, 2, 8, 3, 1, 2]
+    assert all(type(v) is int for v in ints)
+    assert props["ratio"]["default"] == 0.5
