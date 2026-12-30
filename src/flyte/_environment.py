@@ -215,9 +215,9 @@ class Environment:
                 raise TypeError(f"Expected Environment, got {type(e)}")
             if e.name == self.name:
                 raise ValueError("Cannot add self as a dependency")
-            if e in self.depends_on:
-                continue
-        self.depends_on.extend(env)
+        for e in env:
+            if e not in self.depends_on:
+                self.depends_on.append(e)
 
     def clone_with(
         self,

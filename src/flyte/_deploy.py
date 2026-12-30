@@ -792,6 +792,9 @@ def _recursive_discover(planned_envs: Dict[str, Environment], env: Environment) 
     if env.name in planned_envs:
         if planned_envs[env.name] is not env:
             _check_duplicate_env(planned_envs[env.name], env)
+        # Already discovered together with its dependencies. Stopping here also ends the walk
+        # when environments depend on each other (a -> b -> a), which `add_dependency` allows.
+        return planned_envs
     # Add the environment to the existing envs
     planned_envs[env.name] = env
 
