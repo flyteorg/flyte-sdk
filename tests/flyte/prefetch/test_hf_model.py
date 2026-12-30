@@ -866,6 +866,26 @@ def test_shard_model_valid_engine(tmp_path):
         )
 
 
+def test_shard_model_without_readme_returns_no_card(tmp_path):
+    """A repo without a README.md must still shard, with no card."""
+    hub = MagicMock()
+    hub.HfFileSystem.return_value.info.side_effect = FileNotFoundError("README.md")
+    with patch.dict(sys.modules, {"vllm": MagicMock(), "huggingface_hub": hub}):
+        from flyte.prefetch._hf_model import _shard_model
+
+        output_dir, card = _shard_model(
+            repo="test/model",
+            commit="abc123",
+            shard_config=ShardConfig(engine="vllm"),
+            token=None,
+            model_path=str(tmp_path),
+            output_dir=str(tmp_path),
+        )
+
+    assert output_dir == str(tmp_path)
+    assert card is None
+
+
 def test_shard_model_invalid_engine():
     """Test that non-vllm engines raise an assertion error."""
     from flyte.prefetch._hf_model import _shard_model

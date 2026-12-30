@@ -659,6 +659,7 @@ def _shard_model(
     assert shard_config.engine == "vllm", "'vllm' is the only supported sharding engine for now"
 
     # Download snapshot
+    card = None
     hfs = huggingface_hub.HfFileSystem(token=token)
     try:
         readme_info = hfs.info(f"{repo}/README.md", revision=commit)
