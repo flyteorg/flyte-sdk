@@ -312,7 +312,7 @@ class Action(ToJSONMixin):
                     list_pb2.Filter(
                         function=list_pb2.Filter.Function.EQUAL,
                         field="phase",
-                        values=phases[0],
+                        values=[phases[0]],
                     ),
                 )
 
