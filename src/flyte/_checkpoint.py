@@ -115,6 +115,24 @@ def _tar_directory_to_file(source_dir: pathlib.Path, tar_path: pathlib.Path) -> 
             tar.add(child, arcname=child.name, recursive=True)
 
 
+def _is_checkpoint_tarball(archive: pathlib.Path) -> bool:
+    """
+    True if *archive* is a tar to extract rather than a raw payload.
+
+    `tarfile.is_tarfile` reports any data starting with a block of zeros as an empty uncompressed
+    archive, so raw bytes such as zero-initialised weights would be "extracted" to nothing. Saved
+    directories are gzip tars and a non-empty plain tar starts with a member header, so neither begins
+    with a zero block: such data is a raw payload.
+    """
+    import tarfile
+
+    with open(archive, "rb") as f:
+        first_block = f.read(tarfile.BLOCKSIZE)
+    if not first_block.strip(b"\x00"):
+        return False
+    return tarfile.is_tarfile(archive)
+
+
 def _extract_tarball_or_move(archive: pathlib.Path, dest: pathlib.Path) -> bool:
     """
     Tar archive: extract into `dest`. Single file: rename into `dest / payload` (no extra copy on same FS).
@@ -123,7 +141,7 @@ def _extract_tarball_or_move(archive: pathlib.Path, dest: pathlib.Path) -> bool:
     import shutil
     import tarfile
 
-    if tarfile.is_tarfile(archive):
+    if _is_checkpoint_tarball(archive):
         with tarfile.open(archive, "r:*") as tar:
             tar.extractall(path=dest)
         return True
