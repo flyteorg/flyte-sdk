@@ -399,6 +399,55 @@ async def test_submit_when_not_running_raises():
 
 
 @pytest.mark.asyncio
+async def test_submit_during_stop_raises():
+    """A record submitted after stop() began would sit behind the shutdown sentinel forever."""
+    batcher = DynamicBatcher(process_fn=slow_process, batch_timeout_s=0.01)
+    await batcher.start()
+    first = await batcher.submit("a")
+    stopping = asyncio.create_task(batcher.stop())
+    await asyncio.sleep(0.02)
+    assert not stopping.done()
+
+    with pytest.raises(RuntimeError, match="stopping"):
+        await batcher.submit("b")
+
+    await asyncio.wait_for(stopping, timeout=2)
+    assert await first == "slow:a"
+    assert batcher.stats.total_submitted == 1
+
+
+@pytest.mark.asyncio
+async def test_submit_waiting_for_queue_space_is_processed_by_stop():
+    """A submit blocked on a full queue when stop() is called still gets its record processed."""
+    gate = asyncio.Event()
+
+    async def gated_process(batch: list[str]) -> list[str]:
+        await gate.wait()
+        return [f"done:{item}" for item in batch]
+
+    batcher = DynamicBatcher(
+        process_fn=gated_process,
+        max_batch_size=1,
+        batch_timeout_s=0.01,
+        max_queue_size=1,
+        prefetch_batches=1,
+    )
+    await batcher.start()
+    futures = [await batcher.submit(str(i)) for i in range(4)]
+    blocked = asyncio.create_task(batcher.submit("last"))
+    await asyncio.sleep(0.05)
+    assert not blocked.done()
+
+    stopping = asyncio.create_task(batcher.stop())
+    await asyncio.sleep(0.02)
+    gate.set()
+    await asyncio.wait_for(stopping, timeout=2)
+
+    futures.append(await blocked)
+    assert [f.result() for f in futures] == ["done:0", "done:1", "done:2", "done:3", "done:last"]
+
+
+@pytest.mark.asyncio
 async def test_stats_are_updated():
     """After processing, stats reflect the work done."""
     async with DynamicBatcher(
