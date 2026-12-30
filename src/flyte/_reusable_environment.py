@@ -35,6 +35,7 @@ class ReusePolicy:
             - `tuple(min, max)`: Auto-scaling range (e.g., `replicas=(1, 5)`).
               Scales between min and max based on demand.
 
+            The maximum must be at least `1`; `min` may be `0` to allow scale-to-zero.
             Default is `2`. A minimum of 2 replicas is recommended to avoid starvation
             when the parent task occupies one replica.
         idle_ttl: Environment-level idle timeout — shuts down **all** replicas when the
@@ -91,6 +92,10 @@ class ReusePolicy:
             raise ValueError(
                 f"replicas min ({self.replicas[0]}) must be less than or equal to max ({self.replicas[1]})"
             )
+        # A pool capped at zero replicas can never run a task, and the backend rejects it at deploy
+        # (`ReusePolicy.max_replicas` is `int32.gte = 1` in flyteidl2). Scale-to-zero stays legal via min=0.
+        if self.replicas[1] < 1:
+            raise ValueError(f"replicas max must be at least 1, got {self.replicas[1]}")
 
         # `concurrency` is declared `int` and handed to the uint32 `concurrency` field untouched, so a
         # non-int dies with the same anonymous TypeError, while a value below 1 serializes silently and

@@ -75,6 +75,12 @@ def test_reuse_policy_rejects_negative_replicas(bad):
         flyte.ReusePolicy(replicas=bad)
 
 
+@pytest.mark.parametrize("bad", [0, (0, 0)])
+def test_reuse_policy_rejects_zero_max_replicas(bad):
+    with pytest.raises(ValueError, match=r"replicas max must be at least 1, got 0"):
+        flyte.ReusePolicy(replicas=bad)
+
+
 def test_reuse_policy_rejects_min_greater_than_max():
     with pytest.raises(ValueError, match=r"replicas min \(3\) must be less than or equal to max \(1\)"):
         flyte.ReusePolicy(replicas=(3, 1))
