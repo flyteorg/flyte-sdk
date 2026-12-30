@@ -302,6 +302,25 @@ async def test_to_python_value_without_incoming_columns(ctx_with_test_raw_data_p
 
 
 @pytest.mark.asyncio
+async def test_to_python_value_csv_subsets_columns(ctx_with_test_raw_data_path):
+    original_type = typing.Annotated[DataFrame, OrderedDict(name=str, age=int), "csv"]
+    lt = TypeEngine.to_literal_type(original_type)
+    fdt = DataFrameTransformerEngine()
+    lit = await fdt.to_literal(DataFrame.from_df(generate_pandas()), python_type=original_type, expected=lt)
+    assert lit.scalar.structured_dataset.metadata.structured_dataset_type.format == "csv"
+
+    sub_df = await fdt.to_python_value(lit, typing.Annotated[pd.DataFrame, OrderedDict(age=int)])
+    assert list(sub_df.columns) == ["age"]
+
+    sd = await fdt.to_python_value(lit, typing.Annotated[DataFrame, OrderedDict(age=int)])
+    sub_df = await sd.open(pd.DataFrame).all()
+    assert list(sub_df.columns) == ["age"]
+
+    full_df = await fdt.to_python_value(lit, pd.DataFrame)
+    assert list(full_df.columns) == ["name", "age"]
+
+
+@pytest.mark.asyncio
 async def test_format_correct(ctx_with_test_raw_data_path):
     class TempEncoder(DataFrameEncoder):
         def __init__(self):

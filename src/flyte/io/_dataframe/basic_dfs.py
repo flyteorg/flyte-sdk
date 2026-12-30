@@ -101,7 +101,7 @@ class CSVToPandasDecodingHandler(DataFrameDecoder):
             async for chunk in storage.get_stream(csv_file):
                 buf.write(chunk)
             buf.seek(0)
-            df = pd.read_csv(buf)
+            df = pd.read_csv(buf, usecols=columns)
             return df
 
         except Exception as exc:
