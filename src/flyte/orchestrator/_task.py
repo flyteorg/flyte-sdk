@@ -16,7 +16,7 @@ import base64
 import hashlib
 import inspect
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Optional, Union, overload
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Union, overload
 
 from flyte._cache import CacheRequest
 from flyte.models import NativeInterface, SerializationContext
@@ -33,6 +33,15 @@ if TYPE_CHECKING:
     SerializeLocalTask = Callable[[TaskTemplate], Awaitable[task_definition_pb2.TaskSpec]]
 
 ORCHESTRATOR_TASK_TYPE = "orchestrator-task"
+
+# Every `@flyte.orchestrator.task` in load order, so that `flyte deploy --all` / `--recursive` finds them as it
+# finds environments. A standalone orchestrator belongs to no environment of its own.
+_ORCHESTRATOR_REGISTRY: List["OrchestratorTaskTemplate"] = []
+
+
+def list_loaded_orchestrators() -> List["OrchestratorTaskTemplate"]:
+    """Every standalone orchestrator task defined so far, in load order."""
+    return _ORCHESTRATOR_REGISTRY
 
 
 @dataclass(kw_only=True)
@@ -122,7 +131,9 @@ class OrchestratorTaskTemplate(SandboxedTaskTemplate):
             digest.update(f"{name}={self._resolved_tasks[name]['version']}".encode("utf-8"))
         return digest.hexdigest()[:32]
 
-    async def resolve_tasks(self, serialize_local: Optional[SerializeLocalTask] = None) -> None:
+    async def resolve_tasks(
+        self, serialize_local: Optional[SerializeLocalTask] = None, *, inline_local_specs: bool = True
+    ) -> None:
         """Pin every task the source calls to what the worker should run.
 
         A remote task (`flyte.remote.Task.get`) is pinned to the version it resolves to; the
@@ -132,6 +143,11 @@ class OrchestratorTaskTemplate(SandboxedTaskTemplate):
         order, so the worker can bind positional arguments. A remote task deployed before its
         template recorded that order is called with keyword arguments unless it has a single
         input.
+
+        When the orchestrator is deployed, its local tasks are deployed with it, and
+        *serialize_local* returns the spec each was deployed with. With *inline_local_specs*
+        False the template then pins them by id alone, as it pins a remote task, and the worker
+        looks their specs up in the backend.
         """
         from flyte.remote._task import LazyEntity
 
@@ -168,10 +184,12 @@ class OrchestratorTaskTemplate(SandboxedTaskTemplate):
                 "domain": task_id.domain,
                 "name": task_id.name,
                 "version": task_id.version,
-                "spec": base64.b64encode(spec.SerializeToString(deterministic=True)).decode("ascii"),
                 # The spec sorts its inputs by name; positional arguments bind in this order.
                 "input_names": list(ref.interface.inputs),
             }
+            if inline_local_specs:
+                encoded = base64.b64encode(spec.SerializeToString(deterministic=True)).decode("ascii")
+                self._resolved_tasks[name]["spec"] = encoded
 
     def custom_config(self, sctx: SerializationContext) -> Dict[str, Any]:
         unresolved = set(self._external_refs["task_refs"]) - set(self._resolved_tasks)
@@ -315,7 +333,7 @@ def task(
     """
 
     def decorator(func: Callable) -> OrchestratorTaskTemplate:
-        return OrchestratorTaskTemplate(
+        tmpl = OrchestratorTaskTemplate(
             func=func,
             name=name or f"{func.__module__}.{getattr(func, '__name__')}",
             interface=NativeInterface.from_callable(func),
@@ -324,7 +342,11 @@ def task(
             cache=cache,
             retries=retries,
             queue=queue,
+            # Nothing calls an orchestrator but a run: it is always an entrypoint.
+            entrypoint=True,
         )
+        _ORCHESTRATOR_REGISTRY.append(tmpl)
+        return tmpl
 
     if _func is None:
         return decorator
