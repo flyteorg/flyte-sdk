@@ -602,7 +602,7 @@ class TaskDetails(ToJSONMixin):
                     raise ValueError("cache.behavior must be 'disable' or 'override' for remote tasks")
                 raise ValueError(f"Invalid cache behavior: {cache.behavior}.")
             md.cache_serializable = cache.serialize
-            md.cache_ignore_input_vars[:] = list(cache.ignored_inputs or ())
+            md.cache_ignore_input_vars[:] = list(cache.get_ignored_inputs())
             if cache.max_age is None:
                 md.ClearField("cache_max_age")
             else:

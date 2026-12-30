@@ -42,6 +42,15 @@ class TestTaskDetailsCacheMaxAge:
         unset = zero.override(cache=flyte.Cache("override", version_override="v3"))
         assert not unset.pb2.spec.task_template.metadata.HasField("cache_max_age")
 
+    def test_cache_override_keeps_single_ignored_input_whole(self):
+        details = self._task_details(None, present=False)
+
+        single = details.override(cache=flyte.Cache("override", version_override="v2", ignored_inputs="run_ts"))
+        assert list(single.pb2.spec.task_template.metadata.cache_ignore_input_vars) == ["run_ts"]
+
+        many = details.override(cache=flyte.Cache("override", version_override="v2", ignored_inputs=("a", "b")))
+        assert list(many.pb2.spec.task_template.metadata.cache_ignore_input_vars) == ["a", "b"]
+
 
 class TestTaskDetailsReusableOverride:
     @staticmethod
