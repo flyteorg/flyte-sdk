@@ -954,7 +954,9 @@ async def test_from_local_with_hash_forwards_chunk_size_and_concurrency(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("use_localhost", [False, True])
 async def test_download_file_uri_with_spaces_to_dir(tmp_path, use_localhost):
-    """File initialized with a file:// URI containing percent-encoded spaces should preserve unescaped filename when downloaded to a directory."""
+    """File initialized with a file:// URI containing percent-encoded spaces should preserve
+    unescaped filename when downloaded to a directory.
+    """
     local_file = tmp_path / "hello world.txt"
     local_file.write_text("hello spaces")
     file_uri = local_file.as_uri()
