@@ -45,10 +45,14 @@ jobs:
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
 
-  unit-tests-connectrpc-0-11:
-    # uv.lock resolves connectrpc 0.10, but the dependency range also admits 0.11, whose
-    # API differs (see flyte.remote._client._connect_compat). Fresh installs get 0.11.
+  unit-tests-connectrpc:
+    # uv.lock resolves connectrpc 0.10, but the dependency range also admits these, whose
+    # API differs (see flyte.remote._client._connect_compat). Fresh installs get the newest.
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        connectrpc: ["0.11", "0.13", "0.14"]
     defaults:
       run:
         shell: bash
@@ -63,8 +67,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run tests on connectrpc 0.11
-        run: make unit_test UV_ARGS="--with 'connectrpc>=0.11,<0.12'"
+      - name: Run tests on connectrpc ${{ matrix.connectrpc }}
+        run: make unit_test UV_ARGS="--with 'connectrpc==${{ matrix.connectrpc }}.*'"
 
   discover-plugins:
     runs-on: ubuntu-latest

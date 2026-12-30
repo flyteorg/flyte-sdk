@@ -12,8 +12,9 @@ dependencies = [
     "docstring_parser>=0.16",
     "fsspec>=2025.3.0",
     # Capped at the minor version: connectrpc breaks its API in minor releases, and
-    # flyte.remote._client._connect_compat covers the differences only up to 0.11.
-    "connectrpc>=0.9.0,<0.12",
+    # flyte.remote._client._connect_compat covers the differences only up to 0.14.
+    # 0.12 is excluded because it fails to import with the current protobuf-py, which it doesn't cap.
+    "connectrpc>=0.9.0,!=0.12.*,<0.15",
     "obstore>=0.7.3",
     "protobuf>=6.30.1",
     "pydantic>=2.10.6",

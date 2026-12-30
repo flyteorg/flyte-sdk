@@ -9,8 +9,10 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
+from connectrpc import method as connect_method
 from flyteidl2.auth import auth_service_pb2
 from flyteidl2.project import project_service_pb2
+from flyteidl2.workflow import run_service_pb2
 
 from flyte._initialize import _init_for_testing
 from flyte.remote._client.controlplane import ClientSet
@@ -73,3 +75,30 @@ async def test_mcp_issuer_discovery_round_trips_protobuf(connect_endpoint):
     await _init_for_testing(client=clients, project="test", domain="test")
 
     assert await discover_authorization_server() == _ISSUER
+
+
+@pytest.mark.parametrize(
+    ("service_name", "name", "input_type", "expected"),
+    [
+        ("flyteidl2.project.ProjectService", "GetProject", project_service_pb2.GetProjectRequest, "UNARY"),
+        ("flyteidl2.workflow.RunService", "WatchRuns", run_service_pb2.WatchRunsRequest, "SERVER_STREAM"),
+    ],
+)
+def test_method_info_without_stream_type_gets_it_from_the_descriptor(service_name, name, input_type, expected):
+    if not hasattr(connect_method, "StreamType"):
+        pytest.skip("connectrpc before 0.13 has no stream types")
+
+    kwargs = {
+        "name": name,
+        "service_name": service_name,
+        "input": input_type,
+        "output": object,
+        "idempotency_level": connect_method.IdempotencyLevel.UNKNOWN,
+    }
+
+    assert connect_method.MethodInfo(**kwargs).stream_type is connect_method.StreamType[expected]
+    # Code generated for connectrpc 0.13+ passes its own.
+    explicit = connect_method.StreamType.BIDI_STREAM
+    assert connect_method.MethodInfo(**kwargs, stream_type=explicit).stream_type is explicit
+    with pytest.raises(TypeError, match="stream_type"):
+        connect_method.MethodInfo(**{**kwargs, "input": object})
