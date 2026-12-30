@@ -101,6 +101,43 @@ def test_reexec_under_wrapper(monkeypatch):
     assert call({**j, "RANK": "3"}) is None
 
 
+def test_runtime_lifecycle_messages_are_not_warnings():
+    """A successful action logs "runtime started/completed" at INFO, so WARNING stays meaningful on task pods."""
+    import flyte._logging
+
+    mock_controller = AsyncMock()
+    mock_controller.watch_for_errors = AsyncMock()
+    mock_controller.watch_for_errors.__await__ = lambda: (x for x in ())
+    mock_controller.stop = AsyncMock()
+
+    env_vars = {
+        "ACTION_NAME": "test_action",
+        "RUN_NAME": "test_run",
+        "FLYTE_INTERNAL_EXECUTION_PROJECT": "test_project",
+        "FLYTE_INTERNAL_EXECUTION_DOMAIN": "test_domain",
+        "_U_ORG_NAME": "test_org",
+    }
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        patch("flyte._initialize.init_in_cluster", return_value={"endpoint": "test-endpoint", "insecure": True}),
+        patch("flyte._internal.controllers.create_controller", return_value=mock_controller),
+        patch("flyte._internal.runtime.entrypoints.load_and_run_task", new_callable=AsyncMock),
+        patch("faulthandler.register"),
+        patch.dict(os.environ, env_vars, clear=False),
+        patch.object(flyte._logging.logger, "warning") as warning,
+        patch.object(flyte._logging.logger, "info") as info,
+    ):
+        args = ["--inputs", f"{temp_dir}/i", "--outputs-path", f"{temp_dir}/o", "--version", "v"]
+        result = CliRunner().invoke(main, [*args, "--run-base-dir", f"{temp_dir}/b"])
+
+    assert result.exit_code == 0, result.output
+    info_messages = [str(c.args[0]) for c in info.call_args_list]
+    for phase in ("started", "completed"):
+        expected = f"Flyte runtime {phase} for action test_action with run name test_run"
+        assert expected in info_messages
+    assert not [c for c in warning.call_args_list if "Flyte runtime" in str(c.args[0])]
+
+
 def test_runtime_task_coroutine_exception():
     """Test that task_coroutine exceptions are properly handled and uploaded to outputs_path"""
 
