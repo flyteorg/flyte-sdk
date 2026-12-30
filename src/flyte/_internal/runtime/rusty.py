@@ -97,13 +97,24 @@ async def create_controller(
             authenticates another way (workload identity) is never the right endpoint.
         insecure: Plaintext channel, for the caller's endpoint; with `_U_EP_OVERRIDE` it comes from
             the platform (`_U_INSECURE`) instead.
-        api_key:
+        api_key: An api key to authenticate with. The key the platform injected into the pod, relayed
+            by the executor, is weighed against the pod's other credential sources
+            (`FLYTE_AUTH_PRECEDENCE`); any other key is the caller's choice and wins.
     """
+    import flyte.errors
+    from flyte._initialize import _auth_overrides_from_env, _injected_api_key, _winning_auth_source, init_in_cluster
+
+    if (
+        api_key is not None
+        and api_key == _injected_api_key()
+        and _winning_auth_source(_auth_overrides_from_env()) != "api-key"
+    ):
+        # The executor relays the key the platform injected. That is not the caller choosing the key,
+        # so a credential source the pod ranks above it wins, as it does in an ordinary task pod.
+        api_key = None
     if api_key is None and os.getenv("_U_EP_OVERRIDE"):
         endpoint, insecure = None, False
     logger.info(f"[rusty] Creating controller with endpoint {endpoint}")
-    import flyte.errors
-    from flyte._initialize import init_in_cluster
 
     loop = asyncio.get_event_loop()
     loop.set_exception_handler(flyte.errors.silence_polling_error)

@@ -148,6 +148,17 @@ def create_controller(
     Create a new instance of the controller, based on the kind and the given configuration.
     """
     controller: Controller
+    if ct == "rust" and kwargs.get("auth_type") not in (None, "WorkloadToken"):
+        # The Rust controller authenticates with the injected api key or a workload token. With any
+        # other auth type it would have no credentials and a malformed endpoint, so use the default
+        # controller, which supports them all.
+        from flyte._logging import logger
+
+        logger.warning(
+            f"The Rust controller does not support auth type '{kwargs.get('auth_type')}'; "
+            f"using the default controller instead."
+        )
+        ct = "remote"
     match ct:
         case "local":
             from ._local_controller import LocalController
