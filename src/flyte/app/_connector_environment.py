@@ -1,4 +1,4 @@
-import os
+import re
 import shlex
 from dataclasses import dataclass, field
 from typing import List
@@ -58,14 +58,11 @@ class ConnectorEnvironment(AppEnvironment):
                 port = self.port
             base_args = ["c0", "--port", str(port), "--prometheus_port", "9092"]
             if self.include:
-                # Convert file paths to module names
-                modules = []
                 for file_path in self.include:
                     # Convert file path to dotted module name (e.g. my_connector/connector.py -> my_connector.connector)
-                    module_name = file_path.replace(os.sep, ".").removesuffix(".py")
-                    modules.append(module_name)
-
-                base_args.extend(["--modules", *modules])
+                    parts = [p for p in re.split(r"[\\/]", file_path.removesuffix(".py")) if p not in ("", ".")]
+                    # `c0 --modules` is a click multiple option, so it has to be repeated for each module.
+                    base_args.extend(["--modules", ".".join(parts)])
             return base_args
         return super().container_args(serialize_context)
 

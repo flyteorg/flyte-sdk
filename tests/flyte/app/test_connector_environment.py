@@ -125,6 +125,28 @@ def test_connector_environment_container_args_custom_port():
     assert args == ["c0", "--port", "9999", "--prometheus_port", "9092"]
 
 
+def test_connector_environment_container_args_multiple_includes_parse_with_c0():
+    """The generated `c0` args must load every included module, whatever the path style."""
+    from unittest import mock
+
+    from click.testing import CliRunner
+
+    from flyte._bin.connect import main
+
+    conn_env = ConnectorEnvironment(
+        name="connector-includes",
+        image=Image.from_base("python:3.11"),
+        include=["a_connector.py", "pkg/b_connector.py", "pkg\\c_connector.py", "./d_connector.py", "e_pkg/"],
+    )
+    args = conn_env.container_args(SerializationContext(version="v1"))
+
+    with mock.patch("flyte.connectors.ConnectorService.run") as run:
+        result = CliRunner().invoke(main, args[1:])
+
+    assert result.exit_code == 0, result.output
+    assert run.call_args.args[-1] == ("a_connector", "pkg.b_connector", "pkg.c_connector", "d_connector", "e_pkg")
+
+
 def test_connector_environment_container_args_with_custom_args():
     """
     GOAL: Verify that container_args calls super() when custom args are provided.
