@@ -1719,6 +1719,11 @@ class Image:
         under `[pypi-dependencies]`) or add `.with_pip_packages("flyte")` after this layer. The
         environment must provide `python` (add it to the manifest's dependencies if it is conda-only).
 
+        Task, app and connector containers start with the environment activated, as under `pixi run`, so
+        variables set by conda packages' activation scripts (e.g. `PROJ_DATA`) or the manifest's
+        `[activation]` table are available. Other commands run in the image, such as a `ContainerTask`'s,
+        only get the environment's `bin` directory on `PATH`.
+
         If the manifest has a CUDA `[system-requirements]` and image builds run on GPU-less machines, set
         `.with_env_vars({"CONDA_OVERRIDE_CUDA": "<version>"})` *before* this layer so install-time
         validation of the `__cuda` virtual package succeeds.
