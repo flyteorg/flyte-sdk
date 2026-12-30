@@ -680,10 +680,9 @@ def config(
     show_default=True,
 )
 @click.option(
-    "--auto-activate",
-    is_flag=True,
+    "--auto-activate/--no-auto-activate",
     default=True,
-    help="Whether the trigger should not be automatically activated. Defaults to True.",
+    help="Whether the trigger is activated as soon as it is created. Use `--no-auto-activate` to create it inactive.",
     show_default=True,
 )
 @click.option(

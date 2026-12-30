@@ -622,3 +622,12 @@ def test_click_choices_match_the_literal_types():
     assert _create.CARD_FORMATS == get_args(CardFormat)
     assert _create.CARD_TYPES == get_args(CardType)
     assert _create.SECRET_TYPES == get_args(SecretTypes)
+
+
+@pytest.mark.parametrize("args, expected", [([], True), (["--auto-activate"], True), (["--no-auto-activate"], False)])
+@patch("flyte.remote.Trigger.create")
+@patch("flyte.cli._common.CLIConfig.init")
+def test_create_trigger_auto_activate(mock_init, mock_trigger_create, runner: CliRunner, args, expected):
+    result = runner.invoke(main, ["create", "trigger", "my_task", "my_trigger", *args])
+    assert result.exit_code == 0, result.output
+    assert mock_trigger_create.call_args.args[0].auto_activate is expected
