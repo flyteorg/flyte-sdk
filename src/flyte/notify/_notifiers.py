@@ -163,13 +163,13 @@ class Email(Notification):
 
     def __post_init__(self):
         super().__post_init__()
-        # Normalize recipients to tuple
-        if isinstance(self.recipients, list):
-            object.__setattr__(self, "recipients", tuple(self.recipients))
-        if isinstance(self.cc, list):
-            object.__setattr__(self, "cc", tuple(self.cc))
-        if isinstance(self.bcc, list):
-            object.__setattr__(self, "bcc", tuple(self.bcc))
+        # Normalize recipients to tuple. A bare string is one address, not a sequence of characters.
+        for field_name in ("recipients", "cc", "bcc"):
+            value = getattr(self, field_name)
+            if isinstance(value, str):
+                object.__setattr__(self, field_name, (value,))
+            elif isinstance(value, list):
+                object.__setattr__(self, field_name, tuple(value))
 
         if not self.recipients:
             raise ValueError("At least one recipient must be specified")

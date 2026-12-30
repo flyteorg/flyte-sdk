@@ -55,6 +55,19 @@ class TestEmail:
         assert isinstance(email.recipients, tuple)
         assert email.recipients == ("oncall@example.com", "backup@example.com")
 
+    def test_email_string_addresses_are_single_recipients(self):
+        """A bare string (e.g. a tuple missing its trailing comma) is one address, not one per character"""
+        email = notify.Email(
+            on_phase=ActionPhase.FAILED,
+            recipients=("oncall@example.com"),  # type: ignore
+            cc="lead@example.com",  # type: ignore
+            bcc="audit@example.com",  # type: ignore
+        )
+
+        assert email.recipients == ("oncall@example.com",)
+        assert email.cc == ("lead@example.com",)
+        assert email.bcc == ("audit@example.com",)
+
     def test_email_multiple_phases(self):
         """Test Email notification with multiple trigger phases"""
         email = notify.Email(
