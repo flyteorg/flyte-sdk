@@ -330,6 +330,8 @@ class FlyteIgnore(Ignore):
                 expanded.extend(_normalize_flyteignore_pattern(p))
             if expanded:
                 rules.append((flyteignore_path.parent, PatternMatcher(expanded)))
+        # Parents before children, so _is_ignored can let the deepest file decide.
+        rules.sort(key=lambda rule: len(rule[0].parts))
         return rules
 
     def _find_flyteignore_files(self) -> List[Path]:
@@ -365,14 +367,18 @@ class FlyteIgnore(Ignore):
         return result
 
     def _is_ignored(self, path: pathlib.Path) -> bool:
+        # As in git, a .flyteignore deeper in the tree overrides the ones above it, so a
+        # `!pattern` in a subdirectory can re-include a file a parent .flyteignore excludes.
+        ignored = False
         for directory, matcher in self._rules:
             try:
                 rel = path.relative_to(directory)
             except ValueError:
                 continue
-            if matcher.matches(rel.as_posix()):
-                return True
-        return False
+            result = matcher.match_result(rel.as_posix())
+            if result is not None:
+                ignored = result
+        return ignored
 
 
 class IgnoreGroup(Ignore):

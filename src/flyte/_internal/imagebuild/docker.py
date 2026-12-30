@@ -202,6 +202,7 @@
 import os
 import re
 import sys
+from typing import Optional
 
 # Constants
 IS_WINDOWS_PLATFORM = sys.platform == "win32"
@@ -372,7 +373,20 @@ class PatternMatcher:
         Returns:
             True if the file should be excluded, False if it should be included
         """
-        matched = False
+        return self.match_result(filepath) is True
+
+    def match_result(self, filepath) -> Optional[bool]:
+        """
+        Like `matches`, but tells "no pattern matched" apart from "a negation matched".
+
+        Args:
+            filepath: Relative path to check
+
+        Returns:
+            True if the last matching pattern excludes the file, False if it is a negation
+            that includes it, and None if no pattern matches the file
+        """
+        matched = None
         parent_path = os.path.dirname(filepath)
         parent_path_dirs = split_path(parent_path)
 
