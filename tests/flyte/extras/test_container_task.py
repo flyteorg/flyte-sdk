@@ -386,7 +386,8 @@ def test_override_keeps_what_the_container_runs():
     overridden = _overridable().override(env_vars={"A": "1"})
 
     assert overridden.env_vars == {"A": "1"}
-    assert overridden.container_args(None) == ["/bin/sh", "-c", "true", "--flag"]
+    assert overridden.container_command(None) == ["/bin/sh", "-c", "true"]
+    assert overridden.container_args(None) == ["--flag"]
     assert overridden._input_data_dir == pathlib.Path("/in")
     assert overridden._output_data_dir == pathlib.Path("/out")
     assert overridden._metadata_format == "YAML"

@@ -438,16 +438,10 @@ def create(
             calls reuse the cached URI; the build engine itself is also
             memoised, so cross-task duplication is cheap.
 
-            **Requirements on the image:**
-
-            1. `bash` (4+) at `/bin/bash` — the generated preamble
-               uses bash-only features (arrays, `$'\\x1e'` ANSI-C
-               quoting, `read -ra`, `$((..))` arith, `<<<`
-               here-strings, `set -o pipefail`).
-            2. **No custom ENTRYPOINT.** ContainerTask passes the bash
-               invocation via `CMD`; if the image sets
-               `ENTRYPOINT=["..."]`, docker prepends it and the
-               resulting invocation breaks.
+            **Requirement on the image:** `bash` (4+) at `/bin/bash` —
+            the generated preamble uses bash-only features (arrays,
+            `$'\\x1e'` ANSI-C quoting, `read -ra`, `$((..))` arith,
+            `<<<` here-strings, `set -o pipefail`).
         inputs: Mapping of input name to type. Supported types:
 
             - `File`, `Dir` — mounted at `/var/inputs/<name>`

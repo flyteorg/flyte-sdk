@@ -327,6 +327,33 @@ def test_get_proto_k8s_pod_task_without_data_config_leaves_it_unset():
     assert not get_proto_task(t1, _context()).k8s_pod.HasField("data_config")
 
 
+def test_get_proto_container_task_command_replaces_the_image_entrypoint():
+    proto_task = get_proto_task(_container_task(arguments=["--flag"]), _context())
+
+    assert list(proto_task.container.command) == ["/bin/sh", "-c", "cat /var/inputs/a > /var/outputs/b"]
+    assert list(proto_task.container.args) == ["--flag"]
+
+
+def test_get_proto_k8s_pod_task_command_replaces_the_image_entrypoint():
+    pod_template = PodTemplate(pod_spec=V1PodSpec(containers=[V1Container(name="primary")]))
+
+    proto_task = get_proto_task(_container_task(arguments=["--flag"], pod_template=pod_template), _context())
+
+    [primary] = proto_task.k8s_pod.pod_spec["containers"]
+    assert list(primary["command"]) == ["/bin/sh", "-c", "cat /var/inputs/a > /var/outputs/b"]
+    assert list(primary["args"]) == ["--flag"]
+
+
+def test_get_proto_python_task_keeps_the_image_entrypoint():
+    env = flyte.TaskEnvironment(name="entrypoint_env", image="python:3.10")
+
+    @env.task
+    async def t1(a: int) -> int:
+        return a
+
+    assert list(get_proto_task(t1, _context()).container.command) == []
+
+
 def test_get_proto_k8s_pod_task():
     pod_template1 = PodTemplate(
         pod_spec=V1PodSpec(
