@@ -13,6 +13,7 @@ from flyteplugins.snowflake.connector import (
     SnowflakeJobMetadata,
     _construct_query_link,
     _expand_batch_query,
+    _get_snowflake_connection,
 )
 
 
@@ -419,7 +420,39 @@ class TestSnowflakeConnector:
             assert "SYSTEM$CANCEL_QUERY" in call_args
             assert "query-123" in call_args
             mock_cursor.close.assert_called_once()
-            mock_conn.close.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_delete_keeps_shared_connection_usable(self, connector):
+        """Canceling one query must not break the others that share its cached connection."""
+        settings = {
+            "account": "shared-account",
+            "user": "test-user",
+            "database": "test-db",
+            "schema": "PUBLIC",
+            "warehouse": "test-warehouse",
+            "has_output": False,
+        }
+        canceled = SnowflakeJobMetadata(query_id="query-1", **settings)
+        running = SnowflakeJobMetadata(query_id="query-2", **settings)
+
+        mock_conn = MagicMock()
+        mock_conn.get_query_status_throw_if_error.return_value.name = "RUNNING"
+
+        def close():
+            mock_conn.get_query_status_throw_if_error.side_effect = Exception("Connection is closed")
+
+        mock_conn.close.side_effect = close
+
+        _get_snowflake_connection.cache_clear()
+        try:
+            with patch("flyteplugins.snowflake.connector.snowflake_connect", return_value=mock_conn) as mock_connect:
+                await connector.delete(canceled)
+                resource = await connector.get(running)
+            mock_connect.assert_called_once()
+        finally:
+            _get_snowflake_connection.cache_clear()
+
+        assert resource.phase == TaskExecution.RUNNING
 
     @pytest.mark.asyncio
     async def test_get_log_link_format(self, connector):
