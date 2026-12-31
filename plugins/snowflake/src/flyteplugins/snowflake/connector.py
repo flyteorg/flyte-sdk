@@ -60,6 +60,8 @@ async def _get_snowflake_connection(
     """
     Create and return a Snowflake connection.
 
+    The connection is cached and shared by every task with the same settings, so callers must not close it.
+
     Supports private key authentication (recommended) and other auth methods via `connection_kwargs`.
     See: https://docs.snowflake.com/en/developer-guide/python-connector/python-connector-api
 
@@ -365,7 +367,6 @@ class SnowflakeConnector(AsyncConnector):
                 cursor.execute(f"SELECT SYSTEM$CANCEL_QUERY('{resource_meta.query_id}')")
             finally:
                 cursor.close()
-                conn.close()
 
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, _cancel_query)
