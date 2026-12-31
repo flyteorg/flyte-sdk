@@ -95,7 +95,7 @@ def get_security_context(
                 group=secret.group,
                 key=secret.key,
                 mount_requirement=(
-                    security_pb2.Secret.MountType.ENV_VAR if secret.as_env_var else security_pb2.Secret.MountType.FILE
+                    security_pb2.Secret.MountType.FILE if secret.mount else security_pb2.Secret.MountType.ENV_VAR
                 ),
                 env_var=secret.as_env_var,
             )
