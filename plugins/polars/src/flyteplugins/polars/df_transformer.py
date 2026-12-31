@@ -52,8 +52,14 @@ def get_polars_storage_options(protocol: typing.Optional[str], anonymous: bool =
                 opts["aws_access_key_id"] = s3_config.access_key_id
             if s3_config.secret_access_key:
                 opts["aws_secret_access_key"] = s3_config.secret_access_key
+            # Only sent with a static key, like Flyte's own client. Older flyte releases have no such field.
+            session_token = getattr(s3_config, "session_token", None)
+            if session_token and s3_config.access_key_id and s3_config.secret_access_key:
+                opts["aws_session_token"] = session_token
             if s3_config.region:
                 opts["aws_region"] = s3_config.region
+            if s3_config.addressing_style:
+                opts["aws_virtual_hosted_style_request"] = str(s3_config.addressing_style == "virtual").lower()
             if s3_config.endpoint:
                 opts["aws_endpoint_url"] = s3_config.endpoint
             if anonymous:

@@ -231,6 +231,25 @@ def test_get_lance_storage_options_s3_with_mock():
             assert result["aws_allow_http"] == "true"
 
 
+@pytest.mark.parametrize(
+    "settings, expected",
+    [
+        (
+            {"access_key_id": "key", "secret_access_key": "secret", "session_token": "token"},
+            {"aws_access_key_id": "key", "aws_secret_access_key": "secret", "aws_session_token": "token"},
+        ),
+        ({"session_token": "token"}, {}),
+        ({"addressing_style": "virtual"}, {"aws_virtual_hosted_style_request": "true"}),
+        ({"addressing_style": "path"}, {"aws_virtual_hosted_style_request": "false"}),
+    ],
+)
+def test_get_lance_storage_options_s3_session_token_and_addressing_style(settings, expected):
+    from flyte.storage import S3
+
+    with patch("flyte._initialize.get_storage", return_value=S3(**settings)):
+        assert get_lance_storage_options("s3") == expected
+
+
 def test_get_lance_storage_options_abfs_with_mock():
     mock_abfs_config = MagicMock()
     mock_abfs_config.account_name = "test_account"
