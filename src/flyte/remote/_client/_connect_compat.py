@@ -1,12 +1,48 @@
-"""The parts of connectrpc that differ between 0.9/0.10 and 0.11, so the SDK runs on either.
+"""The parts of connectrpc that differ between the versions the SDK supports, so it runs on any of them.
 
 connectrpc 0.11 switched its default Protobuf implementation from google.protobuf to protobuf-py and
 turned the `RequestContext` accessors into properties. flyteidl2's messages are google.protobuf ones.
+connectrpc 0.13 added a required `stream_type` to `MethodInfo`, which flyteidl2's generated clients don't pass.
 """
 
 from __future__ import annotations
 
+import functools
 from typing import Any
+
+from connectrpc import method as connect_method
+
+
+def _fill_in_stream_type() -> None:
+    """Let code generated for connectrpc before 0.13 create a `MethodInfo`.
+
+    flyteidl2's clients create one on every call. The type is looked up in the Protobuf descriptor of the
+    service. Code that passes `stream_type` is not affected.
+    """
+    method_info: Any = connect_method.MethodInfo
+    if "stream_type" not in method_info.__dataclass_fields__:
+        return
+    stream_types: Any = getattr(connect_method, "StreamType")
+    original_init = method_info.__init__
+
+    @functools.wraps(original_init)
+    def __init__(self: Any, **kwargs: Any) -> None:
+        descriptor = getattr(kwargs.get("input"), "DESCRIPTOR", None)
+        if "stream_type" not in kwargs and descriptor is not None:
+            service = descriptor.file.pool.FindServiceByName(kwargs["service_name"])
+            method = service.methods_by_name[kwargs["name"]]
+            kwargs["stream_type"] = {
+                (False, False): stream_types.UNARY,
+                (True, False): stream_types.CLIENT_STREAM,
+                (False, True): stream_types.SERVER_STREAM,
+                (True, True): stream_types.BIDI_STREAM,
+            }[method.client_streaming, method.server_streaming]
+        original_init(self, **kwargs)
+
+    method_info.__init__ = __init__
+
+
+_fill_in_stream_type()
 
 
 def codec_kwargs() -> dict[str, Any]:

@@ -1,5 +1,6 @@
 """RFC 9728 protected resource metadata on `FlyteMCPAppEnvironment`."""
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -661,6 +662,16 @@ class TestDiscoveryFailureBoundaries:
                 )
 
             post = get
+
+            # connectrpc 0.14 streams unary responses instead of calling get or post.
+            @contextlib.asynccontextmanager
+            async def stream(self, method, url, **kwargs):
+                response = await self.get(url=url, **kwargs)
+
+                async def content():
+                    yield response.content
+
+                yield SimpleNamespace(status=response.status, headers=response.headers, content=content())
 
         session = SimpleNamespace(endpoint="https://flyte.example.com", http_client=FlakyHTTPClient())
         cfg = SimpleNamespace(client=SimpleNamespace(session_config=session))
