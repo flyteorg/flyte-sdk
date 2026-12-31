@@ -262,6 +262,7 @@ class Action(ToJSONMixin):
         sort_by: Tuple[str, Literal["asc", "desc"]] | None = None,
         created_at: TimeFilter | None = None,
         updated_at: TimeFilter | None = None,
+        limit: int | None = None,
     ) -> Union[Iterator[Action], AsyncIterator[Action]]:
         """
         Get all actions for a given run.
@@ -273,10 +274,13 @@ class Action(ToJSONMixin):
             sort_by: The sorting criteria for the action list, in the format (field, order).
             created_at: Filter actions by creation time range.
             updated_at: Filter actions by last-update time range.
+            limit: The maximum number of actions to return. If None, all actions are returned.
 
         Returns:
             An iterator of actions.
         """
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise ValueError(f"limit must be a positive integer or None, got {limit!r}")
         ensure_client()
         token = None
         sort_by = sort_by or ("created_at", "asc")
@@ -331,9 +335,11 @@ class Action(ToJSONMixin):
             filter_list.extend(time_filtering("updated_at", updated_at))
 
         cfg = get_init_config()
-        while True:
+        page_size = 100
+        remaining = limit
+        while remaining is None or remaining > 0:
             req = list_pb2.ListRequest(
-                limit=100,
+                limit=page_size if remaining is None else min(page_size, remaining),
                 token=token,
                 sort_by=sort_pb2,
                 filters=filter_list or None,
@@ -351,6 +357,10 @@ class Action(ToJSONMixin):
             )
             token = resp.token
             for r in resp.actions:
+                if remaining is not None:
+                    if remaining == 0:
+                        return
+                    remaining -= 1
                 yield cls(r)
             if not token:
                 break
