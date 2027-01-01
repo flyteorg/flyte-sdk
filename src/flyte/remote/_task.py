@@ -30,7 +30,7 @@ from flyte._logging import logger
 from flyte.models import NativeInterface
 from flyte.syncify import syncify
 
-from ._common import ToJSONMixin
+from ._common import ToJSONMixin, effective_batch_size
 
 
 def _apply_overrides_to_primary_container(
@@ -742,6 +742,8 @@ class Task(ToJSONMixin):
             An iterator of tasks.
         """
         ensure_client()
+        if limit <= 0:
+            return
         token = None
         sort_by = sort_by or ("created_at", "asc")
         sort_pb2 = list_pb2.Sort(
@@ -769,11 +771,10 @@ class Task(ToJSONMixin):
         known_filters = []
         if entrypoint is not None:
             known_filters.append(task_service_pb2.ListTasksRequest.KnownFilter(is_entrypoint=entrypoint))
-        original_limit = limit
-        if limit > cfg.batch_size:
-            limit = cfg.batch_size
+        batch_size = effective_batch_size(cfg)
+        remaining = limit
         retrieved = 0
-        while True:
+        while remaining > 0:
             resp = await get_client().task_service.list_tasks(
                 task_service_pb2.ListTasksRequest(
                     org=cfg.org,
@@ -785,7 +786,7 @@ class Task(ToJSONMixin):
                     request=list_pb2.ListRequest(
                         sort_by=sort_pb2,
                         filters=filters,
-                        limit=limit,
+                        limit=min(batch_size, remaining),
                         token=token,
                     ),
                     known_filters=known_filters,
@@ -793,9 +794,13 @@ class Task(ToJSONMixin):
             )
             token = resp.token
             for t in resp.tasks:
-                retrieved += 1
                 yield cls(t)
-            if not token or retrieved >= original_limit:
+                retrieved += 1
+                remaining -= 1
+                if remaining == 0:
+                    logger.debug(f"Retrieved {retrieved} tasks, stopping iteration.")
+                    return
+            if not token:
                 logger.debug(f"Retrieved {retrieved} tasks, stopping iteration.")
                 break
 

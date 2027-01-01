@@ -1,7 +1,7 @@
 import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Literal, Tuple
+from typing import Any, Literal, Tuple
 
 from flyteidl2.common import list_pb2
 from google.protobuf.json_format import MessageToDict, MessageToJson
@@ -117,3 +117,20 @@ def filtering(created_by_subject: str | None = None, *filters: list_pb2.Filter) 
             ),
         )
     return filter_list
+
+
+def effective_batch_size(cfg: Any, default: int = 1000) -> int:
+    """
+    Return a positive integer batch size from `cfg.batch_size`, falling back to `default`.
+
+    Args:
+        cfg: Init configuration object (or mock) carrying an optional `batch_size` attribute.
+        default: Fallback batch size when `cfg.batch_size` is missing or non-positive.
+
+    Returns:
+        A positive integer page size.
+    """
+    raw = getattr(cfg, "batch_size", None)
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    return default
