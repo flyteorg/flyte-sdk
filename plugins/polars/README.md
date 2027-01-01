@@ -8,6 +8,8 @@ The plugin supports:
 
 Both types can be serialized to and deserialized from Parquet format, making them ideal for large-scale data processing workflows.
 
+Remote reads and writes use Flyte's storage configuration. Temporary credentials are not refreshed: collect a `polars.LazyFrame` before the ones it was opened with expire.
+
 To install the plugin, run the following command:
 
 ```bash

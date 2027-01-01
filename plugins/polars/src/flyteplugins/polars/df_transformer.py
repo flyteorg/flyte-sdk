@@ -20,76 +20,6 @@ else:
     pl = lazy_module("polars")
 
 
-def get_polars_storage_options(protocol: typing.Optional[str], anonymous: bool = False) -> typing.Dict[str, str]:
-    """
-    Get storage options in a format compatible with Polars.
-
-    Polars requires storage_options to be a flat dict with string keys and values,
-    unlike fsspec which accepts nested dicts and complex objects.
-    """
-    from flyte._initialize import get_storage
-    from flyte.errors import InitializationError
-
-    if not protocol:
-        return {}
-
-    try:
-        storage_config = get_storage()
-    except InitializationError:
-        storage_config = None
-
-    match protocol:
-        case "s3":
-            from flyte.storage import S3
-
-            if storage_config and isinstance(storage_config, S3):
-                s3_config = storage_config
-            else:
-                s3_config = S3.auto()
-
-            opts: typing.Dict[str, str] = {}
-            if s3_config.access_key_id:
-                opts["aws_access_key_id"] = s3_config.access_key_id
-            if s3_config.secret_access_key:
-                opts["aws_secret_access_key"] = s3_config.secret_access_key
-            if s3_config.region:
-                opts["aws_region"] = s3_config.region
-            if s3_config.endpoint:
-                opts["aws_endpoint_url"] = s3_config.endpoint
-            if anonymous:
-                opts["aws_skip_signature"] = "true"
-            return opts
-
-        case "gs":
-            # GCS typically uses application default credentials
-            # Polars supports this automatically
-            return {}
-
-        case "abfs" | "abfss":
-            from flyte.storage import ABFS
-
-            if storage_config and isinstance(storage_config, ABFS):
-                abfs_config = storage_config
-            else:
-                abfs_config = ABFS.auto()
-
-            opts = {}
-            if abfs_config.account_name:
-                opts["azure_storage_account_name"] = abfs_config.account_name
-            if abfs_config.account_key:
-                opts["azure_storage_account_key"] = abfs_config.account_key
-            if abfs_config.tenant_id:
-                opts["azure_storage_tenant_id"] = abfs_config.tenant_id
-            if abfs_config.client_id:
-                opts["azure_storage_client_id"] = abfs_config.client_id
-            if abfs_config.client_secret:
-                opts["azure_storage_client_secret"] = abfs_config.client_secret
-            return opts
-
-        case _:
-            return {}
-
-
 class PolarsToParquetEncodingHandler(DataFrameEncoder):
     def __init__(self):
         super().__init__(pl.DataFrame, None, PARQUET)
@@ -112,9 +42,7 @@ class PolarsToParquetEncodingHandler(DataFrameEncoder):
         path = os.path.join(uri, f"{0:05}")
         df = typing.cast(pl.DataFrame, dataframe.val)
 
-        # Polars requires flat string key-value storage options
-        filesystem = storage.get_underlying_filesystem(path=path)
-        storage_options = get_polars_storage_options(protocol=filesystem.protocol)
+        storage_options = (await storage.get_storage_options(path)).options
         df.write_parquet(path, storage_options=storage_options or None)
 
         structured_dataset_type.format = PARQUET
@@ -138,14 +66,13 @@ class ParquetToPolarsDecodingHandler(DataFrameDecoder):
             columns = [c.name for c in current_task_metadata.structured_dataset_type.columns]
 
         parquet_path = os.path.join(uri, f"{0:05}")
-        filesystem = storage.get_underlying_filesystem(path=parquet_path)
-        storage_options = get_polars_storage_options(protocol=filesystem.protocol)
+        storage_options = (await storage.get_storage_options(parquet_path)).options
         try:
             return pl.read_parquet(parquet_path, columns=columns, storage_options=storage_options or None)
         except Exception as exc:
             if exc.__class__.__name__ == "NoCredentialsError":
                 logger.debug("S3 source detected, attempting anonymous S3 access")
-                storage_options = get_polars_storage_options(protocol=filesystem.protocol, anonymous=True)
+                storage_options = {**storage_options, "skip_signature": "true"}
                 return pl.read_parquet(parquet_path, columns=columns, storage_options=storage_options or None)
             else:
                 raise
@@ -174,8 +101,7 @@ class PolarsLazyFrameToParquetEncodingHandler(DataFrameEncoder):
         lazy_df = typing.cast(pl.LazyFrame, dataframe.val)
 
         # Use sink_parquet for efficient lazy writing
-        filesystem = storage.get_underlying_filesystem(path=path)
-        storage_options = get_polars_storage_options(protocol=filesystem.protocol)
+        storage_options = (await storage.get_storage_options(path)).options
 
         # TODO: support partitioning, which will entail user-defined behavior
         lazy_df.sink_parquet(path, storage_options=storage_options or None)
@@ -202,8 +128,7 @@ class ParquetToPolarsLazyFrameDecodingHandler(DataFrameDecoder):
 
         parquet_path = os.path.join(uri, f"{0:05}.parquet")
 
-        filesystem = storage.get_underlying_filesystem(path=parquet_path)
-        storage_options = get_polars_storage_options(protocol=filesystem.protocol)
+        storage_options = (await storage.get_storage_options(parquet_path)).options
         try:
             # TODO: support partitioning, which will entail user-defined behavior
             lf = pl.scan_parquet(parquet_path, storage_options=storage_options or None)
@@ -213,7 +138,7 @@ class ParquetToPolarsLazyFrameDecodingHandler(DataFrameDecoder):
         except Exception as exc:
             if exc.__class__.__name__ == "NoCredentialsError":
                 logger.debug("S3 source detected, attempting anonymous S3 access")
-                storage_options = get_polars_storage_options(protocol=filesystem.protocol, anonymous=True)
+                storage_options = {**storage_options, "skip_signature": "true"}
                 lf = pl.scan_parquet(parquet_path, storage_options=storage_options or None)
                 if columns:
                     lf = lf.select(*columns)

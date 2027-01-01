@@ -23,7 +23,8 @@ The plugin registers:
 
 Object-store credentials are threaded through Lance's `storage_options` from
 Flyte's storage configuration, so remote reads and writes go through the same
-credentials as the rest of Flyte.
+credentials as the rest of Flyte. Temporary credentials are not refreshed: a
+`lance.LanceDataset` can be read from until the ones it was opened with expire.
 
 To install the plugin, run the following command:
 

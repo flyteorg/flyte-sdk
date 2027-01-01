@@ -9,7 +9,10 @@ pytest.importorskip("pyarrow")
 import lance
 import pyarrow as pa
 from flyte.io._dataframe.dataframe import DataFrame, DataFrameTransformerEngine
+from flyte.io.extend import DataFrameEncoder
+from flyte.storage import S3
 from flyte.types import TypeEngine
+from flyteidl2.core import literals_pb2, types_pb2
 
 # Import lance handlers to register them
 import flyteplugins.lance.df_transformer  # noqa: F401
@@ -19,7 +22,6 @@ from flyteplugins.lance.df_transformer import (
     LanceDatasetToLanceEncodingHandler,
     LanceToArrowDecodingHandler,
     LanceToLanceDatasetDecodingHandler,
-    get_lance_storage_options,
 )
 
 # Sample data for testing
@@ -190,62 +192,56 @@ async def test_lance_dataset_roundtrip(ctx_with_test_raw_data_path, tmp_path):
 
 
 # ============================================================================
-# get_lance_storage_options
+# The storage options given to Lance
 # ============================================================================
 
 
-def test_get_lance_storage_options_none_protocol():
-    assert get_lance_storage_options(None) == {}
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "uri, config, options",
+    [
+        (
+            "s3://bucket/data",
+            S3(
+                endpoint="http://localhost:9000",
+                access_key_id="key",
+                secret_access_key="secret",
+                session_token="token",
+                region="us-west-2",
+                addressing_style="virtual",
+            ),
+            {
+                "endpoint": "http://localhost:9000",
+                "access_key_id": "key",
+                "secret_access_key": "secret",
+                "session_token": "token",
+                "region": "us-west-2",
+                "virtual_hosted_style_request": "true",
+                "allow_http": "true",
+            },
+        ),
+        ("s3://bucket/data", S3(), {"allow_http": "true"}),
+        ("local/data", S3(access_key_id="key", secret_access_key="secret"), None),
+    ],
+)
+@pytest.mark.parametrize(
+    "handler, function",
+    [
+        (LanceDatasetToLanceEncodingHandler, "lance.write_dataset"),
+        (ArrowToLanceEncodingHandler, "lance.write_dataset"),
+        (LanceToLanceDatasetDecodingHandler, "lance.dataset"),
+        (LanceToArrowDecodingHandler, "lance.dataset"),
+    ],
+)
+async def test_handlers_use_flyte_storage_options(handler, function, uri, config, options, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    sd_type = types_pb2.StructuredDatasetType(format=LANCE)
+    metadata = literals_pb2.StructuredDatasetMetadata(structured_dataset_type=sd_type)
+    handler = handler()
+    with patch("flyte.storage._storage.get_storage", return_value=config), patch(function) as lance_io:
+        if isinstance(handler, DataFrameEncoder):
+            await handler.encode(DataFrame.from_df(MagicMock(), uri=uri), sd_type)
+        else:
+            await handler.decode(literals_pb2.StructuredDataset(uri=uri, metadata=metadata), metadata)
 
-
-def test_get_lance_storage_options_empty_protocol():
-    assert get_lance_storage_options("") == {}
-
-
-def test_get_lance_storage_options_unknown_protocol():
-    assert get_lance_storage_options("unknown") == {}
-
-
-def test_get_lance_storage_options_gs():
-    assert get_lance_storage_options("gs") == {}
-    assert get_lance_storage_options("gcs") == {}
-
-
-def test_get_lance_storage_options_s3_with_mock():
-    mock_s3_config = MagicMock()
-    mock_s3_config.access_key_id = "test_access_key"
-    mock_s3_config.secret_access_key = "test_secret_key"
-    mock_s3_config.region = "us-west-2"
-    mock_s3_config.endpoint = "http://localhost:9000"
-
-    from flyte.storage import S3
-
-    with patch("flyte._initialize.get_storage", return_value=mock_s3_config):
-        with patch.object(S3, "auto", return_value=mock_s3_config):
-            result = get_lance_storage_options("s3")
-            assert result["aws_access_key_id"] == "test_access_key"
-            assert result["aws_secret_access_key"] == "test_secret_key"
-            assert result["aws_region"] == "us-west-2"
-            # Lance uses aws_endpoint (not aws_endpoint_url like polars).
-            assert result["aws_endpoint"] == "http://localhost:9000"
-            assert result["aws_allow_http"] == "true"
-
-
-def test_get_lance_storage_options_abfs_with_mock():
-    mock_abfs_config = MagicMock()
-    mock_abfs_config.account_name = "test_account"
-    mock_abfs_config.account_key = "test_key"
-    mock_abfs_config.tenant_id = "test_tenant"
-    mock_abfs_config.client_id = "test_client"
-    mock_abfs_config.client_secret = "test_secret"
-
-    from flyte.storage import ABFS
-
-    with patch("flyte._initialize.get_storage", return_value=mock_abfs_config):
-        with patch.object(ABFS, "auto", return_value=mock_abfs_config):
-            result = get_lance_storage_options("abfs")
-            assert result["azure_storage_account_name"] == "test_account"
-            assert result["azure_storage_account_key"] == "test_key"
-            assert result["azure_storage_tenant_id"] == "test_tenant"
-            assert result["azure_storage_client_id"] == "test_client"
-            assert result["azure_storage_client_secret"] == "test_secret"
+    assert lance_io.call_args.kwargs["storage_options"] == options

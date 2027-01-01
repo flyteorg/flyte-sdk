@@ -7,7 +7,7 @@ authors = [{ name = "Flyte Contributors", email = "admin@flyte.org" }]
 requires-python = ">=3.11"
 dependencies = [
     "polars",
-    "flyte",
+    "flyte>=2.17.3",
     "numpy"
 ]
 
