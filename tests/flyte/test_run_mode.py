@@ -15,6 +15,7 @@ import pytest
 
 import flyte
 from flyte._run import _get_main_run_mode, _run_mode_var
+from flyte.models import ActionPhase
 
 # Tests for the run mode context variable
 
@@ -87,7 +88,10 @@ def test_flyte_run_local_mode():
         return x * 2
 
     run = flyte.with_runcontext(mode="local").run(simple_task, x=5)
+    assert run.done()
     run.wait()
+    assert run.phase == ActionPhase.SUCCEEDED
+    run.raise_for_status()
     assert run.outputs()[0] == 10
 
 
@@ -106,8 +110,23 @@ async def test_flyte_run_aio_local_mode():
 
     run = await flyte.with_runcontext(mode="local").run.aio(simple_task, x=5)
     await run.wait.aio()
+    assert run.done()
+    assert run.phase == ActionPhase.SUCCEEDED
+    await run.raise_for_status.aio()
     outputs = await run.outputs.aio()
     assert outputs[0] == 10
+
+
+def test_local_run_propagates_task_failure():
+    flyte.init()
+    env = flyte.TaskEnvironment(name="test-local-failure")
+
+    @env.task
+    def failing_task() -> int:
+        raise ValueError("local task failed")
+
+    with pytest.raises(flyte.errors.RuntimeUserError, match="local task failed"):
+        flyte.with_runcontext(mode="local").run(failing_task)
 
 
 # Tests for run mode with local File inputs
