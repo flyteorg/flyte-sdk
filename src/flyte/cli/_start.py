@@ -83,15 +83,25 @@ _DEFAULT_DEVBOX_GPU_IMAGE = "cr.flyte.org/flyteorg/flyte-devbox:gpu-latest"
     "sandbox, so the devbox's ports are bound to 127.0.0.1: unreachable from the network, though not from other "
     "software on this Mac. Needs uv (https://docs.astral.sh/uv/).",
 )
+@click.option(
+    "--port",
+    multiple=True,
+    metavar="HOST_PORT:DEVBOX_PORT",
+    help="Publish a devbox port on another port of this machine, e.g. `--port 31080:30080` when 30080 is taken. "
+    "Can be repeated. Works for 30080 (UI and Flyte API), 6443 (Kubernetes API), 30001 (Postgres) and 30003. The "
+    "devbox needs 30000, 30002 and 30081 as they are.",
+)
 @click.pass_context
-def devbox(ctx: click.Context, image: str | None, dev: bool, gpu: bool, apple_silicon: bool):
+def devbox(ctx: click.Context, image: str | None, dev: bool, gpu: bool, apple_silicon: bool, port: tuple[str, ...]):
     """Start a local Flyte devbox cluster."""
     from flyte._sentry import count
-    from flyte.cli._devbox import launch_devbox
+    from flyte.cli._devbox import launch_devbox, resolve_ports
 
     if image is None:
         image = _DEFAULT_DEVBOX_GPU_IMAGE if gpu else _DEFAULT_DEVBOX_IMAGE
 
+    ports = resolve_ports(port) if port else None
+
     count("cli.command", tags={"command": "start_devbox"})
     log_format = getattr(ctx.obj, "log_format", "console") if ctx.obj else "console"
-    launch_devbox(image, dev, gpu=gpu, log_format=log_format, apple_silicon=apple_silicon)
+    launch_devbox(image, dev, gpu=gpu, log_format=log_format, apple_silicon=apple_silicon, ports=ports)

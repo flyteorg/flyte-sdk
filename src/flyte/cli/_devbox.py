@@ -9,6 +9,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,10 +30,16 @@ _VOLUME_NAME = "flyte-devbox"
 _KUBE_DIR = Path(tempfile.gettempdir()) / ".kube"
 _KUBECONFIG_PATH = _KUBE_DIR / "kubeconfig"
 _FLYTE_DEVBOX_CONFIG_DIR = Path.home() / ".flyte" / "devbox"
-_PORTS = ["6443:6443", "30000:30000", "30001:30001", "30002:30002", "30003:30003", "30080:30080", "30081:30081"]
 _CONSOLE_PORT = 30080
 _REGISTRY_PORT = 30000
 _K8S_API_PORT = 6443
+_PORTS = (_K8S_API_PORT, _REGISTRY_PORT, 30001, 30002, 30003, _CONSOLE_PORT, 30081)
+# Ports that only work on the same host port, because the devbox's own configuration names it.
+_FIXED_PORTS = {
+    _REGISTRY_PORT: "images are named localhost:30000/... both on this machine and inside the devbox",
+    30002: "the devbox signs upload and download URLs for localhost:30002",
+    30081: "the devbox serves apps at http://<app>.localhost:30081",
+}
 _KUBE_CONTEXT = "flyte-devbox"
 
 
@@ -44,6 +51,40 @@ def _health_url(port: int | str = _CONSOLE_PORT) -> str:
     ingress shadows `/readyz`, which then answers 403 on a perfectly healthy cluster.
     """
     return f"http://localhost:{port}/healthz"
+
+
+def resolve_ports(specs: Sequence[str]) -> dict[int, int]:
+    """
+    Map each devbox port to the host port it is published on, applying `HOST_PORT:DEVBOX_PORT` overrides.
+    """
+    ports = {port: port for port in _PORTS}
+    movable = ", ".join(str(port) for port in _PORTS if port not in _FIXED_PORTS)
+    for spec in specs:
+        host, _, devbox = spec.partition(":")
+        if not (host.isdecimal() and devbox.isdecimal() and 1 <= int(host) <= 65535):
+            raise click.BadParameter(f"'{spec}' is not HOST_PORT:DEVBOX_PORT, e.g. 31080:30080.", param_hint="--port")
+        host_port, devbox_port = int(host), int(devbox)
+        if devbox_port not in ports:
+            raise click.BadParameter(
+                f"the devbox has no port {devbox_port}. Ports that can be moved: {movable}.", param_hint="--port"
+            )
+        if devbox_port in _FIXED_PORTS and host_port != devbox_port:
+            raise click.BadParameter(
+                f"port {devbox_port} can't be moved: {_FIXED_PORTS[devbox_port]}. Ports that can be moved: {movable}.",
+                param_hint="--port",
+            )
+        ports[devbox_port] = host_port
+    for host_port in ports.values():
+        users = [str(port) for port, used in ports.items() if used == host_port]
+        if len(users) > 1:
+            raise click.BadParameter(
+                f"host port {host_port} is used for devbox ports {' and '.join(users)}.", param_hint="--port"
+            )
+    return ports
+
+
+def _publish_specs(ports: Mapping[int, int]) -> list[str]:
+    return [f"{host_port}:{devbox_port}" for devbox_port, host_port in ports.items()]
 
 
 def _docker_unavailable_reason() -> str | None:
@@ -269,7 +310,20 @@ def _kubeconfig_merge_error(exc: BaseException) -> click.ClickException:
     return click.ClickException(f"{message}\n{details}" if details else message)
 
 
-def _merge_kubeconfig(kubeconfig_path: Path, container_name: str) -> None:
+def _set_k8s_api_port(kubeconfig: str, port: int) -> str:
+    """Point the devbox's cluster in a kubeconfig at the host port its API server is published on."""
+    import yaml
+
+    config = yaml.safe_load(kubeconfig)
+    # The cluster is looked up through the context: the devbox image picks its name.
+    cluster = next((c["context"]["cluster"] for c in config["contexts"] if c["name"] == _KUBE_CONTEXT), None)
+    for entry in config["clusters"]:
+        if entry["name"] == cluster:
+            entry["cluster"]["server"] = f"https://127.0.0.1:{port}"
+    return yaml.safe_dump(config, sort_keys=False)
+
+
+def _merge_kubeconfig(kubeconfig_path: Path, container_name: str, k8s_api_port: int = _K8S_API_PORT) -> None:
     if not _is_kubectl_installed():
         console.print(
             "[red]Warning: kubectl is not installed or not on PATH. Skipping kubeconfig merge. "
@@ -302,8 +356,12 @@ def _merge_kubeconfig(kubeconfig_path: Path, container_name: str) -> None:
         except (PermissionError, subprocess.CalledProcessError) as retry_err:
             raise _kubeconfig_merge_error(retry_err) from retry_err
 
+    merged = result.stdout
+    if k8s_api_port != _K8S_API_PORT:
+        merged = _set_k8s_api_port(merged, k8s_api_port)
+
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=".yaml") as tmp:
-        tmp.write(result.stdout)
+        tmp.write(merged)
         tmp_path = tmp.name
 
     shutil.move(tmp_path, default_kubeconfig)
@@ -324,9 +382,9 @@ _STEPS_DEV = _STEPS[:-1]  # Dev mode skips the readiness check
 console = Console()
 
 
-def _wait_for_devbox_ready(is_dev_mode: bool) -> None:
+def _wait_for_devbox_ready(is_dev_mode: bool, console_port: int = _CONSOLE_PORT) -> None:
     if not is_dev_mode:
-        _wait_for_console_ready(_health_url())
+        _wait_for_console_ready(_health_url(console_port))
 
 
 def stop_devbox() -> None:
@@ -384,6 +442,18 @@ def _local_ports(ports: list[str]) -> list[str]:
     return [f"127.0.0.1:{p}" for p in ports]
 
 
+def _require_ports(container_name: str, ports: Mapping[int, int]) -> None:
+    """Fail if the existing devbox isn't published on these ports: docker can't change them afterwards."""
+    inspect = _inspect_container(container_name) or {}
+    # The configured bindings: a paused container reports no live NetworkSettings.Ports.
+    bindings = (inspect.get("HostConfig", {}) or {}).get("PortBindings") or {}
+    if any(bindings.get(f"{port}/tcp", [{}])[0].get("HostPort") != str(host) for port, host in ports.items()):
+        raise click.ClickException(
+            "The existing devbox was created with other ports, and they can't be changed. Recreate it:\n"
+            "  flyte delete devbox && flyte start devbox --port ..."
+        )
+
+
 def _published_on_loopback_only(container_name: str) -> bool:
     inspect = _inspect_container(container_name) or {}
     # The configured bindings: a paused container reports no live NetworkSettings.Ports.
@@ -435,13 +505,27 @@ def launch_devbox(
     gpu: bool = False,
     log_format: str = "console",
     apple_silicon: bool = False,
+    ports: Mapping[int, int] | None = None,
 ) -> None:
+    """
+    Start the devbox, or resume it if it is paused.
+
+    `ports` maps each devbox port to its host port (see `resolve_ports`). None means the defaults for a new devbox, and
+    whatever it was created with for an existing one.
+    """
     if apple_silicon and gpu:
         raise click.ClickException("--apple-silicon and --gpu can't be combined: the Mac has no NVIDIA GPU.")
+    if apple_silicon and ports and ports[_CONSOLE_PORT] != _CONSOLE_PORT:
+        raise click.ClickException(
+            f"--apple-silicon can't be combined with another host port for {_CONSOLE_PORT}: workloads on this Mac "
+            f"reach the devbox at localhost:{_CONSOLE_PORT}."
+        )
     _ensure_docker_available()
     _ensure_volume(_VOLUME_NAME)
     apple_silicon_port = _resolve_apple_silicon(apple_silicon, is_dev_mode)
     if _container_is_paused(_CONTAINER_NAME):
+        if ports is not None:
+            _require_ports(_CONTAINER_NAME, ports)
         _restart_apple_silicon_bridge(apple_silicon_port)
         console.print("[cyan]Resuming paused devbox cluster...[/cyan]")
         subprocess.run(["docker", "unpause", _CONTAINER_NAME], check=True, capture_output=True)
@@ -480,7 +564,14 @@ def launch_devbox(
 
     launch = _launch_devbox_plain if log_format == "json" else _launch_devbox_rich
     try:
-        launch(image_name, is_dev_mode, steps, gpu=gpu, apple_silicon_port=apple_silicon_port)
+        launch(
+            image_name,
+            is_dev_mode,
+            steps,
+            gpu=gpu,
+            apple_silicon_port=apple_silicon_port,
+            ports=ports if ports is not None else resolve_ports(()),
+        )
     except BaseException:
         if apple_silicon_port is not None:
             # A bridge with no devbox would hold its port and serve nothing.
@@ -492,6 +583,7 @@ def _run_step(
     step_id: str,
     image_name: str,
     is_dev_mode: bool,
+    ports: Mapping[int, int],
     gpu: bool = False,
     apple_silicon_port: int | None = None,
 ) -> None:
@@ -511,18 +603,30 @@ def _run_step(
             _FLYTE_DEVBOX_CONFIG_DIR,
             _VOLUME_NAME,
             # Apple Silicon workloads run their code on this machine: keep the devbox unreachable from the network.
-            _local_ports(_PORTS) if apple_silicon_port is not None else _PORTS,
+            _local_ports(_publish_specs(ports)) if apple_silicon_port is not None else _publish_specs(ports),
             gpu=gpu,
             extra_env=_host.devbox_container_env(apple_silicon_port),
         )
     elif step_id == "kubeconfig":
         _wait_for_kubeconfig(_KUBECONFIG_PATH)
     elif step_id == "merge":
-        _merge_kubeconfig(_KUBECONFIG_PATH, _CONTAINER_NAME)
+        _merge_kubeconfig(_KUBECONFIG_PATH, _CONTAINER_NAME, ports[_K8S_API_PORT])
     elif step_id == "context":
         _switch_k8s_context()
     elif step_id == "ready":
-        _wait_for_devbox_ready(is_dev_mode)
+        _wait_for_devbox_ready(is_dev_mode, ports[_CONSOLE_PORT])
+
+
+def _create_config_command(ports: Mapping[int, int]) -> str | None:
+    """The command to configure the CLI for this devbox, if `flyte create config --devbox` would miss its port."""
+    from flyte.cli._create import _DEVBOX_DOMAIN, _DEVBOX_PROJECT
+
+    if ports[_CONSOLE_PORT] == _CONSOLE_PORT:
+        return None
+    return (
+        f"flyte create config --endpoint localhost:{ports[_CONSOLE_PORT]} --insecure "
+        f"--project {_DEVBOX_PROJECT} --domain {_DEVBOX_DOMAIN} --builder local"
+    )
 
 
 def _apple_silicon_ready_line(apple_silicon_port: int | None) -> str | None:
@@ -538,12 +642,13 @@ def _launch_devbox_plain(
     image_name: str,
     is_dev_mode: bool,
     steps: list[tuple[str, str]],
+    ports: Mapping[int, int],
     gpu: bool = False,
     apple_silicon_port: int | None = None,
 ) -> None:
     for i, (description, step_id) in enumerate(steps, 1):
         click.echo(f"[{i}/{len(steps)}] {description}...")
-        _run_step(step_id, image_name, is_dev_mode, gpu=gpu, apple_silicon_port=apple_silicon_port)
+        _run_step(step_id, image_name, is_dev_mode, ports, gpu=gpu, apple_silicon_port=apple_silicon_port)
         click.echo(f"[{i}/{len(steps)}] {description}... done")
 
     click.echo("")
@@ -551,8 +656,10 @@ def _launch_devbox_plain(
         click.echo("Flyte dev cluster is running.")
     else:
         click.echo("Flyte devbox cluster is ready!")
-        click.echo("  UI:             http://localhost:30080/v2")
-        click.echo("  Image Registry: localhost:30000")
+        click.echo(f"  UI:             http://localhost:{ports[_CONSOLE_PORT]}/v2")
+        click.echo(f"  Image Registry: localhost:{_REGISTRY_PORT}")
+        if config_command := _create_config_command(ports):
+            click.echo(f"  CLI config:     {config_command}")
         if apple_silicon_line := _apple_silicon_ready_line(apple_silicon_port):
             click.echo(f"  {apple_silicon_line}")
 
@@ -561,6 +668,7 @@ def _launch_devbox_rich(
     image_name: str,
     is_dev_mode: bool,
     steps: list[tuple[str, str]],
+    ports: Mapping[int, int],
     gpu: bool = False,
     apple_silicon_port: int | None = None,
 ) -> None:
@@ -576,18 +684,22 @@ def _launch_devbox_rich(
 
         for description, step_id in steps:
             progress.update(overall, description=f"[bold cyan]{description}")
-            _run_step(step_id, image_name, is_dev_mode, gpu=gpu, apple_silicon_port=apple_silicon_port)
+            _run_step(step_id, image_name, is_dev_mode, ports, gpu=gpu, apple_silicon_port=apple_silicon_port)
             progress.advance(overall)
 
     if is_dev_mode:
         console.print("[green bold]Flyte dev cluster is running.[/green bold]")
     else:
         apple_silicon_line = _apple_silicon_ready_line(apple_silicon_port)
+        config_command = _create_config_command(ports)
+        ui_url = f"http://localhost:{ports[_CONSOLE_PORT]}/v2"
         console.print(
             Panel(
                 "[green bold]Flyte devbox cluster is ready![/green bold]\n\n"
-                "  🚀 UI:             [link=http://localhost:30080/v2]http://localhost:30080/v2[/link]\n"
-                "  🐳 Image Registry: localhost:30000" + (f"\n  🍎 {apple_silicon_line}" if apple_silicon_line else ""),
+                f"  🚀 UI:             [link={ui_url}]{ui_url}[/link]\n"
+                f"  🐳 Image Registry: localhost:{_REGISTRY_PORT}"
+                + (f"\n  🔧 CLI config:     {config_command}" if config_command else "")
+                + (f"\n  🍎 {apple_silicon_line}" if apple_silicon_line else ""),
                 title="[bold]Flyte Devbox[/bold]",
                 border_style="green",
             )

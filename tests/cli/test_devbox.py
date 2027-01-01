@@ -7,6 +7,7 @@ the status snapshot behind `flyte get devbox`, and the platform assumptions
 (POSIX temp dir, path separator, uids) that broke `flyte start devbox` on Windows.
 """
 
+import json
 import os
 import subprocess
 import tempfile
@@ -15,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import click
 import pytest
+import yaml
 from click.testing import CliRunner
 
 from flyte.cli._devbox import (
@@ -902,3 +904,134 @@ class TestEmulatedPlatformWarning:
         _, _, mock_launch = self._launch(tmp_path, confirm=True)
 
         mock_launch.assert_called_once()
+
+
+class TestPorts:
+    """`flyte start devbox --port` publishes devbox ports on other host ports."""
+
+    KUBECONFIG = """\
+apiVersion: v1
+clusters:
+- cluster: {server: "https://127.0.0.1:6443"}
+  name: devbox-cluster
+- cluster: {server: "https://127.0.0.1:6443"}
+  name: other
+contexts:
+- context: {cluster: devbox-cluster, user: devbox}
+  name: flyte-devbox
+- context: {cluster: other, user: other}
+  name: other
+current-context: other
+"""
+
+    @staticmethod
+    def _start(tmp_path, args: list[str], paused_on: dict | None = None):
+        """Run `flyte start devbox` with docker and kubectl faked. Returns exit code, output, commands, ready mock."""
+        kubeconfig = tmp_path / "kubeconfig"
+        calls: list[list[str]] = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            stdout = ""
+            if cmd[:2] == ["docker", "run"]:
+                kubeconfig.write_text("from k3s")
+            elif cmd[:2] == ["docker", "ps"] and paused_on is not None:
+                stdout = "flyte-devbox"
+            elif cmd[:2] == ["docker", "inspect"]:
+                bindings = {f"{port}/tcp": [{"HostIp": "", "HostPort": str(host)}] for port, host in paused_on.items()}
+                stdout = json.dumps([{"HostConfig": {"PortBindings": bindings}}])
+            elif cmd[:3] == ["kubectl", "config", "view"]:
+                stdout = TestPorts.KUBECONFIG
+            return MagicMock(returncode=0, stdout=stdout, stderr="")
+
+        with (
+            patch("flyte.cli._devbox._KUBE_DIR", tmp_path),
+            patch("flyte.cli._devbox._KUBECONFIG_PATH", kubeconfig),
+            patch("flyte.cli._devbox.Path.home", return_value=tmp_path),
+            patch("flyte.cli._devbox.shutil.which", return_value="/usr/bin/tool"),
+            patch("flyte.cli._devbox._emulated_platform_reason", return_value=None),
+            patch("flyte.cli._devbox.subprocess.run", side_effect=run),
+            patch("flyte.cli._devbox._console_is_ready", return_value=True) as ready,
+        ):
+            result = CliRunner().invoke(devbox, args, obj=MagicMock(log_format="json"))
+        # Rich draws errors in a box and, on CI, in color. Both can split a message.
+        output = " ".join(click.unstyle(result.output).replace("│", " ").split())
+        return result.exit_code, output, calls, ready
+
+    @staticmethod
+    def _published(calls: list[list[str]]) -> list[str]:
+        cmd = next(c for c in calls if c[:2] == ["docker", "run"])
+        return [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--publish"]
+
+    def _servers(self, tmp_path) -> dict[str, str]:
+        config = yaml.safe_load((tmp_path / ".kube" / "config").read_text())
+        return {c["name"]: c["cluster"]["server"] for c in config["clusters"]}
+
+    def test_defaults_are_unchanged(self, tmp_path):
+        exit_code, output, calls, ready = self._start(tmp_path, [])
+
+        assert exit_code == 0, output
+        assert self._published(calls) == [f"{p}:{p}" for p in (6443, 30000, 30001, 30002, 30003, 30080, 30081)]
+        assert (tmp_path / ".kube" / "config").read_text() == self.KUBECONFIG
+        ready.assert_called_once_with("http://localhost:30080/healthz")
+        assert "http://localhost:30080/v2" in output
+        assert "create config" not in output
+
+    def test_moved_ports(self, tmp_path):
+        exit_code, output, calls, ready = self._start(tmp_path, ["--port", "31080:30080", "--port", "7443:6443"])
+
+        assert exit_code == 0, output
+        published = self._published(calls)
+        assert "31080:30080" in published
+        assert "7443:6443" in published
+        assert "30000:30000" in published
+        # Only the devbox's own cluster moves, not another one in the user's kubeconfig.
+        assert self._servers(tmp_path) == {
+            "devbox-cluster": "https://127.0.0.1:7443",
+            "other": "https://127.0.0.1:6443",
+        }
+        ready.assert_called_once_with("http://localhost:31080/healthz")
+        assert "http://localhost:31080/v2" in output
+        assert "flyte create config --endpoint localhost:31080 --insecure" in output
+
+    @pytest.mark.parametrize(
+        ("args", "message"),
+        [
+            (["31080"], "is not HOST_PORT:DEVBOX_PORT"),
+            (["0:30080"], "is not HOST_PORT:DEVBOX_PORT"),
+            (["70000:30080"], "is not HOST_PORT:DEVBOX_PORT"),
+            (["127.0.0.1:31080:30080"], "is not HOST_PORT:DEVBOX_PORT"),
+            (["8080:8080"], "the devbox has no port 8080"),
+            (["5000:30000"], "port 30000 can't be moved"),
+            (["31002:30002"], "port 30002 can't be moved"),
+            (["31081:30081"], "port 30081 can't be moved"),
+            (["30081:30080"], "host port 30081 is used for devbox ports 30080 and 30081"),
+        ],
+    )
+    def test_rejected_ports(self, tmp_path, args, message):
+        exit_code, output, calls, _ = self._start(tmp_path, [part for arg in args for part in ("--port", arg)])
+
+        assert exit_code == 2
+        assert message in output
+        assert calls == []
+
+    def test_apple_silicon_needs_the_default_api_port(self, tmp_path):
+        exit_code, output, calls, _ = self._start(tmp_path, ["--apple-silicon", "--port", "31080:30080"])
+
+        assert exit_code == 1
+        assert "--apple-silicon can't be combined" in output
+        assert calls == []
+
+    @pytest.mark.parametrize(
+        ("args", "resumes"),
+        [([], True), (["--port", "31080:30080"], True), (["--port", "32080:30080"], False)],
+    )
+    def test_resuming_a_paused_devbox(self, tmp_path, args, resumes):
+        """Docker can't change a container's ports, so asking for other ones than it has is an error."""
+        ports = {p: p for p in (6443, 30000, 30001, 30002, 30003, 30081)} | {30080: 31080}
+        exit_code, output, calls, _ = self._start(tmp_path, args, paused_on=ports)
+
+        assert (["docker", "unpause", "flyte-devbox"] in calls) is resumes
+        assert exit_code == (0 if resumes else 1)
+        if not resumes:
+            assert "Recreate it" in output

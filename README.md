@@ -169,6 +169,13 @@ It allows you to run Flyte workflows and services locally.
 flyte start devbox
 ```
 
+If port 30080 (UI and Flyte API) or 6443 (Kubernetes API) is taken on your machine, use another one.
+The command prints the matching `flyte create config` when it is done:
+
+```bash
+flyte start devbox --port 31080:30080 --port 7443:6443
+```
+
 Create the configuration file for the devbox:
 
 ```bash
