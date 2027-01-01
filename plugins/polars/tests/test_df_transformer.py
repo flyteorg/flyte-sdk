@@ -7,7 +7,10 @@ import flyte
 import pytest
 from flyte.io._dataframe import DataFrame
 from flyte.io._dataframe.dataframe import PARQUET, DataFrameTransformerEngine
+from flyte.io.extend import DataFrameEncoder
+from flyte.storage import S3
 from flyte.types import TypeEngine
+from flyteidl2.core import literals_pb2, types_pb2
 
 # Import polars handlers to register them
 import flyteplugins.polars.df_transformer  # noqa: F401
@@ -16,7 +19,6 @@ from flyteplugins.polars.df_transformer import (
     ParquetToPolarsLazyFrameDecodingHandler,
     PolarsLazyFrameToParquetEncodingHandler,
     PolarsToParquetEncodingHandler,
-    get_polars_storage_options,
 )
 
 pl = pytest.importorskip("polars")
@@ -258,129 +260,77 @@ async def test_raw_lazyframe_io(ctx_with_test_raw_data_path, sample_lazyframe):
 
 
 # ============================================================================
-# Tests for get_polars_storage_options function
+# Tests for the storage options given to Polars
 # ============================================================================
 
-
-def test_get_polars_storage_options_none_protocol():
-    """Test that empty dict is returned when protocol is None."""
-    result = get_polars_storage_options(None)
-    assert result == {}
-
-
-def test_get_polars_storage_options_empty_protocol():
-    """Test that empty dict is returned when protocol is empty string."""
-    result = get_polars_storage_options("")
-    assert result == {}
-
-
-def test_get_polars_storage_options_unknown_protocol():
-    """Test that empty dict is returned for unknown protocols."""
-    result = get_polars_storage_options("unknown")
-    assert result == {}
-
-
-def test_get_polars_storage_options_gs():
-    """Test that empty dict is returned for GCS (uses application default credentials)."""
-    result = get_polars_storage_options("gs")
-    assert result == {}
+S3_CONFIG = S3(
+    endpoint="http://localhost:9000",
+    access_key_id="key",
+    secret_access_key="secret",
+    session_token="token",
+    region="us-west-2",
+    addressing_style="virtual",
+)
+S3_OPTIONS = {
+    "endpoint": "http://localhost:9000",
+    "access_key_id": "key",
+    "secret_access_key": "secret",
+    "session_token": "token",
+    "region": "us-west-2",
+    "virtual_hosted_style_request": "true",
+    "allow_http": "true",
+}
 
 
-def test_get_polars_storage_options_s3_with_mock():
-    """Test S3 storage options with mocked S3 config."""
-    mock_s3_config = MagicMock()
-    mock_s3_config.access_key_id = "test_access_key"
-    mock_s3_config.secret_access_key = "test_secret_key"
-    mock_s3_config.region = "us-west-2"
-    mock_s3_config.endpoint = "http://localhost:9000"
-
-    from flyte.storage import S3
-
-    # Patch at the source module where get_storage is defined
-    with patch("flyte._initialize.get_storage", return_value=mock_s3_config):
-        with patch.object(S3, "auto", return_value=mock_s3_config):
-            result = get_polars_storage_options("s3")
-            assert result["aws_access_key_id"] == "test_access_key"
-            assert result["aws_secret_access_key"] == "test_secret_key"
-            assert result["aws_region"] == "us-west-2"
-            assert result["aws_endpoint_url"] == "http://localhost:9000"
-            assert "aws_skip_signature" not in result
-
-
-def test_get_polars_storage_options_s3_anonymous():
-    """Test S3 storage options with anonymous access."""
-    mock_s3_config = MagicMock()
-    mock_s3_config.access_key_id = None
-    mock_s3_config.secret_access_key = None
-    mock_s3_config.region = None
-    mock_s3_config.endpoint = None
-
-    from flyte.storage import S3
-
-    # Patch at the source module where get_storage is defined
-    with patch("flyte._initialize.get_storage", return_value=mock_s3_config):
-        with patch.object(S3, "auto", return_value=mock_s3_config):
-            result = get_polars_storage_options("s3", anonymous=True)
-            assert result.get("aws_skip_signature") == "true"
-
-
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config, options", [(S3_CONFIG, S3_OPTIONS), (S3(), {"allow_http": "true"})])
 @pytest.mark.parametrize(
-    "settings, expected",
+    "handler, function",
     [
-        (
-            {"access_key_id": "key", "secret_access_key": "secret", "session_token": "token"},
-            {"aws_access_key_id": "key", "aws_secret_access_key": "secret", "aws_session_token": "token"},
-        ),
-        ({"session_token": "token"}, {}),
-        ({"addressing_style": "virtual"}, {"aws_virtual_hosted_style_request": "true"}),
-        ({"addressing_style": "path"}, {"aws_virtual_hosted_style_request": "false"}),
+        (PolarsToParquetEncodingHandler, "polars.DataFrame.write_parquet"),
+        (PolarsLazyFrameToParquetEncodingHandler, "polars.LazyFrame.sink_parquet"),
+        (ParquetToPolarsDecodingHandler, "polars.read_parquet"),
+        (ParquetToPolarsLazyFrameDecodingHandler, "polars.scan_parquet"),
     ],
 )
-def test_get_polars_storage_options_s3_session_token_and_addressing_style(settings, expected):
-    from flyte.storage import S3
+async def test_handlers_use_flyte_storage_options(handler, function, config, options):
+    with patch("flyte.storage._storage.get_storage", return_value=config), patch(function) as polars_io:
+        await _run_handler(handler())
 
-    with patch("flyte._initialize.get_storage", return_value=S3(**settings)):
-        assert get_polars_storage_options("s3") == expected
-
-
-def test_get_polars_storage_options_abfs_with_mock():
-    """Test Azure Blob storage options with mocked ABFS config."""
-    mock_abfs_config = MagicMock()
-    mock_abfs_config.account_name = "test_account"
-    mock_abfs_config.account_key = "test_key"
-    mock_abfs_config.tenant_id = "test_tenant"
-    mock_abfs_config.client_id = "test_client"
-    mock_abfs_config.client_secret = "test_secret"
-
-    from flyte.storage import ABFS
-
-    # Patch at the source module where get_storage is defined
-    with patch("flyte._initialize.get_storage", return_value=mock_abfs_config):
-        with patch.object(ABFS, "auto", return_value=mock_abfs_config):
-            result = get_polars_storage_options("abfs")
-            assert result["azure_storage_account_name"] == "test_account"
-            assert result["azure_storage_account_key"] == "test_key"
-            assert result["azure_storage_tenant_id"] == "test_tenant"
-            assert result["azure_storage_client_id"] == "test_client"
-            assert result["azure_storage_client_secret"] == "test_secret"
+    assert polars_io.call_args.kwargs["storage_options"] == options
 
 
-def test_get_polars_storage_options_abfss():
-    """Test that abfss protocol is handled same as abfs."""
-    mock_abfs_config = MagicMock()
-    mock_abfs_config.account_name = "test_account"
-    mock_abfs_config.account_key = None
-    mock_abfs_config.tenant_id = None
-    mock_abfs_config.client_id = None
-    mock_abfs_config.client_secret = None
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "handler, function",
+    [
+        (ParquetToPolarsDecodingHandler, "polars.read_parquet"),
+        (ParquetToPolarsLazyFrameDecodingHandler, "polars.scan_parquet"),
+    ],
+)
+async def test_decoders_retry_anonymously_without_credentials(handler, function):
+    no_credentials = type("NoCredentialsError", (Exception,), {})()
+    with (
+        patch("flyte.storage._storage.get_storage", return_value=S3(region="us-west-2")),
+        patch(function, side_effect=[no_credentials, MagicMock()]) as polars_io,
+    ):
+        await _run_handler(handler())
 
-    from flyte.storage import ABFS
+    assert [call.kwargs["storage_options"] for call in polars_io.call_args_list] == [
+        {"region": "us-west-2", "allow_http": "true"},
+        {"region": "us-west-2", "allow_http": "true", "skip_signature": "true"},
+    ]
 
-    # Patch at the source module where get_storage is defined
-    with patch("flyte._initialize.get_storage", return_value=mock_abfs_config):
-        with patch.object(ABFS, "auto", return_value=mock_abfs_config):
-            result = get_polars_storage_options("abfss")
-            assert result["azure_storage_account_name"] == "test_account"
+
+async def _run_handler(handler):
+    """Encode to, or decode from, an S3 path."""
+    uri = "s3://bucket/data"
+    sd_type = types_pb2.StructuredDatasetType(format=PARQUET)
+    if isinstance(handler, DataFrameEncoder):
+        value = handler.python_type({"a": [1]})
+        return await handler.encode(DataFrame.from_df(value, uri=uri), sd_type)
+    metadata = literals_pb2.StructuredDatasetMetadata(structured_dataset_type=sd_type)
+    return await handler.decode(literals_pb2.StructuredDataset(uri=uri, metadata=metadata), metadata)
 
 
 # ============================================================================
