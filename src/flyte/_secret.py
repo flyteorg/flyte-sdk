@@ -32,7 +32,8 @@ class Secret:
         group: The group of the secret in the secret store.
         mount: For now, the only supported mount path is "/etc/flyte/secrets".
             TODO: support arbitrary mount paths. Today only "/etc/flyte/secrets" is supported
-        as_env_var: The name of the environment variable that the secret should be mounted as.
+        as_env_var: The name of the environment variable that the secret should be mounted as. If `mount` is also
+            set, the secret is mounted as a file and this variable holds the path to that file.
     """
 
     key: str

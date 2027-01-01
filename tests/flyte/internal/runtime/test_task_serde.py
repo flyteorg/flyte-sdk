@@ -40,6 +40,14 @@ from flyte.extras import ContainerTask
 from flyte.models import SerializationContext
 
 
+@pytest.mark.parametrize("env_var", [None, "MY_SECRET_PATH"])
+def test_get_security_context_mounted_secret_is_a_file(env_var):
+    secret = Secret(key="key1", mount=pathlib.Path("/etc/flyte/secrets"), as_env_var=env_var)
+    (proto,) = get_security_context(secret).secrets
+    assert proto.mount_requirement == ProtoSecret.MountType.FILE
+    assert proto.env_var == (env_var or "")
+
+
 def test_get_security_context():
     # Case 1: No secrets provided
     assert get_security_context(None) is None
