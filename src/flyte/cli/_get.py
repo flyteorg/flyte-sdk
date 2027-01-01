@@ -469,6 +469,12 @@ def task(
 @click.argument("run_name", type=str, required=True)
 @click.argument("action_name", type=str, required=False)
 @click.option(
+    "--limit",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Limit the number of actions to fetch when listing. Fetches all actions when omitted.",
+)
+@click.option(
     "--in-phase",
     type=click.Choice([p.value for p in ActionPhase], case_sensitive=False),
     help="Filter actions by their phase.",
@@ -481,6 +487,7 @@ def action(
     in_phase: str | None = None,
     project: str | None = None,
     domain: str | None = None,
+    limit: int | None = None,
 ):
     """
     Get all actions for a run or details for a specific action.
@@ -501,7 +508,7 @@ def action(
         console.print(
             common.format(
                 f"Actions for {run_name}",
-                remote.Action.listall(for_run_name=run_name, in_phase=in_phase_tuple),
+                remote.Action.listall(for_run_name=run_name, in_phase=in_phase_tuple, limit=limit),
                 cfg.output_format,
             )
         )
