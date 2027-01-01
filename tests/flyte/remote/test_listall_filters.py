@@ -204,6 +204,12 @@ class TestRunListallFilters:
         assert "phase" in fields
         assert "created_at" in fields
 
+    def test_single_phase_filter_keeps_multi_digit_value_intact(self, mock_client, mock_init_config):
+        call_args = self._call_listall(mock_client, mock_init_config, in_phase=("recovered",))
+        phase_filter = next(f for f in call_args[0][0].request.filters if f.field == "phase")
+        assert phase_filter.function == list_pb2.Filter.Function.EQUAL
+        assert list(phase_filter.values) == ["10"]
+
     def test_no_time_filters_sends_no_time_fields(self, mock_client, mock_init_config):
         call_args = self._call_listall(mock_client, mock_init_config)
         filters = list(call_args[0][0].request.filters)
@@ -302,6 +308,12 @@ class TestActionListallFilters:
         fields = [f.field for f in filters]
         assert "phase" in fields
         assert "updated_at" in fields
+
+    def test_single_phase_filter_keeps_multi_digit_value_intact(self, mock_client_action, mock_init_config):
+        call_args = self._call_listall(mock_client_action, mock_init_config, in_phase=("recovered",))
+        phase_filter = next(f for f in call_args[0][0].request.filters if f.field == "phase")
+        assert phase_filter.function == list_pb2.Filter.Function.EQUAL
+        assert list(phase_filter.values) == ["10"]
 
     def test_no_time_filters_sends_no_time_fields(self, mock_client_action, mock_init_config):
         call_args = self._call_listall(mock_client_action, mock_init_config)
