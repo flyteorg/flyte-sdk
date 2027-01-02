@@ -111,15 +111,11 @@ async def _unwrap_artifacts(
 
 
 def _wrap_inline_run(outputs: Tuple[Any, ...] | Any, url: str) -> Run:
-    """Wrap natively-computed task outputs in a `Run` so every execution mode returns one.
+    """Wrap a successful local or hybrid result in a `Run`.
 
-    Local and hybrid modes execute the task in-process and end up holding the task's
-    native outputs rather than a platform run handle. This wrapper presents those
-    outputs through the same `Run` interface remote mode returns: `wait()` is an
-    immediate no-op (the work already happened) and `outputs()` serves the captured
-    values.
+    Both callers raise on failure. The outputs are ready, so `wait()` returns immediately.
     """
-    from flyteidl2.common import identifier_pb2
+    from flyteidl2.common import identifier_pb2, phase_pb2
     from flyteidl2.task import common_pb2
     from flyteidl2.workflow import run_definition_pb2
 
@@ -134,7 +130,8 @@ def _wrap_inline_run(outputs: Tuple[Any, ...] | Any, url: str) -> Run:
                         id=identifier_pb2.ActionIdentifier(
                             name="a0",
                             run=identifier_pb2.RunIdentifier(name="dry-run"),
-                        )
+                        ),
+                        status=run_definition_pb2.ActionStatus(phase=phase_pb2.ACTION_PHASE_SUCCEEDED),
                     )
                 )
             )
