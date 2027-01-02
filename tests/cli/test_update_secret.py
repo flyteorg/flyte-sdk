@@ -24,7 +24,7 @@ def cli_config():
 
 @pytest.fixture
 def secret_get():
-    with patch("flyte.remote.Secret.get", return_value=Mock()) as m:
+    with patch("flyte.remote.Secret.get", return_value=Mock(type="regular")) as m:
         yield m
 
 
@@ -90,5 +90,15 @@ def test_update_secret_lookup_error_changes_nothing(
     result = runner.invoke(main, ["update", "secret", "my_secret"])
     assert result.exit_code == exit_code
     assert message in result.stderr
+    assert "Enter secret value" not in result.output
+    secret_update.assert_not_called()
+
+
+@pytest.mark.parametrize("args", [[], ["--value", "new"]], ids=["prompt", "value"])
+def test_update_secret_rejects_non_regular_type(runner, cli_config, secret_get, secret_update, args):
+    secret_get.return_value.type = "image_pull"
+    result = runner.invoke(main, ["update", "secret", "my_secret", *args])
+    assert result.exit_code == 2
+    assert "is of type 'image_pull'" in result.stderr
     assert "Enter secret value" not in result.output
     secret_update.assert_not_called()

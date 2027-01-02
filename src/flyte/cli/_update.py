@@ -196,13 +196,16 @@ def secret(
     console = common.get_console()
 
     try:
-        remote.Secret.get(name)
+        existing = remote.Secret.get(name)
     except ConnectError as e:
         if e.code != Code.NOT_FOUND:
             raise
         raise click.UsageError(
             f"Secret not found: '{name}'. Check --project/--domain, or create it with `flyte create secret`."
         ) from e
+
+    if existing.type != "regular":
+        raise click.UsageError(f"Secret '{name}' is of type '{existing.type}'; only regular secrets can be updated.")
 
     new_value: bytes
     if from_file is not None:
