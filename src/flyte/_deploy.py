@@ -253,7 +253,7 @@ async def _deploy_task(
         )
         spec.task_template.interface.CopyFrom(updated_interface)
         msg = f"Deploying task {task.name}, with image {image_uri} version {serialization_context.version}"
-        if spec.task_template.HasField("container") and spec.task_template.container.args:
+        if spec.task_template.HasField("container") and len(spec.task_template.container.args) >= 3:
             msg += f" from {spec.task_template.container.args[-3]}.{spec.task_template.container.args[-1]}"
         status.step(msg)
         task_id = task_definition_pb2.TaskIdentifier(
