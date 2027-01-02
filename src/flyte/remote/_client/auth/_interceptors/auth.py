@@ -9,15 +9,20 @@ from flyte._logging import logger
 from flyte.remote._client._connect_compat import request_headers
 
 if typing.TYPE_CHECKING:
+    from connectrpc.request import RequestContext
+
     from flyte.remote._client.auth._authenticators.base import Authenticator, AuthHeaders
 
 
 class _BaseAuthInterceptor:
     """Base class providing lazy authenticator initialization and header injection."""
 
-    def __init__(self, get_authenticator: typing.Callable[[], Authenticator]):
+    def __init__(
+        self, get_authenticator: typing.Callable[[], Authenticator], *, proxy_auth_header: str | None = None
+    ) -> None:
         self._get_authenticator = get_authenticator
         self._authenticator: Authenticator | None = None
+        self._proxy_auth_header = proxy_auth_header
 
     @property
     def authenticator(self) -> Authenticator:
@@ -58,6 +63,14 @@ class _BaseAuthInterceptor:
             note_refusal(error.code, previous.creds_id if previous else None)
         await self.authenticator.refresh_credentials(creds_id=previous.creds_id if previous else None)
         await self._inject_auth_headers(ctx, previous=previous)
+
+    def _should_retry_auth(
+        self, *, error: ConnectError, ctx: RequestContext[typing.Any, typing.Any], had_cached_credentials: bool
+    ) -> bool:
+        # A request without the proxy credential must reach the outer proxy retry first.
+        if self._proxy_auth_header is not None and not request_headers(ctx).get(self._proxy_auth_header):
+            return False
+        return _is_auth_retriable(error, had_cached_credentials=had_cached_credentials)
 
 
 _RETRYABLE_AUTH_CODES = frozenset({Code.UNAUTHENTICATED, Code.UNKNOWN})
@@ -109,7 +122,7 @@ class AuthUnaryInterceptor(_BaseAuthInterceptor):
         try:
             return await call_next(request, ctx)
         except ConnectError as e:
-            if _is_auth_retriable(e, had_cached_credentials=auth_headers is not None):
+            if self._should_retry_auth(error=e, ctx=ctx, had_cached_credentials=auth_headers is not None):
                 logger.debug("Auth interceptor retrying after %s (code=%s)", e.message, e.code)
                 await self._refresh_and_reinject(auth_headers, ctx, e)
                 return await call_next(request, ctx)
@@ -135,7 +148,7 @@ class AuthClientStreamInterceptor(_BaseAuthInterceptor):
         try:
             return await call_next(request, ctx)
         except ConnectError as e:
-            if _is_auth_retriable(e, had_cached_credentials=auth_headers is not None):
+            if self._should_retry_auth(error=e, ctx=ctx, had_cached_credentials=auth_headers is not None):
                 logger.debug("Auth interceptor retrying after %s (code=%s)", e.message, e.code)
                 await self._refresh_and_reinject(auth_headers, ctx, e)
                 return await call_next(request, ctx)
@@ -156,7 +169,7 @@ class AuthServerStreamInterceptor(_BaseAuthInterceptor):
             async for response in call_next(request, ctx):
                 yield response
         except ConnectError as e:
-            if _is_auth_retriable(e, had_cached_credentials=auth_headers is not None):
+            if self._should_retry_auth(error=e, ctx=ctx, had_cached_credentials=auth_headers is not None):
                 logger.debug("Auth interceptor retrying after %s (code=%s)", e.message, e.code)
                 await self._refresh_and_reinject(auth_headers, ctx, e)
                 async for response in call_next(request, ctx):
@@ -181,7 +194,7 @@ class AuthBidiStreamInterceptor(_BaseAuthInterceptor):
             async for response in call_next(request, ctx):
                 yield response
         except ConnectError as e:
-            if _is_auth_retriable(e, had_cached_credentials=auth_headers is not None):
+            if self._should_retry_auth(error=e, ctx=ctx, had_cached_credentials=auth_headers is not None):
                 logger.debug("Auth interceptor retrying after %s (code=%s)", e.message, e.code)
                 await self._refresh_and_reinject(auth_headers, ctx, e)
                 async for response in call_next(request, ctx):
